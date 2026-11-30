@@ -166,7 +166,11 @@ internal static partial class UiTools
             return Task.FromResult(0);
         }
 
-        var names = ProcessSnapshot.Take().ToDictionary(p => p.Pid, p => p.Name);
+        var snapshot = ProcessSnapshot.Take(true);
+        var names = snapshot.ToDictionary(p => p.Pid, p => p.Name);
+        // Every thread suspended (`freeze`, a debugger): its windows answer nothing, yet Windows does not call them hung.
+        var suspended = snapshot.Where(p => p.ThreadList is { Count: > 0 } list && list.All(x => x.State == 5 && x.WaitReason is 5 or 12)).Select(p => p.Pid).ToHashSet();
+        var anySuspended = false;
         var foreground = Win32.GetForegroundWindow();
         var withClass = a.Flag("class");
         var t = withClass ? new Table("HWND", ">PID", "PROCESS", "POSITION", "STATE", "CLASS", "TITLE") : new Table("HWND", ">PID", "PROCESS", "POSITION", "STATE", "TITLE");
@@ -200,6 +204,12 @@ internal static partial class UiTools
             var process = names.GetValueOrDefault(w.Pid, "?");
             if (a.Positionals.Count > 0 && !w.Title.Contains(a.Positionals[0], StringComparison.OrdinalIgnoreCase) && !process.Contains(a.Positionals[0], StringComparison.OrdinalIgnoreCase)) continue;
             var state = w.Hung ? "NOT RESPONDING" : !w.Visible ? "hidden" : w.Minimized ? "minimized" : popup ? "popup" : w.Hwnd == foreground ? "foreground" : "";
+            if (suspended.Contains(w.Pid))
+            {
+                state = ("SUSPENDED " + state).TrimEnd();
+                anySuspended = true;
+            }
+
             if (w.Class is "ConsoleWindowClass" or "CASCADIA_HOSTING_WINDOW_CLASS" or "PseudoConsoleWindow") state = (state + " console").TrimStart();
             if (w.Disabled && w.Visible && !popup)
             {
@@ -227,6 +237,7 @@ internal static partial class UiTools
 
         ctx.Out.Write(t.Count > 0 ? t.ToString() : "no matching windows\n");
         if (prompts.Count > 0) ctx.Out.WriteLine("SYSTEM PROMPT = a dialog of Windows itself (see its title) is waiting for the person at this PC; whatever caused it waits until they answer. " + SystemPrompts.Effect);
+        if (anySuspended) ctx.Out.WriteLine("SUSPENDED = every thread of that process is suspended (agentprobe's `freeze`, or a debugger): its windows take no input and answer nothing. Windows does not mark them NOT RESPONDING.");
         if (anyDisabled) ctx.Out.WriteLine("disabled = that window takes no mouse or keyboard input now, usually because a dialog that belongs to it is open: close the dialog first; `ui click` goes through UI Automation instead of the mouse where the control allows it, and may still work.");
         if (anyCovered) ctx.Out.WriteLine("covered = most of that window is behind other windows on the screen: a screenshot of the screen or a click there gets what is in front. `focus <title>` brings it forward; `screenshot --window <title>` shows the window itself all the same.");
         if (anyNoCapture) ctx.Out.WriteLine("no-capture = that window keeps itself out of screen captures: the person at the PC sees it, a `screenshot` shows black or what is behind it there. `ui` still reads its controls.");

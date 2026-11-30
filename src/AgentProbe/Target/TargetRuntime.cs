@@ -183,6 +183,21 @@ internal sealed class TargetRuntime
         lock (_undo) _undo.Add((what, undo));
     }
 
+    /// <summary>What the end of the session will put back, oldest first.</summary>
+    public List<string> PendingUndo()
+    {
+        lock (_undo) return _undo.Select(u => u.what).ToList();
+    }
+
+    /// <summary>Forgets an undo whose change was already reverted another way (`freeze --off`), so the end of the session does not claim it.</summary>
+    public void RemoveUndo(Action undo)
+    {
+        lock (_undo) _undo.RemoveAll(u => u.undo == undo);
+    }
+
+    /// <summary>Processes this session froze or limited (`freeze`, `limit`), with what to put back.</summary>
+    public Tools.ProcessControls Controls { get; } = new();
+
     public bool HasWorkDir => _workDir != null;
 
     /// <summary>

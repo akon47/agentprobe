@@ -37,6 +37,7 @@ Add-Type -Namespace ApVerify -Name Paths -MemberDefinition '[DllImport("kernel32
 $longWork = New-Object System.Text.StringBuilder 1024
 if ([ApVerify.Paths]::GetLongPathName($work, $longWork, 1024) -gt 0) { $work = $longWork.ToString() }
 $script:pass = 0; $script:fail = 0; $script:failed = @()
+$script:extra = @()   # helper processes of the newer checks, stopped at the end whatever happens
 
 function Check([string]$name, [bool]$ok, [string]$detail = '') {
     if ($ok) { $script:pass++; Write-Host "  ok    $name" -ForegroundColor DarkGreen }
@@ -134,6 +135,173 @@ Start-Sleep 600
 
     $r = AP -t local stacks $helper.Id --top 3
     Check 'stacks walks the threads' ($r.Code -eq 0 -and $r.Out -match 'ntdll') $r.Out
+
+    # ------------------------------------------------------------------ who waits for whom (stacks)
+    Write-Host "`nwait chains, .NET frames and locks (a helper that deadlocks on purpose)"
+    $deadScript = Join-Path $work 'deadlock.ps1'
+    @'
+Add-Type -TypeDefinition @"
+using System; using System.Threading; using System.Runtime.InteropServices;
+public static class ApDeadlock {
+  public class CacheLock {} public class DbLock {}
+  static readonly object a = new CacheLock(), b = new DbLock();
+  public static void Managed() {
+    new Thread(() => { lock (a) { Thread.Sleep(300); lock (b) { } } }) { IsBackground = true }.Start();
+    new Thread(() => { lock (b) { Thread.Sleep(300); lock (a) { } } }) { IsBackground = true }.Start();
+  }
+  [DllImport("kernel32.dll")] static extern void InitializeCriticalSection(IntPtr cs);
+  [DllImport("kernel32.dll")] static extern void EnterCriticalSection(IntPtr cs);
+  public static void Native() {
+    IntPtr c1 = Marshal.AllocHGlobal(64), c2 = Marshal.AllocHGlobal(64);
+    InitializeCriticalSection(c1); InitializeCriticalSection(c2);
+    new Thread(() => { EnterCriticalSection(c1); Thread.Sleep(300); EnterCriticalSection(c2); }) { IsBackground = true }.Start();
+    new Thread(() => { EnterCriticalSection(c2); Thread.Sleep(300); EnterCriticalSection(c1); }) { IsBackground = true }.Start();
+  }
+}
+"@
+[ApDeadlock]::Managed(); [ApDeadlock]::Native()
+Start-Sleep 600
+'@ | Set-Content $deadScript -Encoding UTF8
+    $dead = Start-Process powershell -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$deadScript`"" -WindowStyle Hidden -PassThru
+    $script:extra += $dead
+    Start-Sleep 6
+    $r = AP -t local stacks $dead.Id
+    $tids = @((Get-Process -Id $dead.Id).Threads | ForEach-Object { "$($_.Id)" })
+    $monitor = ($r.Out -split "`n" | Where-Object { $_ -match '^! DEADLOCK: .*Monitor\.Enter' } | Select-Object -First 1)
+    $cs = ($r.Out -split "`n" | Where-Object { $_ -match '^! DEADLOCK: .*critical section' } | Select-Object -First 1)
+    Check 'stacks: a .NET lock deadlock is found, with both lock types and the holders' ("$monitor" -match 'thread (\d+) waits for lock \(Monitor\.Enter\) on ApDeadlock\+(Cache|Db)Lock held by thread (\d+); thread (\d+) waits for lock \(Monitor\.Enter\) on ApDeadlock\+(Cache|Db)Lock held by thread (\d+)' -and $Matches[2] -ne $Matches[5] -and $Matches[1] -eq $Matches[6] -and $Matches[3] -eq $Matches[4] -and $tids -contains $Matches[1] -and $tids -contains $Matches[3]) $r.Out
+    Check 'stacks: a critical-section deadlock is found by the wait chain, with threads of that process' ("$cs" -match 'thread (\d+) waits for a critical section held by thread (\d+); thread (\d+) waits for a critical section held by thread (\d+)' -and $Matches[1] -eq $Matches[4] -and $Matches[2] -eq $Matches[3] -and $tids -contains $Matches[1] -and $tids -contains $Matches[2]) $r.Out
+    Check 'stacks: .NET frames come from the runtime, and the answer says the process was paused and for how long' ($r.Out -match '\.NET Framework 4[\d.]*: frames without .!. are \.NET methods, read from the runtime while the process was paused for [\d.]+m?s' -and $r.Out -match '(?m)^\s+ApDeadlock\.<Managed>' -and $r.Out -match '(?m)^\s+\[HelperMethodFrame[^\]]*: System\.Threading\.Monitor\.Enter') $r.Out
+    Check 'stacks: the process runs on after being read (not left paused)' (@((Get-Process -Id $dead.Id).Threads | Where-Object { $_.WaitReason -eq 'Suspended' }).Count -eq 0) ''
+    $r = AP -t local stacks $dead.Id --native
+    Check 'stacks --native leaves the runtime alone: no pause, .NET frames shown as JIT code' ($r.Out -match '\.NET frames left out \(--native\)' -and $r.Out -notmatch 'paused for' -and $r.Out -match '\[managed/JIT') $r.Out
+    Stop-Process -Id $dead.Id -Force -ErrorAction SilentlyContinue
+
+    # ------------------------------------------------------------------ what handles refer to
+    Write-Host "`nhandle names, named objects, GDI objects, environment, memory text"
+    $guid = [Guid]::NewGuid().ToString('N').Substring(0, 12)
+    $heldFile = Join-Path $work 'held-names.txt'; Set-Content $heldFile 'x'
+    $namedScript = Join-Path $work 'named-objects.ps1'
+    @"
+Add-Type -Namespace ApVerify -Name Gdi -MemberDefinition '[DllImport("gdi32.dll")] public static extern IntPtr CreateBitmap(int w, int h, uint planes, uint bpp, IntPtr bits); [DllImport("gdi32.dll")] public static extern IntPtr CreateSolidBrush(uint color); [DllImport("gdi32.dll")] public static extern IntPtr CreatePen(int style, int width, uint color); [DllImport("gdi32.dll")] public static extern IntPtr CreateRectRgn(int a, int b, int c, int d);'
+`$files = 1..3 | ForEach-Object { [IO.File]::Open('$heldFile', 'Open', 'Read', 'ReadWrite') }
+`$mutex = New-Object Threading.Mutex(`$false, 'Local\ApVerify.Named.$guid')
+`$ended = 1..3 | ForEach-Object { `$psi = New-Object Diagnostics.ProcessStartInfo 'cmd.exe', '/c exit 0'; `$psi.UseShellExecute = `$false; `$psi.CreateNoWindow = `$true; `$p = [Diagnostics.Process]::Start(`$psi); `$p.WaitForExit(); `$p }
+1..120 | ForEach-Object { [void][ApVerify.Gdi]::CreateBitmap(4, 4, 1, 32, [IntPtr]::Zero) }
+1..30 | ForEach-Object { [void][ApVerify.Gdi]::CreateSolidBrush([uint32]`$_) }
+1..20 | ForEach-Object { [void][ApVerify.Gdi]::CreatePen(0, 1, [uint32]`$_) }
+1..15 | ForEach-Object { [void][ApVerify.Gdi]::CreateRectRgn(0, 0, `$_, `$_) }
+`$global:marker = 'ApVerifyMemoryMarker-' + '$guid'
+Set-Content '$work\named-ready.txt' 'ready'
+Start-Sleep 600
+"@ | Set-Content $namedScript -Encoding UTF8
+    $env:APVERIFY_ENV = "env-check-$guid"
+    $named = Start-Process powershell -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$namedScript`"" -WindowStyle Hidden -PassThru
+    Remove-Item Env:APVERIFY_ENV
+    $script:extra += $named
+    1..40 | ForEach-Object { if (-not (Test-Path "$work\named-ready.txt")) { Start-Sleep -Milliseconds 250 } }
+
+    $r = AP -t local handles $named.Id --names --type 'File,Mutant,Process'
+    Check 'handles --names: a file opened three times is one line with count 3 and its path' ($r.Out -match "(?m)^File\s+3\s+$([regex]::Escape($heldFile))\s*$") $r.Out
+    Check 'handles --names: a named mutex shows as Local\name' ($r.Out -match "(?m)^Mutant\s+1\s+Local\\ApVerify\.Named\.$guid\s*$") $r.Out
+    Check 'handles --names: handles to child processes that have ended are one line: name, ended, count' ($r.Out -match '(?m)^Process\s+3\s+cmd\.exe, ended\s*$') $r.Out
+    $winHandles = (Get-Process -Id $named.Id).HandleCount
+    $r = AP -t local handles $named.Id --names
+    if ($r.Out -match '\): (\d+) handles, (\d+) of them looked at') { Check 'handles --names: the total is what Windows counts' (Near ([double]$Matches[1]) $winHandles 0.1 20) "got $($Matches[1]), Windows $winHandles" } else { Check 'handles --names: total line' $false $r.Out }
+
+    # A handle whose name query would wait for a pending read (a pipe read synchronously) is given up on, not waited for.
+    $pipeScript = Join-Path $work 'pipe-reader.ps1'
+    @"
+`$psi = New-Object Diagnostics.ProcessStartInfo 'powershell.exe', '-NoProfile -Command "[Console]::In.ReadLine()"'
+`$psi.UseShellExecute = `$false; `$psi.RedirectStandardInput = `$true; `$psi.CreateNoWindow = `$true
+`$child = [Diagnostics.Process]::Start(`$psi)
+Set-Content '$work\pipe-child.txt' `$child.Id
+Start-Sleep 600
+"@ | Set-Content $pipeScript -Encoding UTF8
+    $pipeParent = Start-Process powershell -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$pipeScript`"" -WindowStyle Hidden -PassThru
+    $script:extra += $pipeParent
+    1..40 | ForEach-Object { if (-not (Test-Path "$work\pipe-child.txt")) { Start-Sleep -Milliseconds 250 } }
+    Start-Sleep 2
+    $pipeChild = [int](Get-Content "$work\pipe-child.txt")
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $r = AP -t local handles $pipeChild --names --type File
+    Check 'handles --names: a pipe with a read waiting on it is skipped within a moment, and counted as not looked at' ($r.Code -eq 0 -and $sw.Elapsed.TotalSeconds -lt 8 -and $r.Out -match '(?m)^[1-9]\d* File handles not looked at: asking for the name did not answer') "$([int]$sw.Elapsed.TotalSeconds)s $($r.Out)"
+    Stop-Process -Id $pipeChild, $pipeParent.Id -Force -ErrorAction SilentlyContinue
+
+    # A handle count that grows: --names --interval names what grew.
+    $growScript = Join-Path $work 'grow.ps1'
+    "`$h = New-Object Collections.ArrayList; while (`$true) { [void]`$h.Add([IO.File]::Open('$heldFile', 'Open', 'Read', 'ReadWrite')); Start-Sleep -Milliseconds 250 }" | Set-Content $growScript -Encoding UTF8
+    $grow = Start-Process powershell -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$growScript`"" -WindowStyle Hidden -PassThru
+    $script:extra += $grow
+    Start-Sleep 2
+    $r = AP -t local handles $grow.Id --names --type File --interval 3s
+    Check 'handles --names --interval: the file whose handles grew is listed with how many more' ($r.Out -match "(?m)^File\s+(\d+)\s+\+(\d+)\s+$([regex]::Escape($heldFile))\s*$" -and [int]$Matches[2] -ge 6 -and [int]$Matches[2] -le 16) $r.Out
+    Stop-Process -Id $grow.Id -Force -ErrorAction SilentlyContinue
+
+    $r = AP -t local locks --object "Local\ApVerify.Named.$guid"
+    Check 'locks --object: names the process that has the named mutex open' ($r.Code -eq 0 -and $r.Out -match "(?m)^\s+powershell\.exe \(pid $($named.Id)\): Mutant Local\\ApVerify\.Named\.$guid\s*$") $r.Out
+    $r = AP -t local locks --object "ApVerify.Named.$guid"
+    Check 'locks --object: a bare name finds it under Local\ too' ($r.Out -match "pid $($named.Id)\): Mutant Local\\ApVerify\.Named\.$guid") $r.Out
+    $r = AP -t local locks --object "Global\ApVerify.Named.$guid"
+    Check 'locks --object: a name nobody has open says so, with how many processes were looked at (exit 1)' ($r.Code -eq 1 -and $r.Out -match 'no process that was looked at has it open \(\d+ processes looked at') "$($r.Code) $($r.Out)"
+
+    $r = AP -t local handles $named.Id --gdi
+    Add-Type -Namespace ApVerify -Name Gui -MemberDefinition '[DllImport("user32.dll")] public static extern uint GetGuiResources(IntPtr process, uint flags);'
+    $gdiWindows = [ApVerify.Gui]::GetGuiResources($named.Handle, 0)
+    Check 'handles --gdi: each kind counted as made (bitmaps, brushes, pens, regions)' ($r.Out -match '(?m)^Bitmap\s+120\s*$' -and $r.Out -match '(?m)^Brush\s+30\s*$' -and $r.Out -match '(?m)^Pen\s+20\s*$' -and $r.Out -match '(?m)^Region\s+15\s*$') $r.Out
+    Check 'handles --gdi: the total is the GDI count Windows reports' ($r.Out -match "(\d+) GDI objects in the GDI handle table \(Windows counts (\d+)\)" -and [int]$Matches[1] -eq [int]$Matches[2] -and (Near ([double]$Matches[2]) $gdiWindows 0 2)) "$($r.Out)  (GetGuiResources $gdiWindows)"
+
+    $r = AP -t local proc $named.Id --env --grep '^APVERIFY_ENV='
+    Check 'proc --env: the environment variable the process was started with' ($r.Out -match "(?m)^APVERIFY_ENV=env-check-$guid\s*$" -and $r.Out -match 'environment variables as the process has them now, 1 match') $r.Out
+    $r = AP -t local proc $named.Id
+    Check 'proc: a 64-bit process is not UAC-virtualized' ($r.Out -match '(?m)^\s+user\s.*\svirtualized no\s*$') $r.Out
+    Check 'proc: a GPU line, with the video memory or why it is unknown' ($r.Out -match '(?m)^\s+gpu\s+(no video memory|dedicated \S+\s+shared|\? \()') $r.Out
+
+    $r = AP -t local vmmap $named.Id --strings "ApVerifyMemoryMarker-$guid"
+    Check 'vmmap --strings: finds a string the process holds in memory (UTF-16, a .NET string)' ($r.Code -eq 0 -and $r.Out -match "(?m)^\s*\d+\s+0x[0-9A-F]+\s+utf16\s+.*ApVerifyMemoryMarker-$guid") $r.Out
+    Check 'vmmap --strings: says how much was searched, and that images were left out' ($r.Out -match 'searched \S+ of \S+ committed private and mapped memory \(EXE/DLL images left out: --images\)') $r.Out
+    $r = AP -t local vmmap $named.Id --strings "ApVerifyNotThere-$([Guid]::NewGuid().ToString('N'))"
+    Check 'vmmap --strings: nothing found is exit 1 with 0 matches, not an error' ($r.Code -eq 1 -and $r.Out -match '; 0 distinct texts match, 0 times') "$($r.Code) $($r.Out)"
+    Stop-Process -Id $named.Id -Force -ErrorAction SilentlyContinue
+
+    # ------------------------------------------------------------------ GPU, kernel pool, atoms, DNS names
+    Write-Host "`nGPU, kernel pool, atom tables, DNS names"
+    function Size([string]$s) { if ($s -match '^([\d.]+)([BKMG])$') { [double]$Matches[1] * @{ B = 1; K = 1KB; M = 1MB; G = 1GB }[$Matches[2]] } else { -1 } }
+    $r = AP -t local top --gpu --top 5
+    if ($r.Out -match 'GPU% empty: (.*)') {
+        Check 'top --gpu: without GPU counters it says why' ($r.Code -eq 0 -and $Matches[1].Length -gt 10) $r.Out
+    } else {
+        Check 'top --gpu: GPU%, dedicated and shared columns' ($r.Code -eq 0 -and $r.Out -match 'GPU%\s+DEDICATED\s+SHARED') $r.Out
+        # The process with the most video memory, as the performance counter has it, and what proc says about it.
+        $byPid = @{}
+        foreach ($s in (Get-Counter '\GPU Process Memory(*)\Dedicated Usage' -ErrorAction SilentlyContinue).CounterSamples) { if ($s.InstanceName -match '^pid_(\d+)_') { $byPid[$Matches[1]] = $byPid[$Matches[1]] + $s.CookedValue } }
+        $most = $byPid.GetEnumerator() | Sort-Object Value -Descending | Select-Object -First 1
+        if ($most -and $most.Value -gt 0) {
+            $r = AP -t local proc $most.Key
+            Check 'proc: dedicated video memory is what the performance counter says' ($r.Out -match '(?m)^\s+gpu\s+dedicated (\S+)' -and (Near (Size $Matches[1]) $most.Value 0.1 (8MB))) "$(($r.Out -split "`n" | Where-Object { $_ -match '^\s+gpu' }))  counter: $([int]($most.Value / 1MB))M"
+        }
+    }
+
+    $r = AP -t local mem --pool --top 8
+    if ($r.Out -match 'kernel pool: nonpaged (\S+) and paged (\S+) in (\d+) tags \(Windows counts nonpaged (\S+), paged (\S+):') {
+        Check 'mem --pool: the tagged pool is about what Windows counts (at most its total, most of it)' ((Size $Matches[1]) -le (Size $Matches[4]) * 1.05 -and (Size $Matches[1]) -ge (Size $Matches[4]) * 0.5 -and [int]$Matches[3] -gt 100) $r.Out
+    } else { Check 'mem --pool: totals line' $false $r.Out }
+    Check 'mem --pool: the biggest tags are listed with the driver files that contain them' ($r.Out -match '(?m)^\S{1,4}\s+\S+\s+\S+\s+\d+\s+\S+\.(sys|exe)') $r.Out
+
+    Add-Type -Namespace ApVerify -Name Atoms -MemberDefinition '[DllImport("kernel32.dll", CharSet=CharSet.Unicode)] public static extern uint GlobalGetAtomNameW(ushort a, System.Text.StringBuilder b, int n); [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetClipboardFormatNameW(uint f, System.Text.StringBuilder b, int n);'
+    $sb = New-Object Text.StringBuilder 256; $globalAtoms = 0; $userAtoms = 0
+    for ($atom = 0xC000; $atom -le 0xFFFF; $atom++) { if ([ApVerify.Atoms]::GlobalGetAtomNameW($atom, $sb, 256) -gt 0) { $globalAtoms++ }; if ([ApVerify.Atoms]::GetClipboardFormatNameW($atom, $sb, 256) -gt 0) { $userAtoms++ } }
+    $r = AP -t local mem
+    Check 'mem: atoms in the global and user atom tables are what Windows lists' ($r.Out -match '(?m)^atoms\s+global (\d+) of 16384\s+user (\d+) of 16384' -and (Near ([double]$Matches[1]) $globalAtoms 0 3) -and (Near ([double]$Matches[2]) $userAtoms 0 5)) "$(($r.Out -split "`n" | Where-Object { $_ -match '^atoms' }))  Windows: global $globalAtoms user $userAtoms"
+
+    # A connection to a name the DNS client looked up shows with that name (needs the internet).
+    $conn = New-Object Net.Sockets.TcpClient
+    try { $conn.Connect('github.com', 443) } catch { }
+    if ($conn.Connected) {
+        $r = AP -t local net --pid $PID
+        Check 'net: a remote address is shown with the name it was looked up as (DNS cache)' ($r.Out -match '\d+\.\d+\.\d+\.\d+:443 \(github\.com( \+\d+)?\)' -and $r.Out -match '\(name\) = from this PC''s DNS cache') $r.Out
+    } else { Write-Host '  skipped: no connection to github.com (no internet here)' -ForegroundColor Yellow }
+    $conn.Dispose()
 
     Write-Host "`nsystem numbers"
     $os = Get-CimInstance Win32_OperatingSystem
@@ -1392,10 +1560,117 @@ Write-Output 'script-done'
 
                 # Closing the start screen's window asks for this: it must never cut off a connected PC,
                 # and with nothing connected it must leave no process behind (the exe stays locked otherwise).
+
+                # ------------------------------------------------------------------ trace: failed DNS lookups and TCP connects
+                # Windows lets a standard user trace DNS and TCP on recent builds and refuses the kernel file and registry
+                # providers; elevated, all of it is traced. Either way the answer must say what was not traced.
+                $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+                $tguid = [Guid]::NewGuid().ToString('N').Substring(0, 12)
+                $closedPort = 1; foreach ($candidate in 47913..47999) { if (-not (Get-NetTCPConnection -LocalPort $candidate -ErrorAction SilentlyContinue)) { $closedPort = $candidate; break } }
+                $netScript = Join-Path $work 'net-fail.ps1'
+                @"
+Set-Content '$work\net-ready.txt' 'ready'
+while (-not (Test-Path '$work\net-go.txt')) { Start-Sleep -Milliseconds 100 }
+try { [void][Net.Dns]::GetHostAddresses('apverify-$tguid.invalid') } catch { }
+`$c = New-Object Net.Sockets.TcpClient; try { `$c.Connect('127.0.0.1', $closedPort) } catch { }
+try { [void][IO.File]::OpenRead('$work\no-such-file-$tguid.txt') } catch { }
+Set-Content '$work\net-done.txt' 'done'
+Start-Sleep 60
+"@ | Set-Content $netScript -Encoding UTF8
+                $netHelper = Start-Process powershell -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$netScript`"" -WindowStyle Hidden -PassThru
+                $script:extra += $netHelper
+                1..40 | ForEach-Object { if (-not (Test-Path "$work\net-ready.txt")) { Start-Sleep -Milliseconds 250 } }
+                $r = AP trace start $netHelper.Id
+                if ($r.Code -ne 0) {
+                    Check 'trace start: refused only when nothing asked for can be traced, with the reason' (-not $isAdmin -and $r.Code -eq 2 -and $r.Out -match 'needs agentprobe elevated on the target') "$($r.Code) $($r.Out)"
+                } else {
+                    if ($isAdmin) { Check 'trace start (elevated): files, registry, DNS lookups and TCP connects, nothing refused' ($r.Out -match 'tracing what fails \(files, registry, DNS lookups, TCP connects\)' -and $r.Out -notmatch 'NOT traced') $r.Out }
+                    else { Check 'trace start (not elevated): says files and registry are NOT traced and why' ($r.Out -match '(?m)^NOT traced: files and registry \(access denied: needs agentprobe elevated on the target\)') $r.Out }
+                    Set-Content "$work\net-go.txt" 'go'
+                    1..60 | ForEach-Object { if (-not (Test-Path "$work\net-done.txt")) { Start-Sleep -Milliseconds 250 } }
+                    Start-Sleep 3   # ETW delivers events up to a second or two late
+                    $r = AP trace --max 60
+                    Check 'trace: a DNS name that does not exist, with the name and record type' ($r.Out -match "(?m)^DNS: NAME DOES NOT EXIST\s+\d+\s+powershell\.exe\s+dns\s+apverify-$tguid\.invalid \((A|AAAA)\)") $r.Out
+                    Check 'trace: a TCP connect that was refused, with the address and port' ($r.Out -match "(?m)^CONNECTION REFUSED\s+\d+\s+powershell\.exe\s+connect\s+127\.0\.0\.1:$closedPort\s*$") $r.Out
+                    if ($isAdmin) { Check 'trace: a file that does not exist, as before' ($r.Out -match "(?m)^NAME NOT FOUND\s+\d+\s+powershell\.exe\s+file\s+.*no-such-file-$tguid\.txt") $r.Out }
+                    else { Check 'trace report (not elevated): the missing file kinds are named as missing, not absent' ($r.Out -match '(?m)^NOT traced: files and registry .*missing from this report, not absent') $r.Out }
+                    $r = AP trace stop --status dns
+                    Check 'trace stop --status dns: only the DNS failures' ($r.Out -match 'DNS: NAME DOES NOT EXIST' -and $r.Out -notmatch '(?m)^(CONNECTION REFUSED|NAME NOT FOUND)\s' -and $r.Out -match 'trace stopped') $r.Out
+                    if (-not $isAdmin) {
+                        $r = AP trace start $netHelper.Id --files
+                        Check 'trace start --files without administrator rights: refused with the reason (nothing it asks for can be traced)' ($r.Code -eq 2 -and $r.Out -match 'needs agentprobe elevated on the target') "$($r.Code) $($r.Out)"
+                    }
+                }
+                Stop-Process -Id $netHelper.Id -Force -ErrorAction SilentlyContinue
+
+                # ------------------------------------------------------------------ freeze and limit (put back at --off and at the end)
+                $victimScript = Join-Path $work 'victim.ps1'
+                @"
+Add-Type -AssemblyName System.Windows.Forms
+`$f = New-Object System.Windows.Forms.Form; `$f.Text = 'ApVerify Victim'; `$f.Show()
+`$chunks = New-Object Collections.ArrayList
+while (`$true) {
+    [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 50
+    if (Test-Path '$work\victim-allocate.txt') {
+        Remove-Item '$work\victim-allocate.txt'
+        try { 1..40 | ForEach-Object { [void]`$chunks.Add((New-Object byte[] (20MB))) }; Set-Content '$work\victim-result.txt' "allocated `$(`$chunks.Count)" }
+        catch { Set-Content '$work\victim-result.txt' "out of memory after `$(`$chunks.Count)" }
+        `$chunks.Clear(); [GC]::Collect()
+    }
+}
+"@ | Set-Content $victimScript -Encoding UTF8
+                $victim = Start-Process powershell -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$victimScript`"" -WindowStyle Minimized -PassThru
+                $script:extra += $victim
+                $up = $false; 1..40 | ForEach-Object { if (-not $up) { Start-Sleep -Milliseconds 250; $up = (AP -t local windows 'ApVerify Victim').Out -match 'ApVerify Victim' } }
+                function SuspendedThreads($p) { @((Get-Process -Id $p.Id).Threads | Where-Object { $_.WaitReason -eq 'Suspended' }).Count }
+
+                $r = AP freeze $victim.Id --for 3s
+                Start-Sleep -Milliseconds 500
+                $all = (Get-Process -Id $victim.Id).Threads.Count
+                Check 'freeze --for: every thread of the process is suspended' ($r.Code -eq 0 -and (SuspendedThreads $victim) -eq $all -and $r.Out -match "froze powershell\.exe \($($victim.Id)\): all its threads are suspended.*It resumes at") "$($r.Out)  suspended $(SuspendedThreads $victim) of $all"
+                $w = AP windows 'ApVerify Victim'
+                Check 'windows: a frozen process''s window is marked SUSPENDED (Windows does not call it hung)' ($w.Out -match '(?m)\sSUSPENDED\b.*ApVerify Victim' -and $w.Out -match '(?m)^SUSPENDED = every thread') $w.Out
+                Start-Sleep 4
+                Check 'freeze --for: resumed by itself when the time is up' ((SuspendedThreads $victim) -eq 0) "suspended $(SuspendedThreads $victim)"
+                $r = AP freeze $victim.Id --off
+                Check 'freeze --off after it already resumed: says this session froze nothing of that name (exit 2)' ($r.Code -eq 2 -and $r.Out -match 'has not frozen') "$($r.Code) $($r.Out)"
+                $svchost = Get-Process svchost -ErrorAction SilentlyContinue | Select-Object -First 1
+                if ($svchost) {
+                    $r = AP freeze $svchost.Id
+                    Check 'freeze: Windows'' own processes are refused, nothing changed' ($r.Code -eq 2 -and $r.Out -match 'part of Windows' -and $r.Out -match 'Nothing was changed') "$($r.Code) $($r.Out)"
+                }
+                $r = AP -t local freeze $victim.Id
+                Check 'freeze is refused for -t local (nothing would put it back)' ($r.Code -ne 0 -and $r.Out -match 'needs a real session' -and (SuspendedThreads $victim) -eq 0) "$($r.Code) $($r.Out)"
+
+                $before = Get-Process -Id $victim.Id
+                $oldAffinity = [int64]$before.ProcessorAffinity; $oldPriority = "$($before.PriorityClass)"
+                $r = AP limit $victim.Id --cores 1 --priority below --memory 200MB
+                $now = Get-Process -Id $victim.Id
+                Check 'limit: one core and below-normal priority, as Windows reports them' ($r.Code -eq 0 -and [int64]$now.ProcessorAffinity -eq 1 -and "$($now.PriorityClass)" -eq 'BelowNormal' -and $r.Out -match 'runs on CPU 0 \(1 of \d+\); priority below normal \(was normal\); may commit at most 200M') "$($r.Out)  affinity $($now.ProcessorAffinity) priority $($now.PriorityClass)"
+                Remove-Item "$work\victim-result.txt" -ErrorAction SilentlyContinue
+                Set-Content "$work\victim-allocate.txt" 'go'
+                1..60 | ForEach-Object { if (-not (Test-Path "$work\victim-result.txt")) { Start-Sleep -Milliseconds 250 } }
+                $result = Get-Content "$work\victim-result.txt" -ErrorAction SilentlyContinue
+                Check 'limit --memory: allocations beyond the limit fail in the process (800 MB asked, 200 MB allowed)' ("$result" -match '^out of memory after (\d+)$' -and [int]$Matches[1] -lt 10) "$result"
+                $r = AP limit $victim.Id --off
+                $now = Get-Process -Id $victim.Id
+                Check 'limit --off: affinity and priority are put back as they were' ($r.Code -eq 0 -and [int64]$now.ProcessorAffinity -eq $oldAffinity -and "$($now.PriorityClass)" -eq $oldPriority -and $r.Out -match 'no memory limit') "$($r.Out)  affinity $($now.ProcessorAffinity) priority $($now.PriorityClass)"
+                Remove-Item "$work\victim-result.txt" -ErrorAction SilentlyContinue
+                Set-Content "$work\victim-allocate.txt" 'go'
+                1..60 | ForEach-Object { if (-not (Test-Path "$work\victim-result.txt")) { Start-Sleep -Milliseconds 250 } }
+                Check 'limit --off: the memory limit is lifted (800 MB can be allocated again)' ("$(Get-Content "$work\victim-result.txt" -ErrorAction SilentlyContinue)" -eq 'allocated 40') "$(Get-Content "$work\victim-result.txt" -ErrorAction SilentlyContinue)"
+
+                # Frozen and limited when the session ends: `end` puts both back (checked after `end` below).
+                [void](AP limit $victim.Id --cores 1)
+                [void](AP freeze $victim.Id)
+
                 $k = AP stop --if-idle
                 Check 'stop --if-idle keeps the background process while a PC is connected' ($k.Out -match 'kept running: 1 target PC is connected' -and (AP list).Out -match '(?m)^verify\s') $k.Out
                 $e = AP -t verify end
                 Check 'end closes the session and removes the workspace' ($e.Code -eq 0 -and $share.WaitForExit(8000)) $e.Out
+                $now = Get-Process -Id $victim.Id -ErrorAction SilentlyContinue
+                Check 'end puts back what freeze and limit changed, and says so' ($e.Out -match "put back: (.*, )?limits on powershell\.exe \(pid $($victim.Id)\), freeze of powershell\.exe \(pid $($victim.Id)\)" -and $now -and (SuspendedThreads $victim) -eq 0 -and [int64]$now.ProcessorAffinity -eq $oldAffinity) "$($e.Out)  suspended $(SuspendedThreads $victim) affinity $($now.ProcessorAffinity)"
+                Stop-Process -Id $victim.Id -Force -ErrorAction SilentlyContinue
                 if ($elevated) {
                     $after = @(Get-NetFirewallApplicationFilter -Program $fwApp -ErrorAction SilentlyContinue)
                     $block = Get-NetFirewallRule -DisplayName 'agentprobe verify block' -ErrorAction SilentlyContinue
@@ -1499,7 +1774,7 @@ Write-Output 'script-done'
     }
 }
 finally {
-    foreach ($p in @($helper, $leak, $form, $leak2, $watchParent)) { if ($p -and -not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } }
+    foreach ($p in @($helper, $leak, $form, $leak2, $watchParent) + $script:extra) { if ($p -and -not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } }
     Pop-Location
     Remove-Item $work -Recurse -Force -ErrorAction SilentlyContinue
 }

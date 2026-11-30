@@ -409,6 +409,19 @@ internal static unsafe partial class DeviceTools
         return Task.FromResult(0);
     }
 
+    /// <summary>
+    /// The files of the kernel drivers that run now (as services), plus the kernel and the window manager's drivers,
+    /// which have no service entry. Files that do not exist are left out.
+    /// </summary>
+    internal static List<string> RunningDriverFiles()
+    {
+        var system = Environment.GetFolderPath(Environment.SpecialFolder.System);
+        var files = new List<string> { Path.Combine(system, "ntoskrnl.exe"), Path.Combine(system, "win32kbase.sys"), Path.Combine(system, "win32kfull.sys"), Path.Combine(system, "win32k.sys") };
+        foreach (var (name, _, _, _) in SystemTools.Services(0x0B, 1))
+            if (ImagePath(name) is { } path) files.Add(path);
+        return files.Where(File.Exists).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+    }
+
     /// <summary>A driver service's file, as the service entry names it.</summary>
     private static string? ImagePath(string service)
     {

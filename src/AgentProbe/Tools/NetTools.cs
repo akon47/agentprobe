@@ -18,6 +18,7 @@ internal static class NetTools
             """
             net [--name PROCESS | --pid N] [--port N] [--listen] [--all]
               Listeners, plus established connections summarized per process (--all lists each connection).
+              A remote address is followed by the host name it was looked up as, when this PC's DNS cache has it.
             net check <host:port> [more...]
               From the target: DNS lookup, TCP connect and time for each endpoint; also shows proxy settings.
               Answers "the app cannot reach the server on that PC" without guessing.
@@ -102,6 +103,15 @@ internal static class NetTools
         if (a.Get("port") is { } portText && int.TryParse(portText, out var port)) conns = conns.Where(c => c.LocalPort == port || c.RemotePort == port);
         var all = conns.ToList();
         string Owner(Conn c) => $"{names.GetValueOrDefault(c.Pid, "?")}({c.Pid})";
+        Dictionary<string, List<string>>? dns = null;
+        var named = false;
+        string Remote(Conn c)
+        {
+            dns ??= DnsCache.NamesByAddress();
+            if (!dns.TryGetValue(c.Remote, out var hosts) || hosts.Count == 0) return $"{c.Remote}:{c.RemotePort}";
+            named = true;
+            return $"{c.Remote}:{c.RemotePort} ({hosts[0]}{(hosts.Count > 1 ? $" +{hosts.Count - 1}" : "")})";
+        }
 
         var listeners = all.Where(c => c.Proto.StartsWith("tcp", StringComparison.Ordinal) && c.State == 2)
             .GroupBy(c => (c.LocalPort, c.Pid)).OrderBy(g => g.Key.LocalPort).ToList();
@@ -117,7 +127,7 @@ internal static class NetTools
         {
             ctx.Out.WriteLine($"connections (tcp): {live.Count}");
             var t = new Table("PROCESS", "LOCAL", "REMOTE", "STATE");
-            foreach (var c in live.OrderBy(c => c.Pid).Take(300)) t.Add(Owner(c), $"{c.Local}:{c.LocalPort}", $"{c.Remote}:{c.RemotePort}", State(c.State));
+            foreach (var c in live.OrderBy(c => c.Pid).Take(300)) t.Add(Owner(c), $"{c.Local}:{c.LocalPort}", IPAddress.IsLoopback(IPAddress.Parse(c.Remote)) ? $"{c.Remote}:{c.RemotePort}" : Remote(c), State(c.State));
             if (t.Count > 0) ctx.Out.Write(t.ToString());
         }
         else
@@ -126,7 +136,7 @@ internal static class NetTools
             var t = new Table("PROCESS", ">COUNT", "REMOTE ENDPOINTS");
             foreach (var g in live.GroupBy(c => c.Pid).OrderByDescending(g => g.Count()).Take(25))
             {
-                var remotes = g.Where(c => !IPAddress.IsLoopback(IPAddress.Parse(c.Remote))).GroupBy(c => $"{c.Remote}:{c.RemotePort}").Select(x => x.Key).Take(4).ToList();
+                var remotes = g.Where(c => !IPAddress.IsLoopback(IPAddress.Parse(c.Remote))).GroupBy(c => $"{c.Remote}:{c.RemotePort}").Select(x => Remote(x.First())).Take(4).ToList();
                 t.Add(Owner(g.First()), g.Count(), remotes.Count > 0 ? string.Join(" ", remotes) : "(loopback only)");
             }
 
@@ -135,6 +145,7 @@ internal static class NetTools
 
         var udp = all.Count(c => c.Proto.StartsWith("udp", StringComparison.Ordinal));
         ctx.Out.WriteLine($"udp endpoints: {udp}");
+        if (named) ctx.Out.WriteLine("(name) = from this PC's DNS cache: a name looked up recently that resolved to that address (+N: more names share it). No name: not in the cache, or a literal address.");
         return Task.FromResult(0);
     }
 

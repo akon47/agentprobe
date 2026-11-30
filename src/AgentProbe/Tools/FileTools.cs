@@ -5,6 +5,7 @@ using System.Reflection.PortableExecutable;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
+using AgentProbe.Native;
 using AgentProbe.Util;
 
 namespace AgentProbe.Tools;
@@ -57,8 +58,15 @@ internal static partial class FileTools
                          .NET assembly the string literals of its code (#US, the messages it can log). "Can this
                          deployed build write that log line?" Each text once, with its offset; the first 256 MB.
             """, StatAsync) { Quiet = true },
-        new("locks", "Files", "Which processes keep a file open (why it cannot be deleted/replaced)",
-            "locks <file> [more files...]", LocksAsync) { Quiet = true },
+        new("locks", "Files", "Which processes keep a file open (why it cannot be deleted/replaced), or a named mutex/event",
+            """
+            locks <file> [more files...]
+            locks --object <name>
+              --object: which processes have a named kernel object open: a mutex, event, semaphore, section or
+              job ("Local\MyApp.SingleInstance", "Global\X", or the bare name for both). "The app says it is
+              already running" is a single-instance mutex that another process still has open. Only processes
+              agentprobe may open are looked at; the answer says how many could not be.
+            """, LocksAsync) { Quiet = true },
     ];
 
     private static async Task<int> PullAsync(ToolContext ctx, string[] args)
@@ -575,6 +583,9 @@ internal static partial class FileTools
 
     private static Task<int> LocksAsync(ToolContext ctx, string[] args)
     {
+        var a = ArgParser.Parse(args);
+        if (a.Get("object") is { } objectName) return Task.FromResult(ObjectHolders(ctx, objectName));
+        if (a.Has("object")) return Task.FromResult(ctx.Fail("locks: --object needs a name, e.g. Local\\MyApp.SingleInstance"));
         if (args.Length == 0) return Task.FromResult(ctx.Fail("locks: which file?"));
         foreach (var arg in args)
         {
@@ -586,6 +597,50 @@ internal static partial class FileTools
         }
 
         return Task.FromResult(0);
+    }
+
+    private static readonly HashSet<string> NamedObjectTypes = new(StringComparer.Ordinal) { "Mutant", "Event", "Semaphore", "Section", "Job", "Timer" };
+
+    /// <summary>Every process that has a handle to the named object, found by the names of their handles.</summary>
+    private static int ObjectHolders(ToolContext ctx, string wanted)
+    {
+        wanted = wanted.Trim().Trim('"');
+        var bare = !wanted.StartsWith(@"Local\", StringComparison.OrdinalIgnoreCase) && !wanted.StartsWith(@"Global\", StringComparison.OrdinalIgnoreCase) && !wanted.StartsWith('\\');
+        bool Matches(string name) => name.Equals(wanted, StringComparison.OrdinalIgnoreCase) ||
+                                     (bare && name.IndexOf('\\') is var i and > 0 && name[(i + 1)..].Equals(wanted, StringComparison.OrdinalIgnoreCase));
+
+        var names = new HandleNames.Names();
+        var all = HandleSnapshot.Handles();
+        var found = new List<string>();
+        var closed = 0;
+        var looked = 0;
+        foreach (var (pid, handles) in all.OrderBy(kv => kv.Key))
+        {
+            if (pid is 0 or 4 || pid == Environment.ProcessId) continue;
+            var objects = handles.Where(h => NamedObjectTypes.Contains(h.type)).ToList();
+            if (objects.Count == 0) continue;
+            var read = HandleNames.Read(pid, NamedObjectTypes.Contains, objects, names);
+            if (read == null)
+            {
+                closed++;
+                continue;
+            }
+
+            looked++;
+            foreach (var ((type, name), count) in read.Counts.Where(kv => Matches(kv.Key.name)))
+                found.Add($"{names.Processes.GetValueOrDefault(pid, "?")} (pid {pid}): {type} {name}{(count > 1 ? $" x{count}" : "")}");
+        }
+
+        var scope = $"{looked} processes looked at" + (closed > 0 ? $"; {closed} could not be opened (other users' or protected processes{(Environment.IsPrivilegedProcess ? "" : ": run agentprobe elevated on the target to see them")})" : "");
+        if (found.Count == 0)
+        {
+            ctx.Out.WriteLine($"{wanted}: no process that was looked at has it open ({scope})");
+            return 1;
+        }
+
+        ctx.Out.WriteLine($"{wanted}: open in {found.Count} place{(found.Count == 1 ? "" : "s")} ({scope})");
+        foreach (var f in found) ctx.Out.WriteLine("  " + f);
+        return 0;
     }
 
     /// <summary>Restart Manager answers "who has this file open" without touching other processes' handles.</summary>

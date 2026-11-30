@@ -47,9 +47,10 @@ This is the short guide. Topics to read when you need them are listed at the end
 | Why does it work on my PC but not there? | `compare <target> local` (add `--dir <app folder>`) |
 | Why does the app not start? | `triage <app>` (where it is installed), `start --exe <path>` or `start --lnk <shortcut>` (the exit code, named), `deps <exe>`, `deps <exe> --run` (.NET host), then `stat <exe>`, `crashes`, `events` |
 | Is it running? How big? | `ps <name>`, `proc <name>` |
-| What is using the CPU? Which thread? | `top`, `threads <pid>` (`--grep <name>`, `--by-name`) |
-| Is it frozen? Where is it stuck? | `windows` (NOT RESPONDING), `threads <pid>`, `stacks <pid>`, then `dump <pid>` |
-| Is it leaking memory / handles / GDI objects? | `watch start <name>` ... run scenario for 2+ minutes ... `watch`; `handles <pid> --interval 30s`; `vmmap <pid> --interval 30s` |
+| What is using the CPU? The GPU? Which thread? | `top` (`--gpu`), `threads <pid>` (`--grep <name>`, `--by-name`) |
+| Is it frozen? Where is it stuck? | `windows` (NOT RESPONDING), `stacks <pid>` (what each thread waits for and who holds it; `! DEADLOCK`; .NET frames), then `dump <pid>` |
+| Is it leaking memory / handles / GDI objects? | `watch start <name>` ... run scenario for 2+ minutes ... `watch`; `handles <pid> --names --interval 30s` (which file, key or object); `handles <pid> --gdi` (which GDI kind); `vmmap <pid> --interval 30s` |
+| Is a driver leaking kernel memory? | `mem --pool --interval 60s` (the tag that grows, and the driver file it is in) |
 | .NET app: how many objects of a type are alive, and what holds them? | `heap <name> --windows`, `heap <name> --live --type "A,B"`, `heap <name> --why <Type>`, `heap <name> --show <Type> --fields a,b` |
 | Which file or registry access fails? | `trace start <name>` ... reproduce ... `trace` (needs an elevated target) |
 | Did it crash? Why? | `crashes`, `events --level error`, `watch` (exit codes), `crashdumps on` before reproducing |
@@ -57,9 +58,12 @@ This is the short guide. Topics to read when you need them are listed at the end
 | Which driver, which device? Is the card there, at what PCIe link? Too hot? | `drivers`, `devices --grep <VEN_xxxx\|name> --long`, `sensors` |
 | What does the app log? | `read <file> --new` / `--grep` / `--between 12:02 12:05`, `dbg` (OutputDebugString), `logs <job>` |
 | Which DLL version did it load, from where? | `modules <pid> --grep <name>` |
+| Which server, path or setting is it really using? | `proc <pid> --env --grep <name>`, `vmmap <pid> --strings 'https?://\S+'`, `net --name <app>` (with host names) |
+| Works as admin only? Settings not saved? | `proc <name>` (elevated, UAC virtualization), `trace start <name>` (ACCESS DENIED) |
 | Can this installed build write that log line? | `stat <exe or dll> --strings <regex>` |
-| Who holds this file open? | `locks <file>` |
-| Can it reach the server? Who listens on the port? | `net check host:port`, `net --listen`, `net --name <app>` |
+| Who holds this file open? "Already running"? | `locks <file>`, `locks --object Local\MyApp.SingleInstance` |
+| Can it reach the server? Who listens on the port? | `net check host:port`, `net --listen`, `net --name <app>`; `trace start <app>` (failed DNS lookups and connects) |
+| What does the app do when its server hangs, or on a weak PC? | `freeze <pid> --for 30s`, `limit <pid> --cores 1 --memory 300MB` (put back at `--off` and at `end`) |
 | What did the installer / update change? | `envsnap --save before` ... `envsnap --diff before` (`--dir`, `--reg`) |
 | What is in this window? Press a button, fill a field | `ui <window>` (controls as text with their state), `ui click <name>`, `ui set <name> <text>`, `ui get <name>`, `ui rclick` / `dblclick` |
 | Did that have the effect I expect? | it is in the action's own answer; later: `expect --ui <name> --has <regex>`, `wait --ui ...`, `ui <window> --diff` |
@@ -326,6 +330,22 @@ agentprobe dump MyApp --full --keep-remote # native heap, or a 32-bit .NET app: 
                                            # (it is often gigabytes); without --keep-remote it comes to this PC
 ```
 
+Frozen window:
+```
+agentprobe windows                        # NOT RESPONDING (a process stopped with `freeze` shows SUSPENDED)
+agentprobe stacks MyApp                   # "> waits for ..." under each stack; "! DEADLOCK:" when threads wait for each other
+agentprobe stacks MyApp --tid 4128 --frames 40   # the UI thread, deeper
+agentprobe dump MyApp --full --keep-remote       # only if that does not say enough
+```
+
+The other side of a hang (a client's timeout and reconnect, a watchdog), and a weak PC:
+```
+agentprobe freeze MyServer --for 30s      # every thread suspended; resumes by itself
+agentprobe limit MyApp --cores 1 --priority below   # races and ordering bugs show more often
+agentprobe limit MyApp --memory 300MB     # allocations beyond it fail: the out-of-memory path
+agentprobe limit MyApp --off              # (and `end` puts back whatever is still frozen or limited)
+```
+
 Crash on start:
 ```
 agentprobe triage MyApp                   # not running: where it is installed, and the shortcut that starts it
@@ -372,7 +392,22 @@ one call (`--type "A,B"`) rather than one call each. `heap --show` prints fields
 enums as numbers. `threads` shows a thread's name only when the app set one that Windows knows (.NET Core and later,
 native code); .NET Framework names stay empty. `read --between` goes by the time of day at the start of each line
 and knows nothing about dates. `stacks` names internal functions as module+offset unless a PDB is present, and
-cannot walk managed/JIT frames. `trace` says so if events were dropped. `kill --pid` ends that one process; add
+cannot walk managed/JIT frames. `trace` says so if events were dropped.
+
+`stacks` "waits for" lines come from two places. Windows' wait chains name the owner of a critical section or mutex,
+the thread whose window a SendMessage waits for and the server of an ALPC/RPC call; an event or a semaphore has no
+owner, so a wait on one says nothing. In a .NET process the runtime gives the owner of each `lock` (Monitor) and
+System.Threading.Lock; which lock a thread waits for is the one its stack refers to that another thread holds, and
+when that is not one object the line says it could not tell. Reading the .NET side pauses the whole process for the
+time the answer gives (usually well under a second); `--native` does not.
+
+`handles --names` copies each handle into agentprobe for a moment to ask its name; a pipe or console with a read
+waiting on it would make that question wait too, so it is given up on after half a second and counted as not looked at.
+`handles --gdi` reads the GDI handle table Windows shares with the process; the table keeps only the low 16 bits of a
+process id and the answer names any process that shares them. Host names in `net` come from this PC's DNS cache: a
+name looked up recently that resolved to that address, not a reverse lookup. In `mem --pool` the driver files of a tag
+are the running drivers whose file contains those four bytes: the likely owner, not proof. `freeze` suspends every
+thread; Windows does not mark such a window NOT RESPONDING (`windows` says SUSPENDED). `kill --pid` ends that one process; add
 `--tree` to include what it started. `boots` and `crashes --system` read the System log, which keeps a limited amount: they say how far back it reaches.
 
 <!-- topic: targets | several targets at once, which PC a command goes to, versions and updates -->

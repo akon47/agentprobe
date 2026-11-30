@@ -701,7 +701,7 @@ internal static class LocalRunner
         if (tool.Name is "reboot" or "end") return Write(error, $"{tool.Name} is not available for -t local.");
 
         // Every -t local call is a new process, so anything that remembers state between calls cannot work here.
-        var stateful = tool.Name is "watch" or "dbg" or "trace" or "start" or "jobs" or "logs" or "history" or "result" or "crashdumps" or "wpr"
+        var stateful = tool.Name is "watch" or "dbg" or "trace" or "start" or "jobs" or "logs" or "history" or "result" or "crashdumps" or "wpr" or "freeze" or "limit"
                        || (tool.Name == "read" && args.Contains("--new"))
                        || (tool.Name == "envsnap" && (args.Contains("--save") || args.Contains("--diff")))
                        || (tool.Name is "ui" or "screenshot" && args.Contains("--diff"))

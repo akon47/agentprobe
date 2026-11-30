@@ -25,8 +25,12 @@ internal static partial class SystemTools
         new("mem", "System", "Memory: physical, commit, kernel pools, standby lists, biggest consumers (RAMMap-style)",
             """
             mem [--top 12]
+            mem --pool [--interval 30s] [--top 15] [--grep TAG]
               Commit near its limit means allocations start failing even with free RAM. Rising nonpaged pool is a driver leak.
               Standby/modified page lists need agentprobe to run elevated on the target.
+              --pool: kernel pool by tag, as poolmon shows it: bytes and outstanding allocations per four-letter tag,
+              with the running driver files that contain that tag (the likely owner). With --interval: which tag
+              grew. A driver that leaks is a tag that keeps growing; `drivers` then gives its version and date.
             """, MemAsync) { Quiet = true },
         new("reg", "System", "Read a registry key compactly",
             """
@@ -261,7 +265,8 @@ internal static partial class SystemTools
 
     private static unsafe Task<int> MemAsync(ToolContext ctx, string[] args)
     {
-        var a = ArgParser.Parse(args);
+        var a = ArgParser.Parse(args, "pool");
+        if (a.Flag("pool")) return PoolAsync(ctx, a);
         var o = ctx.Out;
         var m = Memory();
         Win32.GetPerformanceInfo(out var pi, (uint)sizeof(PERFORMANCE_INFORMATION));
@@ -272,6 +277,8 @@ internal static partial class SystemTools
         o.WriteLine($"commit    {Format.Bytes(commit)} of {Format.Bytes(limit)} limit ({Format.Pct(commitPct)}%)  peak {Format.Bytes((long)pi.CommitPeak * page)}{(commitPct >= 90 ? "  ! near the commit limit: allocations will start failing" : "")}");
         o.WriteLine($"kernel    paged pool {Format.Bytes((long)pi.KernelPaged * page)}  nonpaged pool {Format.Bytes((long)pi.KernelNonpaged * page)}  file cache {Format.Bytes((long)pi.SystemCache * page)}");
         o.WriteLine($"objects   {pi.ProcessCount} processes  {pi.ThreadCount} threads  {pi.HandleCount} handles");
+        var atoms = Atoms();
+        o.WriteLine($"atoms     global {atoms.global} of {AtomCapacity}  user {atoms.user} of {AtomCapacity} (window classes, window messages, clipboard formats)" + AtomWarning(atoms));
 
         // Page lists (what RAMMap shows) need SeProfileSingleProcessPrivilege, i.e. an elevated agentprobe.
         if (Win32.EnablePrivilege("SeProfileSingleProcessPrivilege"))
@@ -299,6 +306,116 @@ internal static partial class SystemTools
         o.Write(t.ToString());
         o.WriteLine($"all processes: private {Format.Bytes(all.Sum(p => p.PrivateBytes))}  working set {Format.Bytes(all.Sum(p => p.WorkingSet))}");
         return Task.FromResult(0);
+    }
+
+    // ------------------------------------------------------------------ atoms
+
+    /// <summary>String atoms each table can hold (0xC000 to 0xFFFF).</summary>
+    private const int AtomCapacity = 0x4000;
+
+    /// <summary>
+    /// How full the two atom tables of this desktop's window station are: the global one (GlobalAddAtom, DDE) and
+    /// the user one, which holds the names of registered window classes, window messages and clipboard formats.
+    /// A full table makes RegisterClass / RegisterWindowMessage fail: windows that do not open, odd "not enough
+    /// storage" errors. The most frequent names (digits folded) point at the program that keeps adding them.
+    /// </summary>
+    internal static unsafe (int global, int user, List<(string pattern, int count)> top) Atoms()
+    {
+        int global = 0, user = 0;
+        var patterns = new Dictionary<string, int>(StringComparer.Ordinal);
+        var name = stackalloc char[256];
+        for (var atom = 0xC000; atom <= 0xFFFF; atom++)
+        {
+            if (GlobalGetAtomNameW((ushort)atom, name, 256) > 0) global++;
+            var length = GetClipboardFormatNameW((uint)atom, name, 256);
+            if (length <= 0) continue;
+            user++;
+            var pattern = AtomDigits().Replace(new string(name, 0, length), "#");
+            patterns[pattern] = patterns.GetValueOrDefault(pattern) + 1;
+        }
+
+        return (global, user, patterns.OrderByDescending(kv => kv.Value).Take(3).Select(kv => (kv.Key, kv.Value)).ToList());
+    }
+
+    /// <summary>Empty unless a table is 75% full or more; then what fails and which names fill it.</summary>
+    private static string AtomWarning((int global, int user, List<(string pattern, int count)> top) atoms)
+    {
+        var parts = new List<string>();
+        if (atoms.user >= AtomCapacity * 3 / 4) parts.Add($"the user atom table is {100 * atoms.user / AtomCapacity}% full: registering a window class, window message or clipboard format will fail. Most frequent names: " + string.Join(", ", atoms.top.Select(t => $"{t.pattern} x{t.count}")));
+        if (atoms.global >= AtomCapacity * 3 / 4) parts.Add($"the global atom table is {100 * atoms.global / AtomCapacity}% full: GlobalAddAtom (DDE, some frameworks) will fail");
+        return parts.Count > 0 ? "  ! " + string.Join("; ", parts) : "";
+    }
+
+    [System.Text.RegularExpressions.GeneratedRegex(@"[0-9A-Fa-f]{8,}|\d+")]
+    private static partial System.Text.RegularExpressions.Regex AtomDigits();
+
+    [LibraryImport("kernel32.dll")]
+    private static unsafe partial uint GlobalGetAtomNameW(ushort atom, char* buffer, int size);
+
+    [LibraryImport("user32.dll")]
+    private static unsafe partial int GetClipboardFormatNameW(uint format, char* buffer, int size);
+
+    private static async Task<int> PoolAsync(ToolContext ctx, ArgParser a)
+    {
+        var before = default(Dictionary<string, PoolTags.Tag>);
+        var interval = a.GetDuration("interval");
+        string? problem;
+        if (interval != null)
+        {
+            before = PoolTags.Read(out problem);
+            if (before == null) return ctx.Fail($"mem --pool: {problem}.");
+            await Task.Delay(interval.Value, ctx.Ct);
+        }
+
+        var now = PoolTags.Read(out problem);
+        if (now == null) return ctx.Fail($"mem --pool: {problem}.");
+        var pi = Performance();
+        var page = (long)pi.PageSize;
+        var grep = a.Get("grep");
+        long Change(PoolTags.Tag t) => before == null ? 0 : t.NonPaged + t.Paged - (before.TryGetValue(t.Name, out var b) ? b.NonPaged + b.Paged : 0);
+        var rows = now.Values.Where(t => grep == null || t.Name.Contains(grep, StringComparison.OrdinalIgnoreCase))
+            .OrderByDescending(t => before != null ? Change(t) : t.NonPaged + t.Paged).ToList();
+        var top = a.GetInt("top", 15);
+        var shown = rows.Take(top).ToList();
+
+        ctx.Out.WriteLine($"kernel pool: nonpaged {Format.Bytes(now.Values.Sum(t => t.NonPaged))} and paged {Format.Bytes(now.Values.Sum(t => t.Paged))} in {now.Count} tags " +
+                          $"(Windows counts nonpaged {Format.Bytes((long)pi.KernelNonpaged * page)}, paged {Format.Bytes((long)pi.KernelPaged * page)}: allocations of a page or more are counted there too)" +
+                          (before != null ? $"; change over {Format.Duration(interval!.Value)} in CHANGE" : ""));
+        if (shown.Count == 0)
+        {
+            ctx.Out.WriteLine("[no tag matches]");
+            return 0;
+        }
+
+        var files = DeviceTools.RunningDriverFiles();
+        var owners = PoolTags.FindInFiles(shown.Select(t => t.Name), files, TimeSpan.FromSeconds(6), out var searched);
+        var windows = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+        string Owner(string tag)
+        {
+            if (!owners.TryGetValue(tag, out var list) || list.Count == 0) return searched < files.Count ? "?" : "-";
+            return string.Join(" ", list.Take(3)) + (list.Count > 3 ? $" +{list.Count - 3}" : "");
+        }
+
+        var t = before != null ? new Table("TAG", ">NONPAGED", ">PAGED", ">CHANGE", ">ALLOCATIONS", ">CHANGE ", "IN DRIVER FILES") : new Table("TAG", ">NONPAGED", ">PAGED", ">ALLOCATIONS", "IN DRIVER FILES");
+        foreach (var tag in shown)
+        {
+            var outstanding = tag.NonPagedOutstanding + tag.PagedOutstanding;
+            if (before != null)
+            {
+                var old = before.TryGetValue(tag.Name, out var b) ? b.NonPagedOutstanding + b.PagedOutstanding : 0;
+                t.Add(tag.Name, Format.Bytes(tag.NonPaged), Format.Bytes(tag.Paged), Change(tag) is var c and not 0 ? Format.SignedBytes(c) : "", outstanding, outstanding - old is var d and not 0 ? d.ToString("+0;-0") : "", Owner(tag.Name));
+            }
+            else
+            {
+                t.Add(tag.Name, Format.Bytes(tag.NonPaged), Format.Bytes(tag.Paged), outstanding, Owner(tag.Name));
+            }
+        }
+
+        ctx.Out.Write(t.ToString());
+        if (rows.Count > top) ctx.Out.WriteLine($"… {rows.Count - top} more tags (--top, --grep)");
+        ctx.Out.WriteLine($"IN DRIVER FILES = the running drivers whose file contains the tag's four bytes: the likely owner, not proof (a common word can occur anywhere; Windows' own tags show ntoskrnl.exe). " +
+                          (searched < files.Count ? $"Only {searched} of {files.Count} driver files were searched (time limit): ? = not found in those." : $"All {files.Count} running driver files were searched: - = in none of them (a driver loaded without a service, or a tag built at run time)."));
+        return 0;
     }
 
     // ------------------------------------------------------------------ triage
@@ -369,6 +486,13 @@ internal static partial class SystemTools
         var secure = SystemPrompts.SecureDesktopShowing();
         if (secure) o.WriteLine("prompt   the secure desktop is showing (a UAC prompt, the lock screen or Ctrl+Alt+Del)");
         if (prompts.Count > 0 || secure) findings.Add("a system dialog is waiting on the screen (firewall, UAC, credentials, a file picker): the person at the PC has to answer it before what caused it continues. " + SystemPrompts.Effect);
+        var atoms = Atoms();
+        if (AtomWarning(atoms) is { Length: > 0 } atomWarning)
+        {
+            o.WriteLine("atoms   " + atomWarning.TrimStart(' ', '!'));
+            findings.Add("an atom table is nearly full: a program keeps registering window classes, messages or clipboard formats under new names. Find it by the names above; ending it frees its window classes (a registered message or clipboard format stays until the user logs off)");
+        }
+
         var pendingReboot = PendingReboot();
         if (pendingReboot) o.WriteLine("reboot   a restart is pending (updates/installers)");
 

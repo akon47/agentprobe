@@ -17,16 +17,21 @@ internal static partial class ProcessTools
               name filters by substring of the image name. Memory is private bytes (what leaks show up in).
               --tree shows parent/child nesting; --cmd adds the command line; --user adds the account.
             """, PsAsync) { Quiet = true },
-        new("top", "Processes", "Who is using CPU right now (sampled) and whose memory is moving",
+        new("top", "Processes", "Who is using CPU and GPU right now (sampled) and whose memory is moving",
             """
-            top [--interval 1s] [--top 15] [name]
+            top [--interval 1s] [--top 15] [--gpu] [name]
               CPU% is of the whole machine (like Task Manager). Also shows memory change and I/O during the interval.
+              GPU% is the process's busiest GPU engine (3D, video decode, copy...), as Task Manager's GPU column.
+              --gpu sorts by GPU% and adds the video memory each process holds (dedicated on the card, shared in RAM).
             """, TopAsync) { Quiet = true },
         new("proc", "Processes", "Everything about one process on one screen",
             """
-            proc <pid|name> [--modules] [--threads] [--handles]
-              Path, command line, user, integrity, bitness, version, memory + peaks, handles, GDI/USER objects,
-              windows (and whether they are hung), children. Flags append the matching detail section.
+            proc <pid|name> [--modules] [--threads] [--handles] [--env [--grep REGEX]]
+              Path, command line, user, integrity, elevated, UAC virtualization (writes to Program Files/HKLM
+              redirected to the VirtualStore), bitness, version, memory + peaks, GPU memory, handles, GDI/USER
+              objects, windows (whether they are hung) and DPI awareness, children. Flags append the matching
+              detail section. --env: the process's environment variables as it has them NOW (not as a new process
+              would get them: an app started by a service, a launcher or a script can see another PATH).
             """, ProcAsync) { Quiet = true },
         new("threads", "Processes", "Threads of a process with CPU use, state and start module (find the busy or stuck thread)",
             """
@@ -46,10 +51,19 @@ internal static partial class ProcessTools
             modules <pid|name> [--grep REGEX] [--all]
               Windows system DLLs are summarized unless --all or --grep is given. Shows version and full path.
             """, ModulesAsync) { Quiet = true },
-        new("handles", "Processes", "Open handles of a process by type (which kind is leaking)",
+        new("handles", "Processes", "Open handles of a process by type, and what they refer to (which kind is leaking, and which file/key/object)",
             """
-            handles <pid|name> [--interval 10s]
+            handles <pid|name> [--interval 10s] [--names] [--type File,Key] [--grep REGEX] [--top 30]
+            handles <pid|name> --gdi [--interval 10s]
               Counts per object type. With --interval, samples twice and shows what grew.
+              --names: what the handles refer to, grouped by name with a count: file paths, registry keys, named
+              events/mutexes/sections (Local\X, Global\X), pipes (\\.\pipe\X), sockets, and the process or thread
+              a Process/Thread handle points at ("MyChild.exe, ended  x400" is a leak of handles to child processes
+              that have ended). With --interval: which names grew. --type keeps those object types, --grep
+              filters the names. Handles whose name could not be read are counted, never dropped.
+              --gdi: the GDI objects (which are not handles in this table) by kind: Bitmap, Font, DC, Brush, Pen,
+              Region... A process can have 10,000; `watch` tells THAT they grow, this tells WHICH kind: Bitmap
+              = images/icons not disposed, DC = GetDC without ReleaseDC, Font = Font objects not disposed.
             """, HandlesAsync) { Quiet = true },
     ];
 
@@ -175,17 +189,21 @@ internal static partial class ProcessTools
 
     private static async Task<int> TopAsync(ToolContext ctx, string[] args)
     {
-        var a = ArgParser.Parse(args);
+        var a = ArgParser.Parse(args, "gpu");
         var interval = a.GetDuration("interval") ?? TimeSpan.FromSeconds(1);
         if (interval < TimeSpan.FromMilliseconds(200)) interval = TimeSpan.FromMilliseconds(200);
 
+        using var gpu = GpuCounters.Open(out var gpuProblem);
         var before = ProcessSnapshot.Take().ToDictionary(p => (p.Pid, p.CreateTime));
         Win32.GetSystemTimes(out var idle0, out var kernel0, out var user0);
         var sw = Stopwatch.StartNew();
         await Task.Delay(interval, ctx.Ct);
+        gpu?.Collect();
         var after = ProcessSnapshot.Take();
         Win32.GetSystemTimes(out var idle1, out var kernel1, out var user1);
         var elapsed = sw.Elapsed;
+        var engines = gpu?.Engines() ?? [];
+        var video = a.Flag("gpu") ? gpu?.Memory() ?? [] : [];
 
         var cores = Environment.ProcessorCount;
         var capacity = elapsed.Ticks * (double)cores;
@@ -207,10 +225,28 @@ internal static partial class ProcessTools
             rows.Add((p, cpu, p.PrivateBytes - (b?.PrivateBytes ?? p.PrivateBytes), io));
         }
 
-        var t = new Table(">PID", "NAME", ">CPU%", ">PRIV(M)", ">ΔPRIV", ">IO", ">HND", ">THR");
-        foreach (var (p, cpu, dPriv, io) in rows.OrderByDescending(r => r.cpu).ThenByDescending(r => r.p.PrivateBytes).Take(a.GetInt("top", 15)))
-            t.Add(p.Pid, p.Name, Format.Pct(cpu), Format.Mb(p.PrivateBytes), dPriv == 0 ? "" : Format.SignedBytes(dPriv), io == 0 ? "" : Format.Bytes(io), p.Handles, p.Threads);
+        string Gpu(int pid) => engines.TryGetValue(pid, out var e) && e.percent >= 0.05 ? Format.Pct(e.percent) + (a.Flag("gpu") ? " " + e.engine : "") : "";
+        var t = a.Flag("gpu")
+            ? new Table(">PID", "NAME", ">CPU%", ">GPU%", ">DEDICATED", ">SHARED", ">PRIV(M)", ">HND", ">THR")
+            : new Table(">PID", "NAME", ">CPU%", ">GPU%", ">PRIV(M)", ">ΔPRIV", ">IO", ">HND", ">THR");
+        var order = a.Flag("gpu")
+            ? rows.OrderByDescending(r => engines.GetValueOrDefault(r.p.Pid).percent).ThenByDescending(r => video.GetValueOrDefault(r.p.Pid).dedicated + video.GetValueOrDefault(r.p.Pid).shared)
+            : rows.OrderByDescending(r => r.cpu).ThenByDescending(r => r.p.PrivateBytes);
+        foreach (var (p, cpu, dPriv, io) in order.Take(a.GetInt("top", 15)))
+        {
+            if (a.Flag("gpu"))
+            {
+                var v = video.GetValueOrDefault(p.Pid);
+                t.Add(p.Pid, p.Name, Format.Pct(cpu), Gpu(p.Pid), v.dedicated > 0 ? Format.Bytes(v.dedicated) : "", v.shared > 0 ? Format.Bytes(v.shared) : "", Format.Mb(p.PrivateBytes), p.Handles, p.Threads);
+            }
+            else
+            {
+                t.Add(p.Pid, p.Name, Format.Pct(cpu), Gpu(p.Pid), Format.Mb(p.PrivateBytes), dPriv == 0 ? "" : Format.SignedBytes(dPriv), io == 0 ? "" : Format.Bytes(io), p.Handles, p.Threads);
+            }
+        }
+
         ctx.Out.Write(t.ToString());
+        if (gpu == null) ctx.Out.WriteLine($"GPU% empty: {gpuProblem}");
         return 0;
     }
 
@@ -218,7 +254,8 @@ internal static partial class ProcessTools
 
     private static Task<int> ProcAsync(ToolContext ctx, string[] args)
     {
-        var a = ArgParser.Parse(args, "modules", "threads", "handles");
+        var a = ArgParser.Parse(args, "modules", "threads", "handles", "env");
+        if (a.Flag("env")) return Task.FromResult(EnvOf(ctx, a));
         var all = ProcessSnapshot.Take(true);
         var p = Single(ctx, "proc", [.. a.Positionals], true);
         if (p == null) return Task.FromResult(2);
@@ -239,7 +276,9 @@ internal static partial class ProcessTools
             o.WriteLine($"  path     {path}");
             o.WriteLine($"  cmdline  {Format.Clip(ProcessDetails.CommandLine(h), 600)}");
             var (user, integrity, elevated) = ProcessDetails.TokenInfo(h);
-            o.WriteLine($"  user     {user ?? "?"}  integrity {integrity ?? "?"}  elevated {(elevated == true ? "yes" : elevated == false ? "no" : "?")}");
+            var virtualized = ProcessDetails.Virtualized(h);
+            o.WriteLine($"  user     {user ?? "?"}  integrity {integrity ?? "?"}  elevated {(elevated == true ? "yes" : elevated == false ? "no" : "?")}  " +
+                        (virtualized == true ? "UAC virtualization ON: its writes to Program Files and HKLM go to the user's VirtualStore" : $"virtualized {(virtualized == false ? "no" : "?")}"));
             if (path != null)
             {
                 try
@@ -264,10 +303,18 @@ internal static partial class ProcessTools
         if (gui.Item2 > 8000) warn.Add("USER objects near the 10,000 per-process limit");
         o.WriteLine($"  handles  {p.Handles}  gdi {gui.Item1}  user {gui.Item2}" + (warn.Count > 0 ? "   ! " + string.Join("; ", warn) : ""));
         o.WriteLine($"  io       read {Format.Bytes(p.ReadBytes)}  write {Format.Bytes(p.WriteBytes)}  other {Format.Bytes(p.OtherBytes)}");
+        using (var gpu = GpuCounters.Open(out var gpuProblem, engines: false))
+        {
+            var v = gpu?.Memory().GetValueOrDefault(p.Pid) ?? default;
+            o.WriteLine(gpu == null ? $"  gpu      ? ({gpuProblem})" : v.dedicated + v.shared == 0 ? "  gpu      no video memory" : $"  gpu      dedicated {Format.Bytes(v.dedicated)}  shared {Format.Bytes(v.shared)} (`top --gpu` for how busy)");
+        }
 
         var windows = UiTools.EnumerateWindows().Where(w => w.Pid == p.Pid && w.Visible && w.Title.Length > 0).ToList();
         if (windows.Count > 0)
+        {
             o.WriteLine("  windows  " + string.Join("; ", windows.Take(6).Select(w => $"\"{Format.Clip(w.Title, 50)}\"{(w.Hung ? " NOT RESPONDING" : "")}")));
+            if (h != 0 && ProcessDetails.DpiAwareness(h) is { } dpi) o.WriteLine($"  dpi      {dpi}");
+        }
         var children = all.Where(c => c.ParentPid == p.Pid && c.CreateTime >= p.CreateTime && c.Pid != p.Pid).ToList();
         if (children.Count > 0) o.WriteLine("  children " + string.Join(", ", children.Take(15).Select(c => $"{c.Name}({c.Pid})")));
         if (h != 0) Win32.CloseHandle(h);
@@ -291,6 +338,43 @@ internal static partial class ProcessTools
         }
 
         return Task.FromResult(0);
+    }
+
+    private static int EnvOf(ToolContext ctx, ArgParser a)
+    {
+        var p = Single(ctx, "proc", [.. a.Positionals]);
+        if (p == null) return 2;
+        System.Text.RegularExpressions.Regex? grep = null;
+        try
+        {
+            if (a.Get("grep") is { } pattern) grep = new System.Text.RegularExpressions.Regex(pattern, System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        }
+        catch (ArgumentException ex)
+        {
+            return ctx.Fail("proc: bad --grep pattern: " + ex.Message);
+        }
+
+        var h = ProcessDetails.Open(p.Pid, vmRead: true);
+        if (h == 0) return ctx.Fail(WhyNotOpen("proc --env", p.Name, p.Pid));
+        List<string>? env;
+        string? arch;
+        try
+        {
+            arch = ProcessDetails.Architecture(h);
+            env = ProcessDetails.EnvironmentOf(h);
+        }
+        finally
+        {
+            Win32.CloseHandle(h);
+        }
+
+        if (env == null) return ctx.Fail($"proc --env: the environment of {p.Name} ({p.Pid}) could not be read{(arch is "x86" ? " (a 32-bit process: agentprobe reads the 64-bit view, which it does not use)" : "")}.");
+        var shown = env.Where(e => !e.StartsWith('=')) // "=C:=C:\dir": the current folder per drive, not a variable
+            .Where(e => grep == null || grep.IsMatch(e)).OrderBy(e => e, StringComparer.OrdinalIgnoreCase).ToList();
+        ctx.Out.WriteLine($"{p.Name} ({p.Pid}): {env.Count(e => !e.StartsWith('='))} environment variables as the process has them now" + (grep != null ? $", {shown.Count} match" : "") +
+                          (arch is "x86" ? " (a 32-bit process: read from its 64-bit side, which may not show what its own code changed since it started)" : ""));
+        foreach (var e in shown) ctx.Out.WriteLine(e.Length > 2000 ? e[..2000] + $"… ({e.Length} characters; `--grep` it more narrowly)" : e);
+        return 0;
     }
 
     // ------------------------------------------------------------------ threads
@@ -538,9 +622,11 @@ internal static partial class ProcessTools
 
     private static async Task<int> HandlesAsync(ToolContext ctx, string[] args)
     {
-        var a = ArgParser.Parse(args);
+        var a = ArgParser.Parse(args, "names", "gdi");
         var p = Single(ctx, "handles", [.. a.Positionals]);
         if (p == null) return 2;
+        if (a.Flag("gdi")) return await GdiAsync(ctx, a, p);
+        if (a.Flag("names") || a.Has("type") || a.Has("grep")) return await HandleNamesAsync(ctx, a, p);
         Dictionary<string, int>? before = null;
         if (a.GetDuration("interval") is { } interval)
         {
@@ -550,6 +636,113 @@ internal static partial class ProcessTools
         }
 
         return WriteHandles(ctx, p.Pid, before);
+    }
+
+    private static async Task<int> GdiAsync(ToolContext ctx, ArgParser a, ProcessEntry p)
+    {
+        Dictionary<string, int>? before = null;
+        var interval = a.GetDuration("interval");
+        if (interval != null)
+        {
+            before = GdiObjects.ByKind(p.Pid, out var early);
+            if (before == null) return ctx.Fail($"handles --gdi: {early} ({p.Name}, pid {p.Pid}).");
+            await Task.Delay(interval.Value, ctx.Ct);
+            if (!ProcessSnapshot.Take().Any(x => x.Pid == p.Pid && x.CreateTime == p.CreateTime)) return ctx.Fail($"handles: {p.Name} ({p.Pid}) exited during the interval.");
+        }
+
+        var now = GdiObjects.ByKind(p.Pid, out var problem);
+        if (now == null) return ctx.Fail($"handles --gdi: {problem} ({p.Name}, pid {p.Pid}).");
+        var h = ProcessDetails.Open(p.Pid);
+        var windows = h != 0 ? (long)ProcessDetails.GuiObjects(h).gdi : -1;
+        if (h != 0) Win32.CloseHandle(h);
+
+        var total = now.Values.Sum();
+        var line = $"{p.Name} ({p.Pid}): {total} GDI objects in the GDI handle table";
+        if (windows >= 0) line += Math.Abs(windows - total) <= Math.Max(5, windows / 50) ? $" (Windows counts {windows})" : $"; Windows counts {windows}: the table does not account for {windows - total} of them";
+        if (before != null) line += $"; {total - before.Values.Sum():+0;-0;+0} over {Format.Duration(interval!.Value)}";
+        if (Math.Max(total, windows) > 8000) line += "  ! near the limit of 10,000 per process";
+        ctx.Out.WriteLine(line);
+        // The table keeps the low 16 bits of the owner's id: a process whose id matches in those bits is mixed in.
+        var twins = ProcessSnapshot.Take().Where(x => x.Pid != p.Pid && (x.Pid & 0xFFFF) == (p.Pid & 0xFFFF)).ToList();
+        if (twins.Count > 0) ctx.Out.WriteLine($"! the table identifies processes by the low 16 bits of their id: these counts include the GDI objects of {string.Join(", ", twins.Select(x => $"{x.Name}({x.Pid})"))}");
+        if (total == 0)
+        {
+            ctx.Out.WriteLine("[no GDI objects: the process does not draw with GDI, or has not started to]");
+            return 0;
+        }
+
+        var t = before != null ? new Table("KIND", ">COUNT", ">CHANGE") : new Table("KIND", ">COUNT");
+        foreach (var kind in now.Keys.Union(before?.Keys.AsEnumerable() ?? []).OrderByDescending(k => before != null ? now.GetValueOrDefault(k) - before.GetValueOrDefault(k) : 0).ThenByDescending(k => now.GetValueOrDefault(k)))
+        {
+            var count = now.GetValueOrDefault(kind);
+            if (before != null) t.Add(kind, count, (count - before.GetValueOrDefault(kind)) is var d and not 0 ? d.ToString("+0;-0") : "");
+            else t.Add(kind, count);
+        }
+
+        ctx.Out.Write(t.ToString());
+        return 0;
+    }
+
+    private static async Task<int> HandleNamesAsync(ToolContext ctx, ArgParser a, ProcessEntry p)
+    {
+        System.Text.RegularExpressions.Regex? grep = null;
+        try
+        {
+            if (a.Get("grep") is { } pattern) grep = new System.Text.RegularExpressions.Regex(pattern, System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        }
+        catch (ArgumentException ex)
+        {
+            return ctx.Fail("handles: bad --grep pattern: " + ex.Message);
+        }
+
+        var types = a.Get("type")?.Split([',', ' '], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        bool Want(string type) => types == null || types.Contains(type);
+        HandleNames.Result? Take() => HandleNames.Read(p.Pid, Want);
+
+        HandleNames.Result? before = null;
+        var interval = a.GetDuration("interval");
+        if (interval != null)
+        {
+            before = Take();
+            if (before == null) return ctx.Fail(WhyNotOpen("handles", p.Name, p.Pid));
+            await Task.Delay(interval.Value, ctx.Ct);
+            if (!ProcessSnapshot.Take().Any(x => x.Pid == p.Pid && x.CreateTime == p.CreateTime)) return ctx.Fail($"handles: {p.Name} ({p.Pid}) exited during the interval.");
+        }
+
+        var now = Take();
+        if (now == null) return ctx.Fail(WhyNotOpen("handles", p.Name, p.Pid));
+        var rows = now.Counts.Select(kv => (kv.Key.type, kv.Key.name, count: kv.Value, change: before == null ? 0 : kv.Value - before.Counts.GetValueOrDefault(kv.Key)))
+            .Concat(before == null ? [] : before.Counts.Where(kv => !now.Counts.ContainsKey(kv.Key)).Select(kv => (kv.Key.type, kv.Key.name, count: 0, change: -kv.Value)))
+            .Where(r => grep == null || grep.IsMatch(r.name))
+            .OrderByDescending(r => before != null ? r.change : r.count).ThenByDescending(r => r.count).ThenBy(r => r.type, StringComparer.Ordinal).ThenBy(r => r.name, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        if (before != null) rows = rows.Where(r => r.change != 0).ToList();
+
+        var named = now.Total - now.NotRead.Values.Sum() - now.Blocked;
+        ctx.Out.WriteLine($"{p.Name} ({p.Pid}): {now.Total} handles{(types != null ? " of type " + string.Join(",", types) : "")}" +
+                          (before != null ? $" ({now.Total - before.Total:+0;-0;+0} over {Format.Duration(interval!.Value)})" : "") +
+                          $", {named} of them looked at" + (grep != null ? $"; {rows.Sum(r => r.count)} have a name matching --grep" : ""));
+        var top = a.GetInt("top", 30);
+        if (rows.Count == 0)
+        {
+            ctx.Out.WriteLine(before != null ? "[no name changed its count during the interval]" : grep != null ? "[no handle name matches]" : "[no handles]");
+        }
+        else
+        {
+            var t = before != null ? new Table("TYPE", ">COUNT", ">CHANGE", "NAME") : new Table("TYPE", ">COUNT", "NAME");
+            foreach (var r in rows.Take(top))
+            {
+                if (before != null) t.Add(r.type, r.count, r.change.ToString("+0;-0"), r.name);
+                else t.Add(r.type, r.count, r.name);
+            }
+
+            ctx.Out.Write(t.ToString());
+            if (rows.Count > top) ctx.Out.WriteLine($"… {rows.Count - top} more names, {rows.Skip(top).Sum(r => r.count)} handles (--top, --type, --grep)");
+        }
+
+        if (now.Blocked > 0) ctx.Out.WriteLine($"{now.Blocked} File handles not looked at: asking for the name did not answer within 0.5 s (a pipe or console with a read waiting on it)");
+        if (now.NotRead.Count > 0) ctx.Out.WriteLine($"{now.NotRead.Values.Sum()} handles could not be copied to read their names: " + string.Join(", ", now.NotRead.OrderByDescending(kv => kv.Value).Select(kv => $"{kv.Key} {kv.Value}")));
+        return 0;
     }
 
     private static int WriteHandles(ToolContext ctx, int pid, Dictionary<string, int>? before)

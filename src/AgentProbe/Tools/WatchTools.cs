@@ -97,7 +97,7 @@ internal sealed class Watcher : IDisposable
         public nint Handle;
         public long LastCpu;
         public ProcessEntry Latest = null!;
-        public readonly Series Private = new(), Handles = new(), Threads = new(), Gdi = new(), User = new(), Cpu = new();
+        public readonly Series Private = new(), Handles = new(), Threads = new(), Gdi = new(), User = new(), Cpu = new(), GpuMemory = new(), Gpu = new();
         public long FirstPrivate, FirstHandles;
         public bool Focus;
 
@@ -129,6 +129,7 @@ internal sealed class Watcher : IDisposable
     private const int MaxEvents = 20000, TrimEvents = 5000, MaxHandles = 2048;
     private int _samples;
     private long _idle, _kernel, _user;
+    private readonly GpuCounters? _gpu = GpuCounters.Open(out _);
     private double _lastSampleSeconds;
 
     public Watcher(List<string> focus, TimeSpan interval)
@@ -172,6 +173,16 @@ internal sealed class Watcher : IDisposable
 
         lock (_gate)
         {
+            // Video memory and GPU engines of the watched processes (once per sample; nothing when the PC has no GPU counters).
+            Dictionary<int, (long dedicated, long shared)> video = [];
+            Dictionary<int, (double percent, string engine)> engines = [];
+            if (_gpu != null && _focus.Count > 0)
+            {
+                _gpu.Collect();
+                video = _gpu.Memory();
+                engines = _gpu.Engines();
+            }
+
             _samples++;
             var total = (kernel - _kernel) + (user - _user);
             if (!first && total > 0) _cpu.Add(t, 100.0 * (total - (idle - _idle)) / total);
@@ -221,6 +232,10 @@ internal sealed class Watcher : IDisposable
                         tr.Gdi.Add(t, gdi);
                         tr.User.Add(t, usr);
                     }
+
+                    // A process that has never touched the GPU has no counter instance: it gets no gpu numbers at all.
+                    if (video.TryGetValue(p.Pid, out var v) || tr.GpuMemory.Points.Count > 0) tr.GpuMemory.Add(t, v.dedicated + v.shared);
+                    if (!first && (engines.TryGetValue(p.Pid, out var e) || tr.Gpu.Points.Count > 0 || tr.GpuMemory.Points.Count > 0)) tr.Gpu.Add(t, e.percent);
                 }
 
                 tr.LastCpu = p.CpuTime;
@@ -363,6 +378,8 @@ internal sealed class Watcher : IDisposable
                     Growth("user", tr.User, v => v.ToString("0"), 20),
                     Growth("threads", tr.Threads, v => v.ToString("0"), 5),
                     tr.Cpu.Points.Count > 0 ? $"cpu avg {Format.Pct(tr.Cpu.Avg)}% max {Format.Pct(tr.Cpu.Max)}% of a core" : "",
+                    Growth("gpu memory", tr.GpuMemory, v => Format.Bytes((long)v), 4 << 20),
+                    tr.Gpu.Points.Count > 0 && tr.Gpu.Max >= 0.1 ? $"gpu avg {Format.Pct(tr.Gpu.Avg)}% max {Format.Pct(tr.Gpu.Max)}% (busiest engine)" : "",
                 };
                 sb.Append($"{tr.Name}({tr.Pid}){state}  {string.Join("  ", parts.Where(p => p.Length > 0))}\n");
             }
@@ -427,6 +444,7 @@ internal sealed class Watcher : IDisposable
         _stop.Cancel();
         lock (_gate)
         {
+            _gpu?.Dispose();
             foreach (var tr in _procs.Values.Where(t => t.Handle != 0))
             {
                 Win32.CloseHandle(tr.Handle);
@@ -445,8 +463,9 @@ internal static class WatchTools
             watch start [process names or pids ...] [--interval 2s]
             watch [--all-events]     report so far: trends for watched processes + events since the previous report
             watch stop [--all-events]  final report and stop
-              Named processes get full tracking: private bytes, handles, GDI/USER objects, threads, CPU, each with
-              start->end and growth per minute. Steady growth that continues for 2+ minutes is flagged LIKELY LEAK;
+              Named processes get full tracking: private bytes, handles, GDI/USER objects, threads, CPU, and for a
+              process that uses the GPU its video memory (dedicated + shared) and how busy it keeps the GPU, each
+              with start->end and growth per minute. Steady growth that continues for 2+ minutes is flagged LIKELY LEAK;
               before that it says "too early to call it a leak", because start-up growth looks the same.
               Events: starts and exits (exit codes decoded, e.g. 0xC0000005 access violation) and windows that
               stop responding. With named processes the report lists the events of those processes and of what

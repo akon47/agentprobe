@@ -46,6 +46,7 @@ internal static class ToolRegistry
     private static readonly Lazy<List<Tool>> AllTools = new(() =>
     [
         .. ExecTools.Tools,
+        .. ControlTools.Tools,
         .. FileTools.Tools,
         .. ProcessTools.Tools,
         .. SystemTools.Tools,

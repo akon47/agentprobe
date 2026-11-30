@@ -53,6 +53,48 @@ internal static unsafe partial class HandleSnapshot
         }
     }
 
+    /// <summary>The handles of one process: handle value and object type name.</summary>
+    public static List<(nint handle, string type)> HandlesOf(int pid) => Handles(pid).GetValueOrDefault(pid) ?? [];
+
+    /// <summary>Handle value and object type name of every handle, per process (or of one process).</summary>
+    public static Dictionary<int, List<(nint handle, string type)>> Handles(int? pid = null)
+    {
+        var names = TypeNames();
+        var result = new Dictionary<int, List<(nint handle, string type)>>();
+        var size = 4u << 20;
+        while (true)
+        {
+            var buffer = (byte*)NativeMemory.Alloc(size);
+            try
+            {
+                var status = Win32.NtQuerySystemInformation(SystemExtendedHandleInformation, buffer, size, out var needed);
+                if (status == StatusInfoLengthMismatch)
+                {
+                    size = Math.Max(size * 2, needed + (1u << 20));
+                    continue;
+                }
+
+                if (status < 0) throw new InvalidOperationException($"handle query failed: 0x{status:X8}");
+                var count = *(long*)buffer;
+                var entry = buffer + 16;
+                for (long i = 0; i < count; i++, entry += 40)
+                {
+                    var owner = (int)*(long*)(entry + 8);
+                    if (pid != null && owner != pid) continue;
+                    var typeIndex = *(ushort*)(entry + 30);
+                    if (!result.TryGetValue(owner, out var list)) result[owner] = list = [];
+                    list.Add(((nint)(*(long*)(entry + 16)), typeIndex < names.Length && names[typeIndex] != null ? names[typeIndex] : "type" + typeIndex));
+                }
+
+                return result;
+            }
+            finally
+            {
+                NativeMemory.Free(buffer);
+            }
+        }
+    }
+
     /// <summary>Object type names indexed by the type index used in the handle table.</summary>
     private static string[] TypeNames()
     {

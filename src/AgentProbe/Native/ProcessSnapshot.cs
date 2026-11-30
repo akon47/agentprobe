@@ -175,7 +175,7 @@ internal static unsafe class ProcessSnapshot
 }
 
 /// <summary>Per-process details that need a process handle (path, command line, user, integrity, GUI objects).</summary>
-internal static unsafe class ProcessDetails
+internal static unsafe partial class ProcessDetails
 {
     public static nint Open(int pid, bool vmRead = false)
     {
@@ -261,6 +261,102 @@ internal static unsafe class ProcessDetails
     }
 
     public static (uint gdi, uint user) GuiObjects(nint h) => (Win32.GetGuiResources(h, 0), Win32.GetGuiResources(h, 1));
+
+    /// <summary>
+    /// UAC file and registry virtualization: on for a 32-bit program without a manifest that runs without
+    /// administrator rights. Its writes to Program Files and HKLM then land in the user's VirtualStore, where
+    /// nobody else sees them. Null when the token cannot be read.
+    /// </summary>
+    public static bool? Virtualized(nint h)
+    {
+        if (!Win32.OpenProcessToken(h, 0x0008, out var token)) return null; // TOKEN_QUERY
+        try
+        {
+            uint on = 0;
+            return Win32.GetTokenInformation(token, 24, &on, 4, out _) ? on != 0 : null; // TokenVirtualizationEnabled
+        }
+        finally
+        {
+            Win32.CloseHandle(token);
+        }
+    }
+
+    /// <summary>How the process handles display scaling, as Windows sees it; null when it cannot be asked.</summary>
+    public static string? DpiAwareness(nint h)
+    {
+        try
+        {
+            var context = GetDpiAwarenessContextForProcess(h);
+            if (context == 0) return null;
+            if (AreDpiAwarenessContextsEqual(context, -4) != 0) return "per-monitor v2 (scales itself on every monitor)";
+            if (AreDpiAwarenessContextsEqual(context, -5) != 0) return "unaware, GDI scaled (Windows enlarges it; text stays sharp, images blur)";
+            var dpi = GetSystemDpiForProcess(h);
+            return GetAwarenessFromDpiAwarenessContext(context) switch
+            {
+                0 => "unaware (Windows enlarges its windows as bitmaps: blurry above 100%; it sees 96 DPI and scaled coordinates)",
+                1 => $"system aware at {dpi} DPI ({dpi * 100 / 96}%): Windows enlarges it as a bitmap on a monitor with another scale",
+                2 => "per-monitor v1 (scales itself; its dialogs and child windows may not)",
+                _ => null,
+            };
+        }
+        catch (EntryPointNotFoundException)
+        {
+            return null; // Windows 10 before 1803
+        }
+    }
+
+    /// <summary>
+    /// The environment block the process has now (its PEB's process parameters), as NAME=value strings. Null when
+    /// it cannot be read (another user's or a protected process, or a 32-bit one whose own view is not this).
+    /// </summary>
+    public static List<string>? EnvironmentOf(nint h)
+    {
+        var info = stackalloc nint[6]; // PROCESS_BASIC_INFORMATION
+        if (Win32.NtQueryInformationProcess(h, 0, info, (uint)(6 * sizeof(nint)), out _) < 0 || info[1] == 0) return null;
+        nint parameters = 0, block = 0;
+        nuint size = 0;
+        if (!ReadProcessMemory(h, info[1] + 0x20, &parameters, (nuint)sizeof(nint), out _) || parameters == 0) return null; // PEB.ProcessParameters
+        if (!ReadProcessMemory(h, parameters + 0x80, &block, (nuint)sizeof(nint), out _) || block == 0) return null;      // .Environment
+        ReadProcessMemory(h, parameters + 0x3F0, &size, (nuint)sizeof(nuint), out _);                                    // .EnvironmentSize
+        if (size == 0 || size > 1 << 22) size = 1 << 16;
+        var buffer = (char*)NativeMemory.Alloc(size + 4);
+        try
+        {
+            if (!ReadProcessMemory(h, block, buffer, size, out var read) || read < 4) return null;
+            var chars = (int)(read / 2);
+            var list = new List<string>();
+            var start = 0;
+            for (var i = 0; i < chars; i++)
+            {
+                if (buffer[i] != '\0') continue;
+                if (i == start) break; // the empty string that ends the block
+                list.Add(new string(buffer, start, i - start));
+                start = i + 1;
+            }
+
+            return list;
+        }
+        finally
+        {
+            NativeMemory.Free(buffer);
+        }
+    }
+
+    [LibraryImport("kernel32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool ReadProcessMemory(nint process, nint address, void* buffer, nuint size, out nuint read);
+
+    [LibraryImport("user32.dll")]
+    private static partial nint GetDpiAwarenessContextForProcess(nint process);
+
+    [LibraryImport("user32.dll")]
+    private static partial int AreDpiAwarenessContextsEqual(nint a, nint b);
+
+    [LibraryImport("user32.dll")]
+    private static partial int GetAwarenessFromDpiAwarenessContext(nint context);
+
+    [LibraryImport("user32.dll")]
+    private static partial uint GetSystemDpiForProcess(nint process);
 
     public static List<(nint baseAddr, uint size, string path)> Modules(nint h)
     {

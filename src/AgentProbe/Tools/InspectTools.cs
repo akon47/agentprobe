@@ -17,20 +17,33 @@ internal static partial class InspectTools
     [
         new("stacks", "Processes", "Call stacks of a live process, identical stacks grouped (where is it stuck / busy)",
             """
-            stacks <pid|name> [--tid N] [--frames 14] [--top 12]
+            stacks <pid|name> [--tid N] [--frames 14] [--top 12] [--native]
               Suspends each thread for an instant, walks its stack and resumes it; the process keeps running.
               Threads with the same stack are printed once. The thread that owns the windows is marked "UI thread".
               Function names come from PDB files when they sit next to the module (or _NT_SYMBOL_PATH is set on the
               target), otherwise from the nearest exported function: exact for Windows API calls, approximate inside a
-              module. JIT-compiled (.NET, JavaScript) frames have no module and are shown as "[managed/JIT code]":
-              for those take a `dump --full` and use dotnet-dump / WinDbg. 64-bit processes only.
+              module. 64-bit processes only.
+              Who waits for whom ("> waits for ..." under a stack, "! DEADLOCK" at the top when threads wait for each
+              other): Windows' wait chains (critical sections, mutexes, SendMessage to another thread's window,
+              ALPC/RPC, a thread or process to end; also into other processes) and, in a .NET process, the .NET
+              locks (lock/Monitor and System.Threading.Lock) with the thread that holds each one.
+              .NET (Framework 4 and Core) processes: the .NET frames are read from the runtime, which needs the
+              whole process paused for a moment (the answer says how long); runtime plumbing frames without a
+              method are left out. --native skips that and leaves .NET frames as "[managed/JIT code]". Other
+              JIT-compiled code (JavaScript) cannot be walked from outside: `dump --full` and WinDbg.
             """, StacksAsync) { Quiet = true },
         new("vmmap", "Processes", "What a process's memory consists of, and which kind grows (heap, stacks, images, mapped files)",
             """
             vmmap <pid|name> [--interval 30s]
+            vmmap <pid|name> --strings REGEX [--images] [--top 30]
               Committed memory by kind: private data (heaps), thread stacks, JIT code, images (EXE/DLL), mapped files,
               plus reserved address space and the largest private allocations. With --interval it measures twice and
               shows what grew: private data = a heap leak, stacks = a thread leak, mapped = files/sections not released.
+              --strings: the text in the process's memory that matches REGEX (ASCII/UTF-8 and UTF-16), each distinct
+              text once with how often it occurs: "which server, path or setting is this process really using?".
+              Private and mapped memory; --images also searches the loaded EXE/DLL images (their built-in text,
+              which `stat --strings` reads from the file). Memory can hold passwords and tokens: ask for what you
+              need, not for everything. The search and its pattern are written to the activity log on the target.
             """, VmmapAsync) { Quiet = true },
     ];
 
@@ -38,7 +51,7 @@ internal static partial class InspectTools
 
     private static Task<int> StacksAsync(ToolContext ctx, string[] args)
     {
-        var a = ArgParser.Parse(args);
+        var a = ArgParser.Parse(args, "native");
         if (a.Positionals.Count == 0) return Task.FromResult(ctx.Fail("stacks: which process? pid or name."));
         var matches = ProcessTools.Find(ProcessSnapshot.Take(true), a.Positionals[0]);
         if (matches.Count == 0) return Task.FromResult(ctx.Fail($"stacks: no process matches '{a.Positionals[0]}'."));
@@ -60,33 +73,121 @@ internal static partial class InspectTools
             var threads = (p.ThreadList ?? []).Where(t => onlyTid == 0 || t.Tid == onlyTid).ToList();
             if (threads.Count == 0) return Task.FromResult(ctx.Fail($"stacks: thread {onlyTid} is not in {p.Name}."));
 
-            var stacks = new List<(ThreadEntry thread, List<string> frames)>();
-            var hasPdb = false;
-            lock (DbgHelpLock)
+            // Wait chains first, while the threads run: a paused thread shows its pause, not what it waits for.
+            var names = ProcessSnapshot.Take().GroupBy(x => x.Pid).ToDictionary(g => g.Key, g => g.First().Name);
+            var waits = WaitChains.Read((p.ThreadList ?? []).Where(t => t.State == 5).Select(t => t.Tid), p.Pid, pid => names.GetValueOrDefault(pid, "?"));
+
+            // A .NET process is paused as a whole while its stacks are read: the runtime's view of a thread is only
+            // right while the thread stands still, and every thread has to be seen at the same moment for "who holds
+            // the lock that one waits for" to mean anything.
+            var dotnet = modules.Any(m => Path.GetFileName(m.path) is var f && (f.Equals("coreclr.dll", StringComparison.OrdinalIgnoreCase) || f.Equals("clr.dll", StringComparison.OrdinalIgnoreCase)));
+            ManagedThreads? managed = null;
+            string? managedProblem = null;
+            var pause = System.Diagnostics.Stopwatch.StartNew();
+            var paused = false;
+            var suspender = dotnet && !a.Flag("native") ? Win32.OpenProcess(PROCESS_SUSPEND_RESUME, false, p.Pid) : 0;
+            if (dotnet && !a.Flag("native"))
             {
-                SymSetOptions(0x2 | 0x4 | 0x200 | 0x80000); // UNDNAME | DEFERRED_LOADS | FAIL_CRITICAL_ERRORS | NO_PROMPTS
-                if (!SymInitializeW(process, 0, 1)) return Task.FromResult(ctx.Fail($"stacks: could not read the module list of {p.Name} (0x{Marshal.GetLastPInvokeError():X})."));
-                try
-                {
-                    var dbghelp = NativeLibrary.Load("dbghelp.dll");
-                    var functionTable = NativeLibrary.GetExport(dbghelp, "SymFunctionTableAccess64");
-                    var moduleBase = NativeLibrary.GetExport(dbghelp, "SymGetModuleBase64");
-                    foreach (var t in threads)
-                    {
-                        var frames = WalkThread(process, t.Tid, modules, maxFrames, functionTable, moduleBase, ref hasPdb);
-                        if (frames != null) stacks.Add((t, frames));
-                    }
-                }
-                finally
-                {
-                    SymCleanup(process);
-                }
+                if (suspender != 0 && NtSuspendProcess(suspender) >= 0) paused = true;
+                else managedProblem = "the process could not be paused to read them";
             }
 
+            var stacks = new List<(ThreadEntry thread, List<string> frames)>();
+            var hasPdb = false;
+            try
+            {
+                // The runtime first: it says which modules hold .NET code (precompiled code runs from the assembly
+                // images), where the native walk has to hand over to the runtime's own.
+                if (paused) managed = ManagedThreads.Read(p.Pid, maxFrames, TimeSpan.FromSeconds(5), out managedProblem);
+                lock (DbgHelpLock)
+                {
+                    SymSetOptions(0x2 | 0x4 | 0x200 | 0x80000); // UNDNAME | DEFERRED_LOADS | FAIL_CRITICAL_ERRORS | NO_PROMPTS
+                    if (!SymInitializeW(process, 0, 1)) return Task.FromResult(ctx.Fail($"stacks: could not read the module list of {p.Name} (0x{Marshal.GetLastPInvokeError():X})."));
+                    try
+                    {
+                        var dbghelp = NativeLibrary.Load("dbghelp.dll");
+                        var functionTable = NativeLibrary.GetExport(dbghelp, "SymFunctionTableAccess64");
+                        var moduleBase = NativeLibrary.GetExport(dbghelp, "SymGetModuleBase64");
+                        foreach (var t in threads)
+                        {
+                            var frames = WalkThread(process, t.Tid, modules, maxFrames, functionTable, moduleBase, ref hasPdb, managed?.Modules);
+                            if (frames != null) stacks.Add((t, frames));
+                        }
+                    }
+                    finally
+                    {
+                        SymCleanup(process);
+                    }
+                }
+            }
+            finally
+            {
+                if (paused) NtResumeProcess(suspender);
+                if (suspender != 0) Win32.CloseHandle(suspender);
+            }
+
+            var pausedFor = pause.Elapsed;
             if (stacks.Count == 0) return Task.FromResult(ctx.Fail($"stacks: could not read any thread of {p.Name} (protected process?)."));
 
-            var groups = stacks.GroupBy(s => string.Join('\n', s.frames)).OrderByDescending(g => g.Any(s => uiThreads.Contains(s.thread.Tid))).ThenByDescending(g => g.Count()).ToList();
-            ctx.Out.WriteLine($"{p.Name} ({p.Pid}): {stacks.Count} threads, {groups.Count} distinct stacks. {(hasPdb ? "Names come from PDBs where one was found, otherwise from export tables." : "No PDBs found: names come from export tables only, so internal functions show as module+offset.")}");
+            // Each thread: its frames (native down to the first JIT frame, then the .NET ones) and what it waits for.
+            var rows = stacks.Select(s =>
+            {
+                var cut = s.frames.Count >= maxFrames;
+                var frames = Fold(s.frames);
+                var handover = frames.Count > 0 && (frames[^1] == NetMarker || frames[^1].StartsWith("[managed/JIT", StringComparison.Ordinal));
+                if (managed != null && managed.Frames.TryGetValue(s.thread.Tid, out var net))
+                {
+                    if (handover) frames.RemoveAt(frames.Count - 1);
+                    else if (cut) frames.Add("… more native frames (--frames)");
+                    frames.AddRange(net);
+                }
+                else if (handover && managed != null)
+                {
+                    frames[^1] = frames[^1] == NetMarker
+                        ? "[.NET code: the runtime gave no frames for this thread]"
+                        : "[JIT or generated code that is not .NET's: the frames below it cannot be walked from outside]";
+                }
+
+                var notes = new List<string>();
+                var wait = managed?.Waits.GetValueOrDefault(s.thread.Tid) ?? waits.GetValueOrDefault(s.thread.Tid);
+                if (wait != null) notes.Add(wait.Text);
+                if (managed?.Exceptions.GetValueOrDefault(s.thread.Tid) is { } ex) notes.Add(ex);
+                return (s.thread, frames, notes, wait);
+            }).ToList();
+
+            var how = hasPdb ? "Names come from PDBs where one was found, otherwise from export tables." : "No PDBs found: names come from export tables only, so internal functions show as module+offset.";
+            var net = managed != null ? $" {managed.Runtime}: frames without '!' are .NET methods, read from the runtime while the process was paused for {Format.Duration(pausedFor)}." :
+                dotnet && a.Flag("native") ? " .NET frames left out (--native)." :
+                dotnet ? $" .NET frames could not be read ({managedProblem}): they show as [managed/JIT code]." : "";
+            ctx.Out.WriteLine($"{p.Name} ({p.Pid}): {stacks.Count} threads, {rows.GroupBy(r => Key(r.frames, r.notes)).Count()} distinct stacks. {how}{net}");
+            if (managed != null && managedProblem != null) ctx.Out.WriteLine($"! {managedProblem}");
+
+            // Who waits for whom, in one place: a cycle is a deadlock, whether the links are .NET locks or Windows objects.
+            var edges = new Dictionary<int, (int owner, string text)>();
+            foreach (var (tid, w) in (managed?.Waits ?? []).Concat(waits))
+                if (w.OwnerTid != null) edges.TryAdd(tid, (w.OwnerTid.Value, w.Hop ?? w.Text)); // a .NET lock first: it says more than the event under it
+            var reported = new HashSet<int>();
+            foreach (var start in edges.Keys.OrderBy(k => k))
+            {
+                var path = new List<int>();
+                var cur = start;
+                while (edges.ContainsKey(cur) && !path.Contains(cur))
+                {
+                    path.Add(cur);
+                    cur = edges[cur].owner;
+                }
+
+                if (!path.Contains(cur)) continue;
+                var cycle = path.Skip(path.IndexOf(cur)).ToList();
+                if (cycle.Any(reported.Contains)) continue;
+                reported.UnionWith(cycle);
+                ctx.Out.WriteLine("! DEADLOCK: " + string.Join("; ", cycle.Select(t => $"thread {t} {edges[t].text}")));
+            }
+
+            foreach (var (type, holder, waiters) in managed?.Contended ?? [])
+                if (!reported.Contains(holder)) ctx.Out.WriteLine($"lock on {type} held by thread {holder}, {waiters} thread{(waiters == 1 ? "" : "s")} waiting for it");
+
+            var groups = rows.GroupBy(r => Key(r.frames, r.notes)).OrderByDescending(g => g.Any(s => uiThreads.Contains(s.thread.Tid))).ThenByDescending(g => g.Any(s => s.wait != null)).ThenByDescending(g => g.Count()).ToList();
             var top = a.GetInt("top", 12);
             foreach (var g in groups.Take(top))
             {
@@ -96,6 +197,7 @@ internal static partial class InspectTools
                 var ui = list.Any(s => uiThreads.Contains(s.thread.Tid)) ? "  UI thread" : "";
                 var tids = string.Join(",", list.Take(8).Select(s => s.thread.Tid)) + (list.Count > 8 ? $",+{list.Count - 8}" : "");
                 ctx.Out.WriteLine($"== {list.Count} thread{(list.Count == 1 ? "" : "s")} (tid {tids})  {state}{ui}");
+                foreach (var n in list[0].notes) ctx.Out.WriteLine("   > " + n);
                 foreach (var f in list[0].frames) ctx.Out.WriteLine("   " + f);
             }
 
@@ -108,7 +210,42 @@ internal static partial class InspectTools
         }
     }
 
-    private static unsafe List<string>? WalkThread(nint process, int tid, List<(nint baseAddr, uint size, string path)> modules, int maxFrames, nint functionTable, nint moduleBase, ref bool hasPdb)
+    private static string Key(List<string> frames, List<string> notes) => string.Join('\n', notes) + "\n--\n" + string.Join('\n', frames);
+
+    /// <summary>
+    /// Runs of three or more internal frames of the same module (a runtime's own plumbing, without names) become the
+    /// first of them and a line that says how many followed.
+    /// </summary>
+    private static List<string> Fold(List<string> frames)
+    {
+        var result = new List<string>();
+        for (var i = 0; i < frames.Count; i++)
+        {
+            var module = InternalModule(frames[i]);
+            var j = i + 1;
+            while (module != null && j < frames.Count && InternalModule(frames[j]) == module) j++;
+            result.Add(frames[i]);
+            if (module != null && j - i >= 3)
+            {
+                result.Add($"… {j - i - 1} more frames inside {module}");
+                i = j - 1;
+            }
+        }
+
+        return result;
+    }
+
+    /// <summary>The module of a frame shown as module+offset (no name for the function), else null.</summary>
+    private static string? InternalModule(string frame)
+    {
+        var plus = frame.IndexOf("+0x", StringComparison.Ordinal);
+        return plus > 0 && !frame.AsSpan(0, plus).Contains('!') && !frame.StartsWith('[') ? frame[..plus] : null;
+    }
+
+    /// <summary>Where a native walk reaches .NET code and the runtime's frames take over.</summary>
+    private const string NetMarker = "[.NET code]";
+
+    private static unsafe List<string>? WalkThread(nint process, int tid, List<(nint baseAddr, uint size, string path)> modules, int maxFrames, nint functionTable, nint moduleBase, ref bool hasPdb, HashSet<string>? managedModules = null)
     {
         var thread = OpenThread(0x0002 | 0x0008 | 0x0040, 0, (uint)tid); // SUSPEND_RESUME | GET_CONTEXT | QUERY_INFORMATION
         if (thread == 0) return null;
@@ -146,6 +283,12 @@ internal static partial class InspectTools
                     // JIT-compiled or generated code has no unwind data dbghelp can read from outside the process.
                     // Anything "walked" past this point would be guesswork from stale stack contents: stop here.
                     frames.Add("[managed/JIT or generated code: the frames below it cannot be walked from outside; use `dump --full` + dotnet-dump/WinDbg]");
+                    break;
+                }
+
+                if (managedModules != null && (managedModules.Contains(module.path) || module.path.EndsWith(".ni.dll", StringComparison.OrdinalIgnoreCase)))
+                {
+                    frames.Add(NetMarker); // precompiled .NET code (NGEN, ReadyToRun): the runtime names these frames
                     break;
                 }
 
@@ -277,7 +420,8 @@ internal static partial class InspectTools
 
     private static async Task<int> VmmapAsync(ToolContext ctx, string[] args)
     {
-        var a = ArgParser.Parse(args);
+        var a = ArgParser.Parse(args, "images");
+        if (a.Has("strings")) return MemoryStrings(ctx, a);
         if (a.Positionals.Count == 0) return ctx.Fail("vmmap: which process? pid or name.");
         var matches = ProcessTools.Find(ProcessSnapshot.Take(), a.Positionals[0]);
         if (matches.Count == 0) return ctx.Fail($"vmmap: no process matches '{a.Positionals[0]}'.");
@@ -335,6 +479,120 @@ internal static partial class InspectTools
 
     private static MemoryMap? Snapshot(nint process) => Map(process);
 
+    /// <summary>Text in a process's committed memory that matches a pattern, each distinct text once.</summary>
+    private static unsafe int MemoryStrings(ToolContext ctx, ArgParser a)
+    {
+        if (a.Get("strings") is not { Length: > 0 } pattern) return ctx.Fail("vmmap --strings: give a pattern (a regular expression), e.g. --strings \"https?://\\S+\".");
+        System.Text.RegularExpressions.Regex re;
+        try
+        {
+            re = new System.Text.RegularExpressions.Regex(pattern, System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(200));
+        }
+        catch (ArgumentException ex)
+        {
+            return ctx.Fail("vmmap --strings: bad pattern: " + ex.Message);
+        }
+
+        if (a.Positionals.Count == 0) return ctx.Fail("vmmap: which process? pid or name.");
+        var matches = ProcessTools.Find(ProcessSnapshot.Take(), a.Positionals[0]);
+        if (matches.Count == 0) return ctx.Fail($"vmmap: no process matches '{a.Positionals[0]}'.");
+        var p = matches.OrderByDescending(m => m.PrivateBytes).First();
+        if (matches.Count > 1) ctx.Err.WriteLine($"[{matches.Count} processes match; searching the largest, pid {p.Pid}]");
+        if (p.Pid == Environment.ProcessId) return ctx.Fail("vmmap --strings: not agentprobe's own memory.");
+        var process = Win32.OpenProcess(Win32.PROCESS_QUERY_INFORMATION | Win32.PROCESS_VM_READ, false, p.Pid);
+        if (process == 0) return ctx.Fail(ProcessTools.WhyNotOpen("vmmap", p.Name, p.Pid));
+        ctx.Runtime.Audit.Write($"searched the memory of {p.Name} (pid {p.Pid}) for text matching: {pattern}");
+
+        const long MaxBytes = 4L << 30;
+        var limit = TimeSpan.FromSeconds(30);
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        var found = new Dictionary<string, (int count, long address, string kind)>(StringComparer.Ordinal);
+        long searched = 0, unreadable = 0, total = 0;
+        var cut = "";
+        var chunk = new byte[4 << 20];
+        try
+        {
+            var info = stackalloc byte[48];
+            nuint address = 0;
+            while (VirtualQueryEx(process, address, info, 48) == 48)
+            {
+                var regionBase = *(long*)info;
+                var size = *(long*)(info + 24);
+                if (size <= 0) break;
+                address = (nuint)(regionBase + size);
+                uint state = *(uint*)(info + 32), protect = *(uint*)(info + 36), type = *(uint*)(info + 40);
+                if (state != 0x1000 || (protect & 0x101) != 0 || protect == 0) continue; // committed, not NOACCESS/GUARD
+                if (type == 0x1000000 && !a.Flag("images")) continue;
+                total += size;
+                if (cut.Length > 0) continue;
+                for (long offset = 0; offset < size; offset += chunk.Length)
+                {
+                    if (searched >= MaxBytes || clock.Elapsed > limit || ctx.Ct.IsCancellationRequested)
+                    {
+                        cut = searched >= MaxBytes ? $"stopped after {Format.Bytes(MaxBytes)}" : $"stopped after {Format.Duration(clock.Elapsed)}";
+                        break;
+                    }
+
+                    var want = (int)Math.Min(chunk.Length, size - offset);
+                    nuint read;
+                    fixed (byte* b = chunk)
+                    {
+                        if (!ReadProcessMemory(process, (nint)(regionBase + offset), b, (nuint)want, out read) || read == 0)
+                        {
+                            unreadable += want;
+                            continue;
+                        }
+                    }
+
+                    searched += (long)read;
+                    var buffer = read == (nuint)chunk.Length ? chunk : chunk.AsSpan(0, (int)read).ToArray();
+                    foreach (var (at, kind, text) in BinaryStrings.Runs(buffer, 4))
+                    {
+                        System.Text.RegularExpressions.Match m;
+                        try
+                        {
+                            m = re.Match(text);
+                        }
+                        catch (System.Text.RegularExpressions.RegexMatchTimeoutException)
+                        {
+                            continue;
+                        }
+
+                        if (!m.Success) continue;
+                        // The match with a little of the text around it: a run can be a whole JSON document.
+                        var from = Math.Max(0, m.Index - 40);
+                        var to = Math.Min(text.Length, m.Index + m.Length + 40);
+                        var shown = (from > 0 ? "…" : "") + text[from..to] + (to < text.Length ? "…" : "");
+                        found[shown] = found.TryGetValue(shown, out var f) ? (f.count + 1, f.address, f.kind) : (1, regionBase + offset + at, kind);
+                    }
+                }
+            }
+        }
+        finally
+        {
+            Win32.CloseHandle(process);
+        }
+
+        ctx.Out.WriteLine($"{p.Name} ({p.Pid}): searched {Format.Bytes(searched)} of {Format.Bytes(total)} committed {(a.Flag("images") ? "memory" : "private and mapped memory (EXE/DLL images left out: --images)")}" +
+                          (cut.Length > 0 ? $"; {cut}: NOT all of it was searched" : "") + (unreadable > 0 ? $"; {Format.Bytes(unreadable)} could not be read" : "") +
+                          $"; {found.Count} distinct texts match, {found.Values.Sum(v => v.count)} times");
+        var top = a.GetInt("top", 30);
+        if (found.Count == 0) return 1;
+        var t = new Table(">COUNT", "ADDRESS", "KIND", "TEXT");
+        foreach (var (text, f) in found.OrderByDescending(kv => kv.Value.count).ThenBy(kv => kv.Value.address).Take(top)) t.Add(f.count, $"0x{f.address:X}", f.kind, Format.Clip(text.ReplaceLineEndings(" "), 200));
+        ctx.Out.Write(t.ToString());
+        if (found.Count > top) ctx.Out.WriteLine($"… {found.Count - top} more distinct texts (--top, or a narrower pattern)");
+        return 0;
+    }
+
+    private const uint PROCESS_SUSPEND_RESUME = 0x0800;
+
+    [LibraryImport("ntdll.dll")]
+    private static partial int NtSuspendProcess(nint process);
+
+    [LibraryImport("ntdll.dll")]
+    private static partial int NtResumeProcess(nint process);
+
     [LibraryImport("kernel32.dll")]
     private static partial nint OpenThread(uint access, int inherit, uint tid);
 
@@ -350,6 +608,10 @@ internal static partial class InspectTools
 
     [LibraryImport("kernel32.dll")]
     private static unsafe partial nuint VirtualQueryEx(nint process, nuint address, byte* info, nuint length);
+
+    [LibraryImport("kernel32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static unsafe partial bool ReadProcessMemory(nint process, nint address, void* buffer, nuint size, out nuint read);
 
     [LibraryImport("dbghelp.dll")]
     private static partial uint SymSetOptions(uint options);

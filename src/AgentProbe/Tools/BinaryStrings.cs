@@ -71,6 +71,14 @@ internal static class BinaryStrings
         return result;
     }
 
+    /// <summary>Runs of printable text in a buffer: UTF-8/ASCII and UTF-16 (at even and odd bytes), with their offsets.</summary>
+    public static IEnumerable<(long offset, string kind, string text)> Runs(byte[] bytes, int minLength)
+    {
+        foreach (var (offset, text) in Utf8Runs(bytes, minLength)) yield return (offset, text.All(c => c < 128) ? "ascii" : "utf8", text);
+        foreach (var align in new[] { 0, 1 })
+            foreach (var (offset, text) in Utf16Runs(bytes, align, minLength)) yield return (offset, "utf16", text);
+    }
+
     /// <summary>The string literals of a .NET assembly, with the file offset of each (after its length byte or bytes).</summary>
     private static List<(long offset, string text)> Literals(byte[] bytes, out long heapFrom, out long heapTo)
     {
