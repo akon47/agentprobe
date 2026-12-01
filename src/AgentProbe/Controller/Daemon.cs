@@ -597,7 +597,7 @@ internal sealed partial class Daemon
             case "home": // what the start screen needs, as key=value lines
                 await Out($"url=http://127.0.0.1:{DashboardPort}/?k={DashboardToken}\nkey={_identity.Fingerprint}\naddr={string.Join(", ", LocalAddresses().Select(a => a.Split(' ')[0]))}" +
                           $"\ntargets={string.Join(", ", _targets.Values.Where(r => r.Online).Select(r => r.Name).Order(StringComparer.OrdinalIgnoreCase))}" +
-                          $"\nupdate={NewerVersion}\nother={string.Join(", ", OtherVersions())}\n");
+                          $"\nupdate={NewerVersion}\nother={string.Join(", ", OtherVersions())}\nversion={AppInfo.Version}\n");
                 return 0;
 
             case "update":

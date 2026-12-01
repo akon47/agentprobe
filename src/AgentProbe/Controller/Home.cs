@@ -122,8 +122,17 @@ internal static partial class Home
         }
 
         if (code != 0 || !values.TryGetValue("url", out var url)) return null;
+
+        // "A newer version" and "PCs on another version" are what the background process found against its OWN
+        // version. Right after an update the old background process still answers for about a second while it
+        // leaves, and this screen is already the new exe: it would offer the version this PC now has. So an update
+        // is offered only when it is newer than this screen's version, and the other-version list is used only from
+        // a background process of this version (until one answers it is left out, not shown wrong).
+        var update = values.GetValueOrDefault("update", "");
+        if (update.Length > 0 && !Updater.IsNewer(update, AppInfo.Version)) update = "";
+        var sameVersion = values.GetValueOrDefault("version", "") == AppInfo.Version;
         return new Facts(url, values.GetValueOrDefault("key", "?"), values.GetValueOrDefault("addr", ""), values.GetValueOrDefault("targets", ""),
-            values.GetValueOrDefault("update", ""), values.GetValueOrDefault("other", ""));
+            update, sameVersion ? values.GetValueOrDefault("other", "") : "");
     }
 
     /// <summary>The texts of the start screen, built once and used by both the full-screen and the plain form.</summary>

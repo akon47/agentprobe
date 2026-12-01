@@ -1782,6 +1782,56 @@ while (`$true) {
             Get-CimInstance Win32_Process -Filter "Name='agentprobe.exe'" | Where-Object { $_.ExecutablePath -like "$u\*" } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
             $Exe = $mainExe; $env:AGENTPROBE_INSTANCE = $mainInstance; $env:AGENTPROBE_PORT = $mainPort; Remove-Item Env:AGENTPROBE_UPDATE_URL -ErrorAction SilentlyContinue
         }
+
+        # Right after an update the old background process still answers for about a second while it leaves. The
+        # new start screen asked it, and it offered the version this PC had just installed ("0.5.1 is available (this
+        # PC has 0.5.1)"). Here: a copy of the exe made to report an OLDER version (its informational version
+        # rewritten, same length), a feed that offers the real exe, and the start screen asked while the old
+        # background process is provably still there.
+        Write-Host "`nthe start screen right after an update (an older copy of the exe)"
+        $mainExe = $Exe; $mainInstance = $env:AGENTPROBE_INSTANCE; $mainPort = $env:AGENTPROBE_PORT
+        $o = Join-Path $work 'old'; New-Item -ItemType Directory "$o\dev", "$o\feed" | Out-Null
+        $current = (AP version).Out.Trim()
+        $chars = $current.ToCharArray(); $k = -1; for ($i = $chars.Length - 1; $i -ge 0; $i--) { if ($chars[$i] -match '[1-9]') { $k = $i; break } }
+        $older = if ($k -ge 0) { $chars[$k] = [char]([int]$chars[$k] - 1); -join $chars } else { '' }
+        $bytes = [IO.File]::ReadAllBytes($mainExe)
+        $text = [Text.Encoding]::ASCII.GetString($bytes)   # one char per byte: indexes match
+        $at = $text.IndexOf("$current+"); $again = if ($at -ge 0) { $text.IndexOf("$current+", $at + 1) } else { -1 }
+        if (-not $older -or $at -lt 0 -or $again -ge 0) { Check 'an older copy of the exe could be made (its informational version found once)' $false "version '$current', found at $at and $again" }
+        else {
+            [Text.Encoding]::ASCII.GetBytes($older).CopyTo($bytes, $at)
+            [IO.File]::WriteAllBytes("$o\dev\agentprobe.exe", $bytes)
+            Copy-Item $mainExe "$o\feed\agentprobe.exe"
+            "$((Get-FileHash $mainExe -Algorithm SHA256).Hash.ToLower())  agentprobe.exe" | Set-Content "$o\feed\agentprobe.exe.sha256" -Encoding ascii
+            $oldFeedPort = 48675
+            '{"tag_name":"v' + $current + '","html_url":"https://example.invalid/notes","assets":[{"name":"agentprobe.exe","browser_download_url":"http://127.0.0.1:' + $oldFeedPort + '/agentprobe.exe"},{"name":"agentprobe.exe.sha256","browser_download_url":"http://127.0.0.1:' + $oldFeedPort + '/agentprobe.exe.sha256"}]}' | Set-Content "$o\feed\latest" -Encoding ascii
+            $oldFeed = Start-Process powershell -WindowStyle Hidden -PassThru -ArgumentList '-NoProfile', '-Command', "`$l = New-Object System.Net.HttpListener; `$l.Prefixes.Add('http://127.0.0.1:$oldFeedPort/'); `$l.Start(); while (`$true) { `$c = `$l.GetContext(); `$f = Join-Path '$o\feed' (`$c.Request.Url.AbsolutePath.TrimStart('/')); if (Test-Path `$f -PathType Leaf) { `$b = [IO.File]::ReadAllBytes(`$f); `$c.Response.ContentLength64 = `$b.Length; `$c.Response.OutputStream.Write(`$b, 0, `$b.Length) } else { `$c.Response.StatusCode = 404 }; `$c.Response.Close() }"
+            try {
+                $Exe = "$o\dev\agentprobe.exe"
+                $env:AGENTPROBE_INSTANCE = 'verifyold'; $env:AGENTPROBE_PORT = '48656'; $env:AGENTPROBE_UPDATE_URL = "http://127.0.0.1:$oldFeedPort/latest"
+                Check 'the older copy reports the older version' ((AP version).Out.Trim() -eq $older) "$((AP version).Out) instead of $older"
+                $noted = $false; 1..40 | ForEach-Object { if (-not $noted) { Start-Sleep -Milliseconds 500; $noted = (AP list).Out -match "agentprobe $([regex]::Escape($current)) is available" } }
+                $screen = (AP home).Out
+                Check 'start screen of the older version: offers the newer release (the control for the check after the update)' ($noted -and ($screen -split "`n" | Where-Object { $_ -match "$([regex]::Escape($current)).*$([regex]::Escape($older)).*agentprobe update\s*$" })) $screen
+                $oldDaemon = @(Get-CimInstance Win32_Process -Filter "Name='agentprobe.exe'" | Where-Object { $_.ExecutablePath -eq $Exe -and $_.CommandLine -match '\sdaemon' })[0].ProcessId
+                $r = AP update
+                $answers = @()
+                foreach ($i in 1..4) {
+                    $alive = [bool](Get-Process -Id $oldDaemon -ErrorAction SilentlyContinue)
+                    $answers += @{ Alive = $alive; Out = (AP home).Out }
+                }
+                $inWindow = @($answers | Where-Object { $_.Alive })
+                $offered = @($answers | Where-Object { ($_.Out -split "`n") -match 'agentprobe update\s*$' })
+                Check 'right after the update, while the old background process still answers, the start screen offers no update' ($r.Code -eq 0 -and $inWindow.Count -ge 1 -and $offered.Count -eq 0) "update exit $($r.Code); answers while the old process was there: $($inWindow.Count) of $($answers.Count); offering an update: $($offered.Count)`n$(($offered | Select-Object -First 1).Out)"
+            }
+            finally {
+                [void](AP stop)
+                Stop-Process -Id $oldFeed.Id -Force -ErrorAction SilentlyContinue
+                Start-Sleep 1
+                Get-CimInstance Win32_Process -Filter "Name='agentprobe.exe'" | Where-Object { $_.ExecutablePath -like "$o\*" } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+                $Exe = $mainExe; $env:AGENTPROBE_INSTANCE = $mainInstance; $env:AGENTPROBE_PORT = $mainPort; Remove-Item Env:AGENTPROBE_UPDATE_URL -ErrorAction SilentlyContinue
+            }
+        }
     }
 }
 finally {
