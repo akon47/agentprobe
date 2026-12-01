@@ -1755,6 +1755,7 @@ while (-not (Test-Path '$work\net-go.txt')) { Start-Sleep -Milliseconds 100 }
 try { [void][Net.Dns]::GetHostAddresses('apverify-$tguid.invalid') } catch { }
 `$c = New-Object Net.Sockets.TcpClient; try { `$c.Connect('127.0.0.1', $closedPort) } catch { }
 try { [void][IO.File]::OpenRead('$work\no-such-file-$tguid.txt') } catch { }
+try { throw 'apverify-swallowed-$tguid' } catch { }
 Set-Content '$work\net-done.txt' 'done'
 Start-Sleep 60
 "@ | Set-Content $netScript -Encoding UTF8
@@ -1776,10 +1777,11 @@ Start-Sleep 60
                     Check 'trace: a TCP connect that was refused, with the address and port' ($r.Out -match "(?m)^CONNECTION REFUSED\s+\d+\s+powershell\.exe\s+connect\s+127\.0\.0\.1:$closedPort\s*$") $r.Out
                     if ($isAdmin) { Check 'trace: a file that does not exist, as before' ($r.Out -match "(?m)^NAME NOT FOUND\s+\d+\s+powershell\.exe\s+file\s+.*no-such-file-$tguid\.txt") $r.Out }
                     else { Check 'trace report (not elevated): the missing file kinds are named as missing, not absent' ($r.Out -match '(?m)^NOT traced: files and registry .*missing from this report, not absent') $r.Out }
-                    # The helper's OpenRead threw a FileNotFoundException that its own catch swallowed: no log has it.
+                    # The helper threw an exception that its own catch swallowed: no log has it. Its text is short and the
+                    # same on every PC (a row is cut at a fixed width, so a text with the work folder's path in it is not).
                     $r = AP trace --status thrown --max 60
                     if ($started -match 'tracing what fails \([^)]*\.NET exceptions') {
-                        Check 'trace: a .NET exception the program caught itself, with its type and message' ($r.Out -match "(?m)^EXCEPTION THROWN\s+\d+\s+powershell\.exe\s+\.NET throw\s+System\.IO\.FileNotFoundException: .*no-such-file-$tguid\.txt") $r.Out
+                        Check 'trace: a .NET exception the program caught itself, with its type and message' ($r.Out -match "(?m)^EXCEPTION THROWN\s+\d+\s+powershell\.exe\s+\.NET throw\s+System\.Management\.Automation\.RuntimeException: apverify-swallowed-$tguid\s*$" -and $r.Out -match '(?m)^EXCEPTION THROWN\s+\d+\s+powershell\.exe\s+\.NET throw\s+System\.IO\.FileNotFoundException: ') $r.Out
                         Check 'trace --status thrown: only the exceptions' ($r.Out -notmatch '(?m)^(DNS: NAME DOES NOT EXIST|CONNECTION REFUSED|NAME NOT FOUND)\s') $r.Out
                     } else {
                         Check 'trace: .NET exceptions that could not be traced are named as not traced' ($started -match '(?m)^NOT traced: .*\.NET exceptions') $started
