@@ -397,12 +397,13 @@ Start-Sleep 600
         }
     } else { Check 'boots summary line' $false $r.Out }
     # --logs: the file of a folder last written during the current start, its lines and its last line. UTF-16 with
-    # U+AC0A, whose low byte is the byte of a line break: three lines, not four.
+    # U+AC0A, whose low byte is the byte of a line break: three lines, not four. The time has the date in front when
+    # the file was written on another day than the start began (a CI machine started just before midnight).
     $logDir = Join-Path $work 'applogs'; New-Item -ItemType Directory -Path $logDir | Out-Null
     $odd = [char]0xAC0A
     [IO.File]::WriteAllText((Join-Path $logDir 'app-1.log'), "start $odd`r`nworking $odd`r`nlast line $odd", [Text.Encoding]::Unicode)
     $r = AP -t local boots --since '365d' --max 1 --logs $logDir
-    Check 'boots --logs: the log file last written during this start, its line count and its last line' ($r.Out -match "(?m)^\s+log: app-1\.log last written \d\d:\d\d:\d\d, 3 lines, last line `"last line $odd`" \(1 file created during it\)") $r.Out
+    Check 'boots --logs: the log file last written during this start, its line count and its last line' ($r.Out -match "(?m)^\s+log: app-1\.log last written (\d\d-\d\d )?\d\d:\d\d:\d\d, 3 lines, last line `"last line $odd`" \(1 file created during it\)") $r.Out
 
     $r = AP -t local crashes --system --since '30d'
     $cc = Get-ItemProperty HKLM:\SYSTEM\CurrentControlSet\Control\CrashControl
