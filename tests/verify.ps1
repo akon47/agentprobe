@@ -775,7 +775,7 @@ public static class CredPrompt {
     $affinityFile = Join-Path $work 'affinity.txt'
     $formScript = @"
 Add-Type -AssemblyName System.Windows.Forms, PresentationFramework, PresentationCore, WindowsBase
-Add-Type -ReferencedAssemblies System.Windows.Forms, System.Drawing 'namespace ApVerify.Views { public class EditorForm : System.Windows.Forms.Form { public int Number = 42; public string Note = "ap-note"; public bool Flag = true; public System.Drawing.Point Where = new System.Drawing.Point(3, 4); public System.DayOfWeek Day = System.DayOfWeek.Wednesday; public object Nothing; public System.Collections.Generic.List<int> Items = new System.Collections.Generic.List<int>(); public int[] Numbers = new int[7]; public string Auto { get; set; } public EditorForm() { Auto = "auto-value"; } } public class Cache<T> { public class Node { } } public static class Holder { public static object[] Nodes = new object[] { new Cache<int>.Node(), new Cache<int>.Node(), new Cache<int>.Node(), new Cache<int>.Node(), new Cache<int>.Node() }; } public static class Input { [System.Runtime.InteropServices.DllImport("user32.dll")] static extern System.IntPtr GetMessageExtraInfo(); public static bool FromTouch() { return (GetMessageExtraInfo().ToInt64() & 0xFFFFFF80) == 0xFF515780; } [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool SetWindowDisplayAffinity(System.IntPtr hwnd, uint affinity); } }'
+Add-Type -ReferencedAssemblies System.Windows.Forms, System.Drawing 'namespace ApVerify.Views { public class EditorForm : System.Windows.Forms.Form { public int Number = 42; public string Note = "ap-note"; public bool Flag = true; public System.Drawing.Point Where = new System.Drawing.Point(3, 4); public System.DayOfWeek Day = System.DayOfWeek.Wednesday; public object Nothing; public System.Collections.Generic.List<int> Items = new System.Collections.Generic.List<int>(); public int[] Numbers = new int[7]; public string Auto { get; set; } public EditorForm() { Auto = "auto-value"; } } public class Cache<T> { public class Node { } } public static class Holder { public static object[] Nodes = new object[] { new Cache<int>.Node(), new Cache<int>.Node(), new Cache<int>.Node(), new Cache<int>.Node(), new Cache<int>.Node() }; public static System.Func<int> Closure = Make(7); static System.Func<int> Make(int x) { return () => x + 1; } } public static class Input { [System.Runtime.InteropServices.DllImport("user32.dll")] static extern System.IntPtr GetMessageExtraInfo(); public static bool FromTouch() { return (GetMessageExtraInfo().ToInt64() & 0xFFFFFF80) == 0xFF515780; } [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool SetWindowDisplayAffinity(System.IntPtr hwnd, uint affinity); } }'
 `$nodes = [ApVerify.Views.Holder]::Nodes.Length
 [Windows.Forms.Application]::EnableVisualStyles()
 `$neverShown = 1..3 | ForEach-Object { New-Object ApVerify.Views.EditorForm }
@@ -834,6 +834,8 @@ Add-Type -ReferencedAssemblies System.Windows.Forms, System.Drawing 'namespace A
     Check 'heap --type looks at the type''s own name, not at its namespace' ($r.Out -match '(?m)^\s*4\s+\S+\s+ApVerify\.Views\.EditorForm\s*$' -and $r.Out -match '(?m)^\s*4\s+\S+\s+System\.Windows\.Forms\.Form\s*$' -and $r.Out -notmatch '(?m)System\.Windows\.Forms\.(Button|TextBox)\s*$') $r.Out
     $r = AP -t local heap $form.Id --type Node --ns ApVerify --live
     Check 'heap --type finds a type nested in a generic type by its own name' ($r.Out -match '(?m)^\s*5\s+\S+\s+ApVerify\.Views\.Cache<System\.Int32>\+Node\s*$' -and @($r.Out -split "`n").Count -eq 3) $r.Out
+    # Holder.Closure keeps one such object alive on purpose: the ones PowerShell and WinForms make come and go, and
+    # with none of them alive at the moment of the snapshot the check failed although the answer was right.
     $r = AP -t local heap $form.Id --type DisplayClass --live --top 1
     Check 'heap --type finds compiler-made types (their names begin with <)' ($r.Code -eq 0 -and $r.Out -match '(?m)^\s*[\d,]+\s+\S+\s+\S*<>c__DisplayClass') $r.Out
     $r = AP -t local heap $form.Id --type Forms.Button --live
@@ -1796,7 +1798,7 @@ while (`$true) {
         $older = if ($k -ge 0) { $chars[$k] = [char]([int]$chars[$k] - 1); -join $chars } else { '' }
         $bytes = [IO.File]::ReadAllBytes($mainExe)
         $text = [Text.Encoding]::ASCII.GetString($bytes)   # one char per byte: indexes match
-        $at = $text.IndexOf("$current+"); $again = if ($at -ge 0) { $text.IndexOf("$current+", $at + 1) } else { -1 }
+        $at = $text.IndexOf("$current+", [StringComparison]::Ordinal); $again = if ($at -ge 0) { $text.IndexOf("$current+", $at + 1, [StringComparison]::Ordinal) } else { -1 }
         if (-not $older -or $at -lt 0 -or $again -ge 0) { Check 'an older copy of the exe could be made (its informational version found once)' $false "version '$current', found at $at and $again" }
         else {
             [Text.Encoding]::ASCII.GetBytes($older).CopyTo($bytes, $at)

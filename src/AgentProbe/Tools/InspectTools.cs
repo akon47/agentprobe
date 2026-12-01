@@ -112,7 +112,7 @@ internal static partial class InspectTools
                         var moduleBase = NativeLibrary.GetExport(dbghelp, "SymGetModuleBase64");
                         foreach (var t in threads)
                         {
-                            var candidates = new List<ulong>();
+                            var candidates = new List<(ulong value, int frame)>();
                             var frames = WalkThread(process, t.Tid, modules, maxFrames, functionTable, moduleBase, ref hasPdb, managed?.Modules, candidates);
                             if (frames != null) stacks.Add((t, frames));
 
@@ -255,37 +255,55 @@ internal static partial class InspectTools
     private const string NetMarker = "[.NET code]";
 
     /// <summary>
-    /// What a thread inside RtlEnterCriticalSection waits for, read from the critical section: among the values its
-    /// frames kept in registers, the one that points at a locked critical section owned by another thread of this
-    /// process. Nothing is guessed: no such value, or two that disagree, and the answer says it could not tell.
+    /// What a thread inside RtlEnterCriticalSection waits for, read from the critical section. The registers are
+    /// looked at frame by frame from the wait outwards: the nonvolatile registers of the frames inside ntdll's wait
+    /// hold the critical section being entered (its address, and the address of its LockCount, which is what the
+    /// thread waits on), while frames further out hold what their callers left there, which can be another critical
+    /// section. The first frame with a value that points at a locked critical section owned by another thread of
+    /// this process decides; two such values in that frame that disagree, and the answer says it could not tell.
+    /// The volatile registers of the stopped thread (frame 0) are asked last: Windows does not keep them for a thread
+    /// stopped inside a system call.
     /// </summary>
-    private static unsafe ThreadWait CriticalSectionWait(nint process, int tid, List<ulong> candidates, HashSet<int> threads)
+    private static unsafe ThreadWait CriticalSectionWait(nint process, int tid, List<(ulong value, int frame)> candidates, HashSet<int> threads)
     {
-        var owners = new HashSet<int>();
         var section = stackalloc byte[40]; // RTL_CRITICAL_SECTION: debug info, lock count, recursion, owner, semaphore, spin count
-        foreach (var address in candidates.Distinct())
+        HashSet<int> Owners(IEnumerable<ulong> values)
         {
-            if (address < 0x10000 || address > 0x7FFFFFFFFFF0 || (address & 7) != 0) continue;
-            if (!ReadProcessMemory(process, (nint)address, section, 40, out var read) || read != 40) continue;
-            var debugInfo = *(long*)section;
-            var lockCount = *(int*)(section + 8);
-            var recursion = *(int*)(section + 12);
-            var owner = (long)*(nint*)(section + 16);
-            if (debugInfo == 0 || (lockCount & 1) != 0 || recursion is < 1 or > 100000 || owner <= 0 || owner > int.MaxValue) continue;
-            if ((int)owner != tid && threads.Contains((int)owner)) owners.Add((int)owner);
+            var owners = new HashSet<int>();
+            foreach (var address in values.SelectMany(v => new[] { v, v - 8 }).Distinct())
+            {
+                if (address < 0x10000 || address > 0x7FFFFFFFFFF0 || (address & 7) != 0) continue;
+                if (!ReadProcessMemory(process, (nint)address, section, 40, out var read) || read != 40) continue;
+                var debugInfo = *(long*)section;
+                var lockCount = *(int*)(section + 8);
+                var recursion = *(int*)(section + 12);
+                var owner = (long)*(nint*)(section + 16);
+                if (debugInfo == 0 || (lockCount & 1) != 0 || recursion is < 1 or > 100000 || owner <= 0 || owner > int.MaxValue) continue;
+                if ((int)owner != tid && threads.Contains((int)owner)) owners.Add((int)owner);
+            }
+
+            return owners;
         }
 
-        if (owners.Count == 1)
+        var found = new HashSet<int>();
+        foreach (var frame in candidates.Select(c => c.frame).Distinct().OrderBy(f => f == 0 ? int.MaxValue : f))
         {
-            var owner = owners.First();
+            found = Owners(candidates.Where(c => c.frame == frame).Select(c => c.value));
+            if (found.Count > 0) break;
+        }
+
+        if (found.Count == 1)
+        {
+            var owner = found.First();
             return new ThreadWait($"waits for a critical section held by thread {owner} (read from the critical section; Windows' wait chain said nothing)", owner, true,
                 $"waits for a critical section held by thread {owner}");
         }
 
-        return new ThreadWait("waits to enter a critical section; which one, and who holds it, could not be read (Windows' wait chain said nothing)", null, false);
+        return new ThreadWait("waits to enter a critical section; " + (found.Count > 1 ? $"its registers point at critical sections of several threads ({string.Join(", ", found.Order())}), so which one could not be told" : "which one, and who holds it, could not be read") +
+                              " (Windows' wait chain said nothing)", null, false);
     }
 
-    private static unsafe List<string>? WalkThread(nint process, int tid, List<(nint baseAddr, uint size, string path)> modules, int maxFrames, nint functionTable, nint moduleBase, ref bool hasPdb, HashSet<string>? managedModules = null, List<ulong>? registers = null)
+    private static unsafe List<string>? WalkThread(nint process, int tid, List<(nint baseAddr, uint size, string path)> modules, int maxFrames, nint functionTable, nint moduleBase, ref bool hasPdb, HashSet<string>? managedModules = null, List<(ulong value, int frame)>? registers = null)
     {
         var thread = OpenThread(0x0002 | 0x0008 | 0x0040, 0, (uint)tid); // SUSPEND_RESUME | GET_CONTEXT | QUERY_INFORMATION
         if (thread == 0) return null;
@@ -315,12 +333,12 @@ internal static partial class InspectTools
             // kept: the critical section it waits for is one of them (see CriticalSectionWait).
             var collecting = registers != null;
             if (collecting)
-                foreach (var at in new[] { 0x80, 0x88, 0xB8, 0xC0, 0xC8 }) registers!.Add(*(ulong*)(context + at)); // rcx, rdx, r8, r9, r10
+                foreach (var at in new[] { 0x80, 0x88, 0xB8, 0xC0, 0xC8 }) registers!.Add((*(ulong*)(context + at), 0)); // rcx, rdx, r8, r9, r10: frame 0
             for (var i = 0; i < maxFrames + 20 && frames.Count < maxFrames; i++)
             {
                 if (!StackWalk64(0x8664, process, thread, frame, context, 0, functionTable, moduleBase, 0)) break;
                 if (collecting)
-                    foreach (var at in new[] { 0x90, 0xA0, 0xA8, 0xB0, 0xD8, 0xE0, 0xE8, 0xF0 }) registers!.Add(*(ulong*)(context + at)); // rbx, rbp, rsi, rdi, r12-r15
+                    foreach (var at in new[] { 0x90, 0xA0, 0xA8, 0xB0, 0xD8, 0xE0, 0xE8, 0xF0 }) registers!.Add((*(ulong*)(context + at), i + 1)); // rbx, rbp, rsi, rdi, r12-r15
                 var pc = *(ulong*)frame;
                 if (pc == 0) break;
 
