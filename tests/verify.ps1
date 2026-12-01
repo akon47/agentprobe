@@ -150,29 +150,37 @@ public static class ApDeadlock {
     new Thread(() => { lock (b) { Thread.Sleep(300); lock (a) { } } }) { IsBackground = true }.Start();
   }
   [DllImport("kernel32.dll")] static extern void InitializeCriticalSection(IntPtr cs);
+  [DllImport("kernel32.dll")] static extern bool InitializeCriticalSectionEx(IntPtr cs, uint spin, uint flags);
   [DllImport("kernel32.dll")] static extern void EnterCriticalSection(IntPtr cs);
-  public static void Native() {
+  // noDebugInfo: CRITICAL_SECTION_NO_DEBUG_INFO, which Windows' wait chains never see (and on build 26100 they see no
+  // critical section at all): agentprobe has to read the critical section itself.
+  public static void Native(bool noDebugInfo) {
     IntPtr c1 = Marshal.AllocHGlobal(64), c2 = Marshal.AllocHGlobal(64);
-    InitializeCriticalSection(c1); InitializeCriticalSection(c2);
+    if (noDebugInfo) { InitializeCriticalSectionEx(c1, 0, 0x01000000); InitializeCriticalSectionEx(c2, 0, 0x01000000); }
+    else { InitializeCriticalSection(c1); InitializeCriticalSection(c2); }
     new Thread(() => { EnterCriticalSection(c1); Thread.Sleep(300); EnterCriticalSection(c2); }) { IsBackground = true }.Start();
     new Thread(() => { EnterCriticalSection(c2); Thread.Sleep(300); EnterCriticalSection(c1); }) { IsBackground = true }.Start();
   }
 }
 "@
-[ApDeadlock]::Managed(); [ApDeadlock]::Native()
+[ApDeadlock]::Managed(); [ApDeadlock]::Native($false); [ApDeadlock]::Native($true)
 Start-Sleep 600
 '@ | Set-Content $deadScript -Encoding UTF8
     $dead = Start-Process powershell -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$deadScript`"" -WindowStyle Hidden -PassThru
     $script:extra += $dead
     Start-Sleep 6
     $r = AP -t local stacks $dead.Id
-    $tids = @((Get-Process -Id $dead.Id).Threads | ForEach-Object { "$($_.Id)" })
+    $tids = @((Get-Process -Id $dead.Id -ErrorAction SilentlyContinue).Threads | ForEach-Object { "$($_.Id)" })
+    Check 'the deadlock helper is running (it compiled and started its threads)' ($tids.Count -gt 0) ""
     $monitor = ($r.Out -split "`n" | Where-Object { $_ -match '^! DEADLOCK: .*Monitor\.Enter' } | Select-Object -First 1)
-    $cs = ($r.Out -split "`n" | Where-Object { $_ -match '^! DEADLOCK: .*critical section' } | Select-Object -First 1)
+    $cs = @($r.Out -split "`n" | Where-Object { $_ -match '^! DEADLOCK: .*critical section' })
     Check 'stacks: a .NET lock deadlock is found, with both lock types and the holders' ("$monitor" -match 'thread (\d+) waits for lock \(Monitor\.Enter\) on ApDeadlock\+(Cache|Db)Lock held by thread (\d+); thread (\d+) waits for lock \(Monitor\.Enter\) on ApDeadlock\+(Cache|Db)Lock held by thread (\d+)' -and $Matches[2] -ne $Matches[5] -and $Matches[1] -eq $Matches[6] -and $Matches[3] -eq $Matches[4] -and $tids -contains $Matches[1] -and $tids -contains $Matches[3]) $r.Out
-    Check 'stacks: a critical-section deadlock is found by the wait chain, with threads of that process' ("$cs" -match 'thread (\d+) waits for a critical section held by thread (\d+); thread (\d+) waits for a critical section held by thread (\d+)' -and $Matches[1] -eq $Matches[4] -and $Matches[2] -eq $Matches[3] -and $tids -contains $Matches[1] -and $tids -contains $Matches[2]) $r.Out
+    $csOk = $cs.Count -eq 2
+    foreach ($line in $cs) { $csOk = $csOk -and $line -match 'thread (\d+) waits for a critical section held by thread (\d+); thread (\d+) waits for a critical section held by thread (\d+)' -and $Matches[1] -eq $Matches[4] -and $Matches[2] -eq $Matches[3] -and $tids -contains $Matches[1] -and $tids -contains $Matches[2] }
+    Check 'stacks: both critical-section deadlocks are found, each with two threads of that process' $csOk $r.Out
+    Check 'stacks: a critical section Windows'' wait chain cannot see is read itself, and the answer says so' (([regex]::Matches($r.Out, '(?m)^\s+> waits for a critical section held by thread \d+ \(read from the critical section; Windows'' wait chain said nothing\)')).Count -ge 2) $r.Out
     Check 'stacks: .NET frames come from the runtime, and the answer says the process was paused and for how long' ($r.Out -match '\.NET Framework 4[\d.]*: frames without .!. are \.NET methods, read from the runtime while the process was paused for [\d.]+m?s' -and $r.Out -match '(?m)^\s+ApDeadlock\.<Managed>' -and $r.Out -match '(?m)^\s+\[HelperMethodFrame[^\]]*: System\.Threading\.Monitor\.Enter') $r.Out
-    Check 'stacks: the process runs on after being read (not left paused)' (@((Get-Process -Id $dead.Id).Threads | Where-Object { $_.WaitReason -eq 'Suspended' }).Count -eq 0) ''
+    Check 'stacks: the process runs on after being read (not left paused)' (@((Get-Process -Id $dead.Id -ErrorAction SilentlyContinue).Threads | Where-Object { $_.WaitReason -eq 'Suspended' }).Count -eq 0) ''
     $r = AP -t local stacks $dead.Id --native
     Check 'stacks --native leaves the runtime alone: no pause, .NET frames shown as JIT code' ($r.Out -match '\.NET frames left out \(--native\)' -and $r.Out -notmatch 'paused for' -and $r.Out -match '\[managed/JIT') $r.Out
     Stop-Process -Id $dead.Id -Force -ErrorAction SilentlyContinue
@@ -205,7 +213,7 @@ Start-Sleep 600
     Check 'handles --names: a file opened three times is one line with count 3 and its path' ($r.Out -match "(?m)^File\s+3\s+$([regex]::Escape($heldFile))\s*$") $r.Out
     Check 'handles --names: a named mutex shows as Local\name' ($r.Out -match "(?m)^Mutant\s+1\s+Local\\ApVerify\.Named\.$guid\s*$") $r.Out
     Check 'handles --names: handles to child processes that have ended are one line: name, ended, count' ($r.Out -match '(?m)^Process\s+3\s+cmd\.exe, ended\s*$') $r.Out
-    $winHandles = (Get-Process -Id $named.Id).HandleCount
+    $winHandles = (Get-Process -Id $named.Id -ErrorAction SilentlyContinue).HandleCount
     $r = AP -t local handles $named.Id --names
     if ($r.Out -match '\): (\d+) handles, (\d+) of them looked at') { Check 'handles --names: the total is what Windows counts' (Near ([double]$Matches[1]) $winHandles 0.1 20) "got $($Matches[1]), Windows $winHandles" } else { Check 'handles --names: total line' $false $r.Out }
 
@@ -1622,11 +1630,11 @@ while (`$true) {
                 $victim = Start-Process powershell -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$victimScript`"" -WindowStyle Minimized -PassThru
                 $script:extra += $victim
                 $up = $false; 1..40 | ForEach-Object { if (-not $up) { Start-Sleep -Milliseconds 250; $up = (AP -t local windows 'ApVerify Victim').Out -match 'ApVerify Victim' } }
-                function SuspendedThreads($p) { @((Get-Process -Id $p.Id).Threads | Where-Object { $_.WaitReason -eq 'Suspended' }).Count }
+                function SuspendedThreads($p) { @((Get-Process -Id $p.Id -ErrorAction SilentlyContinue).Threads | Where-Object { $_.WaitReason -eq 'Suspended' }).Count }
 
                 $r = AP freeze $victim.Id --for 3s
                 Start-Sleep -Milliseconds 500
-                $all = (Get-Process -Id $victim.Id).Threads.Count
+                $all = (Get-Process -Id $victim.Id -ErrorAction SilentlyContinue).Threads.Count
                 Check 'freeze --for: every thread of the process is suspended' ($r.Code -eq 0 -and (SuspendedThreads $victim) -eq $all -and $r.Out -match "froze powershell\.exe \($($victim.Id)\): all its threads are suspended.*It resumes at") "$($r.Out)  suspended $(SuspendedThreads $victim) of $all"
                 $w = AP windows 'ApVerify Victim'
                 Check 'windows: a frozen process''s window is marked SUSPENDED (Windows does not call it hung)' ($w.Out -match '(?m)\sSUSPENDED\b.*ApVerify Victim' -and $w.Out -match '(?m)^SUSPENDED = every thread') $w.Out
@@ -1642,18 +1650,20 @@ while (`$true) {
                 $r = AP -t local freeze $victim.Id
                 Check 'freeze is refused for -t local (nothing would put it back)' ($r.Code -ne 0 -and $r.Out -match 'needs a real session' -and (SuspendedThreads $victim) -eq 0) "$($r.Code) $($r.Out)"
 
-                $before = Get-Process -Id $victim.Id
+                $before = Get-Process -Id $victim.Id -ErrorAction SilentlyContinue
                 $oldAffinity = [int64]$before.ProcessorAffinity; $oldPriority = "$($before.PriorityClass)"
+                # What the process had before, in agentprobe's words (a CI runner starts its jobs below normal).
+                $wasPriority = @{ Idle = 'idle'; BelowNormal = 'below normal'; Normal = 'normal'; AboveNormal = 'above normal'; High = 'high'; RealTime = 'realtime' }[$oldPriority]
                 $r = AP limit $victim.Id --cores 1 --priority below --memory 200MB
-                $now = Get-Process -Id $victim.Id
-                Check 'limit: one core and below-normal priority, as Windows reports them' ($r.Code -eq 0 -and [int64]$now.ProcessorAffinity -eq 1 -and "$($now.PriorityClass)" -eq 'BelowNormal' -and $r.Out -match 'runs on CPU 0 \(1 of \d+\); priority below normal \(was normal\); may commit at most 200M') "$($r.Out)  affinity $($now.ProcessorAffinity) priority $($now.PriorityClass)"
+                $now = Get-Process -Id $victim.Id -ErrorAction SilentlyContinue
+                Check 'limit: one core and below-normal priority, as Windows reports them' ($r.Code -eq 0 -and [int64]$now.ProcessorAffinity -eq 1 -and "$($now.PriorityClass)" -eq 'BelowNormal' -and $r.Out -match "runs on CPU 0 \(1 of \d+\); priority below normal \(was $wasPriority\); may commit at most 200M") "$($r.Out)  affinity $($now.ProcessorAffinity) priority $($now.PriorityClass)"
                 Remove-Item "$work\victim-result.txt" -ErrorAction SilentlyContinue
                 Set-Content "$work\victim-allocate.txt" 'go'
                 1..60 | ForEach-Object { if (-not (Test-Path "$work\victim-result.txt")) { Start-Sleep -Milliseconds 250 } }
                 $result = Get-Content "$work\victim-result.txt" -ErrorAction SilentlyContinue
                 Check 'limit --memory: allocations beyond the limit fail in the process (800 MB asked, 200 MB allowed)' ("$result" -match '^out of memory after (\d+)$' -and [int]$Matches[1] -lt 10) "$result"
                 $r = AP limit $victim.Id --off
-                $now = Get-Process -Id $victim.Id
+                $now = Get-Process -Id $victim.Id -ErrorAction SilentlyContinue
                 Check 'limit --off: affinity and priority are put back as they were' ($r.Code -eq 0 -and [int64]$now.ProcessorAffinity -eq $oldAffinity -and "$($now.PriorityClass)" -eq $oldPriority -and $r.Out -match 'no memory limit') "$($r.Out)  affinity $($now.ProcessorAffinity) priority $($now.PriorityClass)"
                 Remove-Item "$work\victim-result.txt" -ErrorAction SilentlyContinue
                 Set-Content "$work\victim-allocate.txt" 'go'

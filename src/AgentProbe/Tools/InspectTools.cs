@@ -26,7 +26,9 @@ internal static partial class InspectTools
               Who waits for whom ("> waits for ..." under a stack, "! DEADLOCK" at the top when threads wait for each
               other): Windows' wait chains (critical sections, mutexes, SendMessage to another thread's window,
               ALPC/RPC, a thread or process to end; also into other processes) and, in a .NET process, the .NET
-              locks (lock/Monitor and System.Threading.Lock) with the thread that holds each one.
+              locks (lock/Monitor and System.Threading.Lock) with the thread that holds each one. Where Windows
+              gives no wait chain for a critical section (build 26100: Windows 11 24H2, Server 2025), the critical
+              section itself is read, and the line says so.
               .NET (Framework 4 and Core) processes: the .NET frames are read from the runtime, which needs the
               whole process paused for a moment (the answer says how long); runtime plumbing frames without a
               method are left out. --native skips that and leaves .NET frames as "[managed/JIT code]". Other
@@ -110,8 +112,15 @@ internal static partial class InspectTools
                         var moduleBase = NativeLibrary.GetExport(dbghelp, "SymGetModuleBase64");
                         foreach (var t in threads)
                         {
-                            var frames = WalkThread(process, t.Tid, modules, maxFrames, functionTable, moduleBase, ref hasPdb, managed?.Modules);
+                            var candidates = new List<ulong>();
+                            var frames = WalkThread(process, t.Tid, modules, maxFrames, functionTable, moduleBase, ref hasPdb, managed?.Modules, candidates);
                             if (frames != null) stacks.Add((t, frames));
+
+                            // Windows' wait chain says nothing about critical sections on some builds (26100: Windows 11
+                            // 24H2, Server 2025), nor about one made without debug information. The critical section
+                            // itself says who holds it; it is found among the registers its frames kept.
+                            if (frames != null && !waits.ContainsKey(t.Tid) && frames.Any(f => f.Contains("RtlEnterCriticalSection", StringComparison.Ordinal)))
+                                waits[t.Tid] = CriticalSectionWait(process, t.Tid, candidates, (p.ThreadList ?? []).Select(x => x.Tid).ToHashSet());
                         }
                     }
                     finally
@@ -245,7 +254,38 @@ internal static partial class InspectTools
     /// <summary>Where a native walk reaches .NET code and the runtime's frames take over.</summary>
     private const string NetMarker = "[.NET code]";
 
-    private static unsafe List<string>? WalkThread(nint process, int tid, List<(nint baseAddr, uint size, string path)> modules, int maxFrames, nint functionTable, nint moduleBase, ref bool hasPdb, HashSet<string>? managedModules = null)
+    /// <summary>
+    /// What a thread inside RtlEnterCriticalSection waits for, read from the critical section: among the values its
+    /// frames kept in registers, the one that points at a locked critical section owned by another thread of this
+    /// process. Nothing is guessed: no such value, or two that disagree, and the answer says it could not tell.
+    /// </summary>
+    private static unsafe ThreadWait CriticalSectionWait(nint process, int tid, List<ulong> candidates, HashSet<int> threads)
+    {
+        var owners = new HashSet<int>();
+        var section = stackalloc byte[40]; // RTL_CRITICAL_SECTION: debug info, lock count, recursion, owner, semaphore, spin count
+        foreach (var address in candidates.Distinct())
+        {
+            if (address < 0x10000 || address > 0x7FFFFFFFFFF0 || (address & 7) != 0) continue;
+            if (!ReadProcessMemory(process, (nint)address, section, 40, out var read) || read != 40) continue;
+            var debugInfo = *(long*)section;
+            var lockCount = *(int*)(section + 8);
+            var recursion = *(int*)(section + 12);
+            var owner = (long)*(nint*)(section + 16);
+            if (debugInfo == 0 || (lockCount & 1) != 0 || recursion is < 1 or > 100000 || owner <= 0 || owner > int.MaxValue) continue;
+            if ((int)owner != tid && threads.Contains((int)owner)) owners.Add((int)owner);
+        }
+
+        if (owners.Count == 1)
+        {
+            var owner = owners.First();
+            return new ThreadWait($"waits for a critical section held by thread {owner} (read from the critical section; Windows' wait chain said nothing)", owner, true,
+                $"waits for a critical section held by thread {owner}");
+        }
+
+        return new ThreadWait("waits to enter a critical section; which one, and who holds it, could not be read (Windows' wait chain said nothing)", null, false);
+    }
+
+    private static unsafe List<string>? WalkThread(nint process, int tid, List<(nint baseAddr, uint size, string path)> modules, int maxFrames, nint functionTable, nint moduleBase, ref bool hasPdb, HashSet<string>? managedModules = null, List<ulong>? registers = null)
     {
         var thread = OpenThread(0x0002 | 0x0008 | 0x0040, 0, (uint)tid); // SUSPEND_RESUME | GET_CONTEXT | QUERY_INFORMATION
         if (thread == 0) return null;
@@ -271,9 +311,16 @@ internal static partial class InspectTools
 
             var frames = new List<string>();
             var jit = 0;
+            // The registers a thread had where it stopped, and the ones each frame down to RtlEnterCriticalSection
+            // kept: the critical section it waits for is one of them (see CriticalSectionWait).
+            var collecting = registers != null;
+            if (collecting)
+                foreach (var at in new[] { 0x80, 0x88, 0xB8, 0xC0, 0xC8 }) registers!.Add(*(ulong*)(context + at)); // rcx, rdx, r8, r9, r10
             for (var i = 0; i < maxFrames + 20 && frames.Count < maxFrames; i++)
             {
                 if (!StackWalk64(0x8664, process, thread, frame, context, 0, functionTable, moduleBase, 0)) break;
+                if (collecting)
+                    foreach (var at in new[] { 0x90, 0xA0, 0xA8, 0xB0, 0xD8, 0xE0, 0xE8, 0xF0 }) registers!.Add(*(ulong*)(context + at)); // rbx, rbp, rsi, rdi, r12-r15
                 var pc = *(ulong*)frame;
                 if (pc == 0) break;
 
@@ -300,6 +347,7 @@ internal static partial class InspectTools
 
                 var name = Path.GetFileNameWithoutExtension(module.path);
                 var offset = pc - (ulong)module.baseAddr;
+                if (collecting && frames.Count > 0 && frames[^1].Contains("RtlEnterCriticalSection", StringComparison.Ordinal)) collecting = false;
                 new Span<byte>(symbol, 88 + 512).Clear();
                 *(uint*)symbol = 88;
                 *(uint*)(symbol + 80) = 255;

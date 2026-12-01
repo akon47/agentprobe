@@ -396,7 +396,9 @@ cannot walk managed/JIT frames. `trace` says so if events were dropped.
 
 `stacks` "waits for" lines come from two places. Windows' wait chains name the owner of a critical section or mutex,
 the thread whose window a SendMessage waits for and the server of an ALPC/RPC call; an event or a semaphore has no
-owner, so a wait on one says nothing. In a .NET process the runtime gives the owner of each `lock` (Monitor) and
+owner, so a wait on one says nothing. Windows 11 24H2 and Server 2025 (build 26100) give no wait chain for a critical
+section at all, and no build does for one made without debug information: then the critical section itself is read
+(the line says "read from the critical section"), or the line says who holds it could not be read. In a .NET process the runtime gives the owner of each `lock` (Monitor) and
 System.Threading.Lock; which lock a thread waits for is the one its stack refers to that another thread holds, and
 when that is not one object the line says it could not tell. Reading the .NET side pauses the whole process for the
 time the answer gives (usually well under a second); `--native` does not.
