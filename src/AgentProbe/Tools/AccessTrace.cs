@@ -21,6 +21,7 @@ internal sealed unsafe partial class AccessTracer : IDisposable
     private static readonly Guid ProcessProvider = new("22FB2CD6-0E7B-422B-A0C7-2FAD1FD0E716");
     private static readonly Guid DnsProvider = new("1C95126E-7EEA-49A9-A3FE-A378B03DDB4D");   // Microsoft-Windows-DNS-Client
     private static readonly Guid TcpProvider = new("2F07E2EE-15DB-40F1-90EF-9D7BA282188A");   // Microsoft-Windows-TCPIP
+    private static readonly Guid ClrProvider = new("E13C0D23-CCBC-4E12-931B-D9CC2EEE27E4");   // Microsoft-Windows-DotNETRuntime (.NET Framework and .NET)
 
     /// <summary>TCP connection (Tcb) -> the process that asked for it, from "connect proceeding": the failure event may not say.</summary>
     private readonly ConcurrentDictionary<ulong, int> _connecting = new();
@@ -43,13 +44,17 @@ internal sealed unsafe partial class AccessTracer : IDisposable
     /// </summary>
     private readonly ConcurrentDictionary<int, string> _names = new();
 
-    public AccessTracer(List<string> filter, bool files, bool registry, bool network)
+    public AccessTracer(List<string> filter, bool files, bool registry, bool network, bool exceptions)
     {
         _filter = filter;
         Files = files;
         Registry = registry;
         Network = network;
+        Exceptions = exceptions;
     }
+
+    /// <summary>.NET exceptions as they are thrown, also the ones the app catches and says nothing about.</summary>
+    public bool Exceptions { get; }
 
     public bool Files { get; }
 
@@ -72,7 +77,7 @@ internal sealed unsafe partial class AccessTracer : IDisposable
     public long Lost;
 
     public string Description => (_filter.Count > 0 ? string.Join(", ", _filter) : "all processes") +
-                                 (Files && Registry && Network ? "" : " (" + string.Join(", ", new[] { Files ? "files" : null, Registry ? "registry" : null, Network ? "network" : null }.Where(x => x != null)) + " only)");
+                                 (Files && Registry && Network && Exceptions ? "" : " (" + string.Join(", ", new[] { Files ? "files" : null, Registry ? "registry" : null, Network ? "network" : null, Exceptions ? ".NET exceptions" : null }.Where(x => x != null)) + " only)");
 
     /// <summary>Starts the session. Returns an error message, or null on success.</summary>
     public string? Start()
@@ -115,8 +120,16 @@ internal sealed unsafe partial class AccessTracer : IDisposable
                 Enabled("TCP connects", EnableOnly(_session, &tcp, [1031, 1033, 1034, 1045])); // connect proceeding / completed / failed / timed out
             }
 
+            if (Exceptions)
+            {
+                // ExceptionThrown (80) only: keyword Exception. The runtime of every .NET process answers.
+                var clr = ClrProvider;
+                Enabled(".NET exceptions", EnableOnly(_session, &clr, [80], 0x8000));
+            }
+
             if ((!Files || Refused.ContainsKey("files")) && (!Registry || Refused.ContainsKey("registry")) &&
-                (!Network || (Refused.ContainsKey("DNS lookups") && Refused.ContainsKey("TCP connects"))))
+                (!Network || (Refused.ContainsKey("DNS lookups") && Refused.ContainsKey("TCP connects"))) &&
+                (!Exceptions || Refused.ContainsKey(".NET exceptions")))
             {
                 Stop();
                 return Refused.Values.All(rc => rc == 5)
@@ -172,11 +185,11 @@ internal sealed unsafe partial class AccessTracer : IDisposable
         string.Join(" and ", Refused.Keys) + (Refused.Values.All(rc => rc == 5) ? " (access denied: needs agentprobe elevated on the target)" : $" (error {string.Join(", ", Refused.Values.Distinct())})");
 
     /// <summary>What is being traced: "files, registry, DNS lookups, TCP connects" less what Windows refused.</summary>
-    public string Traced => string.Join(", ", new[] { Files ? "files" : null, Registry ? "registry" : null, Network ? "DNS lookups" : null, Network ? "TCP connects" : null }
+    public string Traced => string.Join(", ", new[] { Files ? "files" : null, Registry ? "registry" : null, Network ? "DNS lookups" : null, Network ? "TCP connects" : null, Exceptions ? ".NET exceptions" : null }
         .Where(x => x != null && !Refused.ContainsKey(x!)));
 
     /// <summary>Enables a provider for the given event ids only (EVENT_FILTER_TYPE_EVENT_ID, Windows 8.1 and later).</summary>
-    private static uint EnableOnly(ulong session, Guid* provider, ushort[] ids)
+    private static uint EnableOnly(ulong session, Guid* provider, ushort[] ids, ulong keywords = 0)
     {
         var filterSize = 4 + (2 * ids.Length);
         var filter = stackalloc byte[filterSize];          // EVENT_FILTER_EVENT_ID: FilterIn, reserved, count, ids
@@ -193,7 +206,7 @@ internal sealed unsafe partial class AccessTracer : IDisposable
         *(uint*)parameters = 2;                            // ENABLE_TRACE_PARAMETERS_VERSION_2
         *(ulong*)(parameters + 32) = (ulong)descriptor;    // EnableFilterDesc
         *(uint*)(parameters + 40) = 1;                     // FilterDescCount
-        return EnableTraceEx2(session, provider, 1, 5, 0, 0, 0, (nint)parameters);
+        return EnableTraceEx2(session, provider, 1, 5, keywords, 0, 0, (nint)parameters);
     }
 
     private static void Fill(byte* props, int size)
@@ -283,6 +296,16 @@ internal sealed unsafe partial class AccessTracer : IDisposable
             if (status == 0) return;
             var name = Text(record, "QueryName");
             if (name.Length > 0) Count(pid, "dns", $"{name} ({DnsType(Number(record, "QueryType"))})", status);
+            return;
+        }
+
+        if (!isFile && provider.SequenceEqual(MemoryMarshal.AsBytes(new ReadOnlySpan<Guid>(in ClrProvider))))
+        {
+            if (id != 80 || !Watched(pid)) return;
+            var type = Text(record, "ExceptionType");
+            var message = Text(record, "ExceptionMessage").ReplaceLineEndings(" ");
+            Stat(".net exception thrown");
+            if (type.Length > 0) Count(pid, ".NET throw", message.Length > 0 ? $"{type}: {message}" : type, 0xE0434352);
             return;
         }
 
@@ -527,6 +550,7 @@ internal sealed unsafe partial class AccessTracer : IDisposable
 
     public static string StatusName(uint status) => status switch
     {
+        0xE0434352 => "EXCEPTION THROWN",
         87 => "DNS: INVALID QUERY (87)",
         9003 => "DNS: NAME DOES NOT EXIST",
         9501 => "DNS: NO RECORD OF THAT TYPE",
@@ -645,8 +669,8 @@ internal static class AccessTraceTools
     [
         new("trace", "Capture", "Which file, registry, DNS and connect attempts FAIL for a process (Process Monitor, summarized)",
             """
-            trace start [process names or pids ...] [--files] [--registry] [--network]
-            trace [--grep TEXT] [--status denied|notfound|dns|refused] [--max 40]     report so far
+            trace start [process names or pids ...] [--files] [--registry] [--network] [--exceptions]
+            trace [--grep TEXT] [--status denied|notfound|dns|refused|thrown] [--max 40]     report so far
             trace stop                                                                 final report and stop
               Start it, reproduce the problem, then read the report: every failed open/create/query grouped by result,
               process and path, with counts. ACCESS DENIED, SHARING VIOLATION and connections that are refused or
@@ -655,7 +679,12 @@ internal static class AccessTraceTools
               Network: DNS lookups that fail (the name and record type: "NAME DOES NOT EXIST" is a wrong or
               unknown host name; "NO RECORD OF THAT TYPE" for AAAA is usually harmless) and TCP connects that fail
               (CONNECTION REFUSED: the host answered, nothing listens on that port; CONNECT TIMEOUT: no answer, a
-              firewall or a host that is down). Without --files/--registry/--network all three are traced.
+              firewall or a host that is down).
+              .NET exceptions (EXCEPTION THROWN): every exception a .NET process throws, with its type and message
+              and how often, ALSO the ones the app catches and hides: the error behind "nothing happens" that no
+              log and no crash shows. Many apps throw and catch a few as a matter of routine; look for the one
+              that matches what you just did.
+              Without --files/--registry/--network/--exceptions all four are traced.
               Files and registry need agentprobe elevated on the target; Windows may allow the DNS and TCP part
               without. What Windows refused is named in every answer ("NOT traced: ..."): failures of those kinds
               are missing, not absent. The trace session is stopped when the agentprobe session ends.
@@ -665,7 +694,7 @@ internal static class AccessTraceTools
 
     private static Task<int> TraceAsync(ToolContext ctx, string[] args)
     {
-        var a = ArgParser.Parse(args, "files", "registry", "network", "debug");
+        var a = ArgParser.Parse(args, "files", "registry", "network", "exceptions", "debug");
         var sub = a.Positionals.Count > 0 ? a.Positionals[0].ToLowerInvariant() : "report";
         var tracer = ctx.Runtime.Tracer;
         switch (sub)
@@ -673,8 +702,8 @@ internal static class AccessTraceTools
             case "start":
             {
                 tracer?.Dispose();
-                var everything = !a.Flag("files") && !a.Flag("registry") && !a.Flag("network");
-                tracer = new AccessTracer(a.Positionals.Skip(1).ToList(), everything || a.Flag("files"), everything || a.Flag("registry"), everything || a.Flag("network"));
+                var everything = !a.Flag("files") && !a.Flag("registry") && !a.Flag("network") && !a.Flag("exceptions");
+                tracer = new AccessTracer(a.Positionals.Skip(1).ToList(), everything || a.Flag("files"), everything || a.Flag("registry"), everything || a.Flag("network"), everything || a.Flag("exceptions"));
                 var error = tracer.Start();
                 if (error != null)
                 {

@@ -29,7 +29,17 @@ internal sealed class ProcessControls
         public readonly List<string> What = [];
     }
 
+    public sealed class Held
+    {
+        public required string Path;
+        public required FileStream Stream;
+        public required Action Undo;
+        public required bool OthersMayRead;
+        public CancellationTokenSource? Timer;
+    }
+
     public readonly object Gate = new();
+    public readonly Dictionary<string, Held> HeldFiles = new(StringComparer.OrdinalIgnoreCase);
     public readonly Dictionary<(int, long), Frozen> FrozenProcesses = [];
     public readonly Dictionary<(int, long), Limited> LimitedProcesses = [];
 }
@@ -61,7 +71,103 @@ internal static partial class ControlTools
               Put back at `limit <name> --off` or at the end of the session. A memory limit is lifted then, but
               the process stays in the job agentprobe made (Windows cannot take a process out of a job).
             """, LimitAsync),
+        new("hold", "Run", "Keep a file locked for a test: the app meets \"in use by another process\"",
+            """
+            hold <file> [--for 30s] [--allow-read]
+            hold --off [file]
+              Opens the file and keeps it open so that nothing else can open it (a sharing violation, what an
+              antivirus scan, a backup or a second instance does to an app). --allow-read lets others read it but
+              not write, rename or delete it. Tests what the app does when its settings, log or data file is in
+              use: an error message, a retry, or a crash. Released after --for, at `hold --off`, or at the end of
+              the session. Files of Windows and agentprobe's own files are refused.
+            """, HoldAsync),
     ];
+
+    // ------------------------------------------------------------------ hold
+
+    private static Task<int> HoldAsync(ToolContext ctx, string[] args)
+    {
+        var a = ArgParser.Parse(args, "off", "allow-read");
+        var controls = ctx.Runtime.Controls;
+        if (a.Flag("off"))
+        {
+            List<ProcessControls.Held> hits;
+            lock (controls.Gate)
+            {
+                var wanted = a.Positionals.Count > 0 ? ctx.Runtime.ResolvePath(a.Positionals[0]) : null;
+                hits = controls.HeldFiles.Values.Where(h => wanted == null || h.Path.Equals(wanted, StringComparison.OrdinalIgnoreCase)).ToList();
+            }
+
+            if (hits.Count == 0) return Task.FromResult(ctx.Fail(a.Positionals.Count == 0 ? "hold --off: this session holds no file." : $"hold --off: this session does not hold '{a.Positionals[0]}'."));
+            foreach (var h in hits) ctx.Out.WriteLine(Release(ctx.Runtime, h, "released (hold --off)"));
+            return Task.FromResult(0);
+        }
+
+        if (a.Positionals.Count == 0) return Task.FromResult(ctx.Fail("hold: which file?"));
+        var path = ctx.Runtime.ResolvePath(a.Positionals[0]);
+        if (Directory.Exists(path)) return Task.FromResult(ctx.Fail($"hold: {path} is a folder; name a file in it."));
+        if (!File.Exists(path)) return Task.FromResult(ctx.Fail($"hold: {path} does not exist on the target (it is not created: an app that makes the file itself would find it there)."));
+        var windows = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+        if (path.StartsWith(windows + "\\", StringComparison.OrdinalIgnoreCase)) return Task.FromResult(ctx.Fail($"hold: {path} belongs to Windows; locking it can stop more than the app under test. Nothing was changed."));
+        if (path.Equals(AppInfo.ExePath, StringComparison.OrdinalIgnoreCase) || path.Equals(ctx.Runtime.Audit.FilePath, StringComparison.OrdinalIgnoreCase))
+            return Task.FromResult(ctx.Fail("hold: that is agentprobe's own file. Nothing was changed."));
+        var duration = a.GetDuration("for");
+        if (a.Has("for") && (duration == null || duration <= TimeSpan.Zero)) return Task.FromResult(ctx.Fail("hold: --for needs a duration such as 30s or 2m."));
+        lock (controls.Gate)
+        {
+            if (controls.HeldFiles.ContainsKey(path)) return Task.FromResult(ctx.Fail($"hold: this session already holds {path}; `hold --off \"{path}\"` releases it."));
+        }
+
+        FileStream stream;
+        try
+        {
+            stream = new FileStream(path, FileMode.Open, FileAccess.Read, a.Flag("allow-read") ? FileShare.Read : FileShare.None);
+        }
+        catch (IOException ex)
+        {
+            var holders = FileTools.WhoHolds(path);
+            return Task.FromResult(ctx.Fail($"hold: {path} is open in another program in a way that does not allow locking it ({ex.Message.TrimEnd('.')})" +
+                                            (holders.Length > 0 ? $": {holders}" : "") + ". Close it there first, or the app already meets the situation. Nothing was changed."));
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return Task.FromResult(ctx.Fail($"hold: no access to {path} with the rights agentprobe has on the target. Nothing was changed."));
+        }
+
+        ProcessControls.Held? entry = null;
+        Action undo = () => entry!.Stream.Dispose();
+        entry = new ProcessControls.Held { Path = path, Stream = stream, Undo = undo, OthersMayRead = a.Flag("allow-read") };
+        lock (controls.Gate) controls.HeldFiles[path] = entry;
+        ctx.Runtime.AddUndo($"lock on {path}", undo);
+        ctx.Runtime.Audit.Write($"holding {path} locked{(duration != null ? $" for {Format.Duration(duration.Value)}" : "")}" + (entry.OthersMayRead ? " (others may read)" : ""));
+        if (duration != null)
+        {
+            entry.Timer = new CancellationTokenSource();
+            var runtime = ctx.Runtime;
+            _ = Task.Delay(duration.Value, entry.Timer.Token).ContinueWith(t =>
+            {
+                if (!t.IsCanceled) Release(runtime, entry, $"released after {Format.Duration(duration.Value)}");
+            }, TaskScheduler.Default);
+        }
+
+        ctx.Out.WriteLine($"holding {path}: " + (entry.OthersMayRead ? "others can read it, but not write, rename or delete it" : "nothing else can open it (they get a sharing violation, \"in use by another process\")") +
+                          (duration != null ? $". Released at {DateTime.Now.Add(duration.Value):HH:mm:ss} (after {Format.Duration(duration.Value)})." : $". Held until `hold --off` or the end of the session."));
+        return Task.FromResult(0);
+    }
+
+    private static string Release(TargetRuntime runtime, ProcessControls.Held h, string how)
+    {
+        lock (runtime.Controls.Gate)
+        {
+            if (!runtime.Controls.HeldFiles.Remove(h.Path)) return $"{h.Path} was already released";
+        }
+
+        h.Timer?.Cancel();
+        runtime.RemoveUndo(h.Undo);
+        h.Stream.Dispose();
+        runtime.Audit.Write($"lock on {h.Path} {how}");
+        return $"{h.Path} {how}";
+    }
 
     private static readonly HashSet<string> Untouchable = new(StringComparer.OrdinalIgnoreCase)
     {

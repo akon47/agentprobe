@@ -36,6 +36,9 @@ internal sealed class TargetRecord
 
     public bool Admin { get; set; }
 
+    /// <summary>The PC was shared with --read-only.</summary>
+    public bool ReadOnly { get; set; }
+
     public DateTime LastSeenUtc { get; set; }
 
     public string LastCommand { get; set; } = "";
@@ -180,7 +183,7 @@ internal sealed partial class Daemon
 
                 // A target describes itself; treat that as untrusted text: known keys only, bounded length, no control characters.
                 hello = new Dictionary<string, string>();
-                foreach (var key in new[] { "name", "label", "user", "admin", "os", "arch", "ver", "machine", "started", "utc", "resumed", "addrs" })
+                foreach (var key in new[] { "name", "label", "user", "admin", "ro", "os", "arch", "ver", "machine", "started", "utc", "resumed", "addrs" })
                 {
                     if (!info.TryGetValue(key, out var value) || value == null) continue;
                     var clean = new string(value.Where(ch => !char.IsControl(ch)).Take(120).ToArray()).Trim();
@@ -290,6 +293,7 @@ internal sealed partial class Daemon
             record.Os = conn.Info.GetValueOrDefault("os", "?");
             record.Version = conn.Info.GetValueOrDefault("ver", "?");
             record.Admin = conn.IsAdmin;
+            record.ReadOnly = conn.Info.GetValueOrDefault("ro") == "1";
             record.LastSeenUtc = DateTime.UtcNow;
             record.Connection = conn;
             return record;
@@ -711,7 +715,7 @@ internal sealed partial class Daemon
                 : (c!.Paused ? "paused " : "") + (c.BusySinceUtc is { } since && c.Busy is > 0 and var running ? $"busy({running}) {Format.Duration(now - since)}" : "idle " + Format.Duration(now - c.LastActivityUtc));
             var connected = !r.Online ? "" : c!.ConnectedUtc.ToLocalTime() is var at && at.Date == DateTime.Now.Date ? at.ToString("HH:mm:ss", CultureInfo.InvariantCulture) : Format.Time(c.ConnectedUtc);
             var last = r.Online && c!.LastCommand.Length > 0 ? c.LastCommand : r.LastCommand;
-            t.Add(r.Name, r.Machine == r.Name ? "=" : r.Machine, r.User, r.Address, r.Admin ? "admin" : "user", state, connected, r.Os, Format.Clip(last, 50));
+            t.Add(r.Name, r.Machine == r.Name ? "=" : r.Machine, r.User, r.Address, (r.Admin ? "admin" : "user") + (r.ReadOnly ? ", read-only" : ""), state, connected, r.Os, Format.Clip(last, 50));
         }
 
         // A PC with several adapters is often known by another address than the one it connects from.
@@ -750,7 +754,7 @@ internal sealed partial class Daemon
     private sealed record RunSink(Func<string, Task> Out, Func<string, Task> Err, Func<int, Task> Started, Func<string, Task> Saved);
 
     /// <summary>The only commands that may send a file back. A file offered in reply to anything else is refused.</summary>
-    private static readonly HashSet<string> FileSendingTools = new(StringComparer.OrdinalIgnoreCase) { "screenshot", "dump", "pull", "wpr" };
+    private static readonly HashSet<string> FileSendingTools = new(StringComparer.OrdinalIgnoreCase) { "screenshot", "dump", "pull", "wpr", "record" };
 
     private async Task<int> RunOneAsync(TargetConnection t, PipeMsg req, RunSink sink, CancellationToken ct, string? blobPrefix = null)
     {
@@ -797,7 +801,7 @@ internal sealed partial class Daemon
         {
             if (source != null)
             {
-                await t.Channel.SendAsync(new Msg { Type = "upload", Id = id, Path = req.RemotePath, Size = source.Length, Zip = isFolder, Name = Path.GetFileName(req.LocalPath!.TrimEnd('\\', '/')) }, ct);
+                await t.Channel.SendAsync(new Msg { Type = "upload", Id = id, Path = req.RemotePath, Size = source.Length, Zip = isFolder, Name = Path.GetFileName(req.LocalPath!.TrimEnd('\\', '/')), Text = req.LocalPath }, ct);
                 var buf = new byte[256 * 1024];
                 int n;
                 while ((n = await source.ReadAsync(buf, ct)) > 0) await t.Channel.SendDataAsync(id, buf.AsSpan(0, n), false, ct);

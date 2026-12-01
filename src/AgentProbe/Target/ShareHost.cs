@@ -50,6 +50,7 @@ internal sealed partial class ShareHost
     {
         _autoYes = args.Flag("yes");
         _minimized = args.Flag("minimized");
+        ReadOnlyShare = args.Flag("read-only");
         _trustPrefix = args.Get("trust")?.Replace("-", "").ToUpperInvariant();
         if (args.Get("controller") is { } hosts) _extraHosts.AddRange(hosts.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
         _extraHosts.AddRange(args.Positionals);
@@ -60,11 +61,17 @@ internal sealed partial class ShareHost
 
     private string? Label { get; }
 
+    /// <summary><c>share --read-only</c>: the developer PC may look, not change. Said in the window and in the approval question.</summary>
+    private static bool ReadOnlyShare { get; set; }
+
+    /// <summary>", read-only" for the line that says with whose rights this PC is shared.</summary>
+    private static string ReadOnlyNote => ReadOnlyShare ? Lang.T(", READ-ONLY: it can look, not run or change anything", ", 읽기 전용: 볼 수만 있고 실행하거나 바꿀 수 없음") : "";
+
     private bool IsResume { get; }
 
     public static async Task<int> RunAsync(string[] argv)
     {
-        var args = ArgParser.Parse(argv, "yes", "resume", "dry-run", "minimized");
+        var args = ArgParser.Parse(argv, "yes", "resume", "dry-run", "minimized", "read-only");
         if (args.Get("lang") is { } lang) Lang.Set(lang);
         if (args.Flag("dry-run")) return await new ShareHost(args).DryRunAsync();
         if (args.Get("trust") is { } trust && trust.Replace("-", "").Length != 16)
@@ -148,6 +155,7 @@ internal sealed partial class ShareHost
             _resumedAfterUpdate = state.Reason == "update";
             _continueRunsAfter = state.LastRun;
             _minimized |= state.Minimized;
+            ReadOnlyShare |= state.ReadOnly;
             _resumePaused = state.Paused;
         }
         else
@@ -157,6 +165,7 @@ internal sealed partial class ShareHost
 
         _runtime = new TargetRuntime(Label, workDir)
         {
+            ReadOnly = ReadOnlyShare,
             PrepareReboot = PrepareReboot,
             UpdateTo = UpdateTo,
             RequestEnd = removeExe => _ = Task.Run(() => End(removeExe, askedToEnd: true)),
@@ -214,7 +223,7 @@ internal sealed partial class ShareHost
     {
         if (Interlocked.Exchange(ref _screenTried, 1) != 0) return;
         var name = $"{Environment.MachineName}{(Label != null ? $" \"{Label}\"" : "")}";
-        var who = Environment.IsPrivilegedProcess ? Lang.T("administrator", "관리자 권한") : Lang.T("standard user rights", "일반 사용자 권한");
+        var who = (Environment.IsPrivilegedProcess ? Lang.T("administrator", "관리자 권한") : Lang.T("standard user rights", "일반 사용자 권한")) + ReadOnlyNote;
         TargetScreen.Start(
             () => Lang.T($"agentprobe {AppInfo.Version}  -  sharing this PC: {name}, user {Environment.UserName} ({who})", $"agentprobe {AppInfo.Version}  -  이 PC 공유 중: {name}, 사용자 {Environment.UserName} ({who})"),
             _runtime.Audit.FilePath ?? Lang.T("(log file unavailable)", "(로그 파일을 만들 수 없음)"),
@@ -230,7 +239,7 @@ internal sealed partial class ShareHost
         var log = _runtime.Audit.FilePath ?? Lang.T("(log file unavailable)", "(로그 파일을 만들 수 없음)");
         if (Lang.Korean)
         {
-            var who = Environment.IsPrivilegedProcess ? "관리자 권한" : "일반 사용자 권한";
+            var who = (Environment.IsPrivilegedProcess ? "관리자 권한" : "일반 사용자 권한") + ReadOnlyNote;
             Console.WriteLine($"agentprobe {AppInfo.Version}  -  이 PC 공유 중: {name}, 사용자 {Environment.UserName} ({who})");
             Console.WriteLine($"  원격에서 하는 모든 일이 아래에 나오고 여기에 남습니다: {log}");
             Console.WriteLine("  멈추려면 이 창을 닫으세요. 설치되는 것은 없습니다.");
@@ -238,7 +247,7 @@ internal sealed partial class ShareHost
         }
         else
         {
-            var who = Environment.IsPrivilegedProcess ? "administrator" : "standard user rights";
+            var who = (Environment.IsPrivilegedProcess ? "administrator" : "standard user rights") + ReadOnlyNote;
             Console.WriteLine($"agentprobe {AppInfo.Version}  -  sharing this PC: {name}, user {Environment.UserName} ({who})");
             Console.WriteLine($"  Everything the remote side does is listed below and saved to {log}");
             Console.WriteLine("  Close this window to stop. Nothing is installed.");
@@ -497,14 +506,22 @@ internal sealed partial class ShareHost
         if (Lang.Korean)
         {
             var rights = Environment.IsPrivilegedProcess ? "관리자 권한" : $"{Environment.UserName}의 권한";
-            Console.Write(candidates.Count == 1
+            Console.Write(ReadOnlyShare
+                ? (candidates.Count == 1
+                    ? $"{candidates[0].Name}이(가) 이 PC를 {rights}으로 들여다보도록 허용할까요? 읽기 전용: 실행하거나 바꿀 수는 없습니다. [Y/n] "
+                    : $"어느 PC가 이 PC를 {rights}으로 들여다보도록 허용할까요? 읽기 전용: 실행하거나 바꿀 수는 없습니다. [1-{candidates.Count}, n = 허용 안 함] ")
+                : candidates.Count == 1
                 ? $"{candidates[0].Name}이(가) 이 PC에서 {rights}으로 명령을 실행하도록 허용할까요? [Y/n] "
                 : $"어느 PC가 이 PC에서 {rights}으로 명령을 실행하도록 허용할까요? [1-{candidates.Count}, n = 허용 안 함] ");
         }
         else
         {
             var rights = Environment.IsPrivilegedProcess ? "ADMINISTRATOR rights" : $"the rights of {Environment.UserName}";
-            Console.Write(candidates.Count == 1
+            Console.Write(ReadOnlyShare
+                ? (candidates.Count == 1
+                    ? $"Let {candidates[0].Name} look at this PC with {rights}? Read-only: it cannot run or change anything. [Y/n] "
+                    : $"Which one may look at this PC with {rights}? Read-only: it cannot run or change anything. [1-{candidates.Count}, n = none] ")
+                : candidates.Count == 1
                 ? $"Let {candidates[0].Name} run commands on this PC with {rights}? [Y/n] "
                 : $"Which one may run commands on this PC with {rights}? [1-{candidates.Count}, n = none] ");
         }
@@ -535,9 +552,13 @@ internal sealed partial class ShareHost
         var rights = Environment.IsPrivilegedProcess
             ? Lang.T("ADMINISTRATOR rights", "관리자 권한")
             : Lang.T($"the rights of {Environment.UserName}", $"{Environment.UserName}의 권한");
-        var question = Lang.T(
-            $"Which developer PC may run commands on this PC, with {rights}?",
-            $"어느 개발 PC가 이 PC에서 {rights}으로 명령을 실행하도록 허용할까요?");
+        var question = ReadOnlyShare
+            ? Lang.T(
+                $"Which developer PC may look at this PC, with {rights}? Read-only: it cannot run or change anything.",
+                $"어느 개발 PC가 이 PC를 {rights}으로 들여다보도록 허용할까요? 읽기 전용: 실행하거나 바꿀 수는 없습니다.")
+            : Lang.T(
+                $"Which developer PC may run commands on this PC, with {rights}?",
+                $"어느 개발 PC가 이 PC에서 {rights}으로 명령을 실행하도록 허용할까요?");
         var options = candidates
             .Select(c => new Controller.MenuOption(
                 Lang.T($"Allow {c.Name}", $"{c.Name} 허용"),
@@ -641,6 +662,7 @@ internal sealed partial class ShareHost
             ["label"] = _runtime.Label ?? "",
             ["user"] = Environment.UserName,
             ["admin"] = Environment.IsPrivilegedProcess ? "1" : "0",
+            ["ro"] = ReadOnlyShare ? "1" : "0",
             ["os"] = $"{product} {os?.GetValue("DisplayVersion")} ({build})",
             ["arch"] = RuntimeInformation.OSArchitecture.ToString().ToLowerInvariant(),
             ["ver"] = AppInfo.Version,
@@ -704,6 +726,7 @@ internal sealed partial class ShareHost
             History = _runtime.ExportHistory(60),
             LastRun = _runtime.LastRunNumber,
             Minimized = _minimized,
+            ReadOnly = ReadOnlyShare,
             Paused = _runtime.Paused,
             ExpiresUtc = DateTime.UtcNow.Add(validFor),
         };

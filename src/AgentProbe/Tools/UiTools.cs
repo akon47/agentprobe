@@ -45,7 +45,7 @@ internal static partial class UiTools
         new("screenshot", "Desktop", "Capture the screen (or one display/window) to a PNG on the developer PC",
             """
             screenshot [-o file.png] [--display N] [--window TITLE|HWND [--raise]] [--scale 0.5]
-                       [--control NAME|#ID [--nth N]] [--region X,Y,W,H] [--diff] [--stats]
+                       [--control NAME|#ID [--nth N]] [--region X,Y,W,H] [--diff] [--stats] [--text [--lang TAG]]
               Saved on the developer PC, in its temp folder unless -o says where (the path is printed); open the
               file to look at it. click/drag coordinates refer to the latest screenshot.
               What an image costs to read depends on how many pixels it has, not on its file size: ask for the
@@ -56,6 +56,11 @@ internal static partial class UiTools
                               `ui --pos` give them)
               --diff          only the part that changed since the previous screenshot of the same area and
                               scale. Nothing changed: one line of text and no image at all.
+              --text          no image: the text Windows' own text recognition (OCR) reads in the picture, one
+                              line each with the middle of that line on the screen as @x,y (`click @x,y`). For
+                              what `ui` cannot read: a game, a video overlay, text an app paints itself. It is
+                              a reading, not a fact (small or stylized text comes out wrong or not at all), in
+                              the languages installed on that PC (--lang en-US picks one). Prefer `ui`.
               --stats         no image: the average color, how much is near black or near white and how much
                               the most common color covers. Answers "is it black?", "is anything drawn?"; with
                               --diff also how many pixels changed ("is the video moving?").
@@ -142,7 +147,7 @@ internal static partial class UiTools
         return 1;
     }
 
-    private static WindowInfo? FindWindow(string spec)
+    internal static WindowInfo? FindWindow(string spec)
     {
         var all = EnumerateWindows();
         if (spec.StartsWith("0x", StringComparison.OrdinalIgnoreCase) && long.TryParse(spec[2..], System.Globalization.NumberStyles.HexNumber, null, out var h))
@@ -495,7 +500,7 @@ internal static partial class UiTools
 
     // ------------------------------------------------------------------ screenshot
 
-    private static unsafe List<(RECT rect, bool primary)> Monitors()
+    internal static unsafe List<(RECT rect, bool primary)> Monitors()
     {
         var list = new List<(RECT, bool)>();
         var handle = GCHandle.Alloc(list);
@@ -516,7 +521,7 @@ internal static partial class UiTools
     }
 
     /// <summary>Copies a desktop rectangle into top-down BGRA pixels, shrinking it when asked. Null when the desktop is not capturable.</summary>
-    private static unsafe byte[]? Capture(RECT area, int width, int height, bool shrink)
+    internal static unsafe byte[]? Capture(RECT area, int width, int height, bool shrink)
     {
         var pixels = new byte[width * height * 4];
         var screen = Win32.GetDC(0);
@@ -547,7 +552,7 @@ internal static partial class UiTools
     /// True when Windows scales the window for its display: a program that does not know about display scaling
     /// (or about the scaling of this display) is drawn at one size and shown at another.
     /// </summary>
-    private static bool ScaledByWindows(nint hwnd)
+    internal static bool ScaledByWindows(nint hwnd)
     {
         try
         {
@@ -566,7 +571,7 @@ internal static partial class UiTools
     /// back to front. Nothing on the screen can cover them. Null when the first window drew nothing (or only
     /// black); a later one that draws nothing is left out, and <paramref name="drawn"/> says how many are in.
     /// </summary>
-    private static unsafe byte[]? CaptureWindows(RECT area, IReadOnlyList<WindowInfo> backToFront, int width, int height, out int drawn)
+    internal static unsafe byte[]? CaptureWindows(RECT area, IReadOnlyList<WindowInfo> backToFront, int width, int height, out int drawn)
     {
         drawn = 0;
         var screen = Win32.GetDC(0);
@@ -656,7 +661,8 @@ internal static partial class UiTools
 
     private static async Task<int> ScreenshotAsync(ToolContext ctx, string[] args)
     {
-        var a = ArgParser.Parse(args, "raise", "diff", "stats");
+        var a = ArgParser.Parse(args, "raise", "diff", "stats", "text");
+        if (a.Flag("text") && (a.Flag("diff") || a.Flag("stats") || a.Has("thumb"))) return ctx.Fail("screenshot: --text reads the whole picture; it does not go with --diff, --stats or --thumb.");
         var monitors = Monitors();
         RECT area;
         string what;
@@ -856,6 +862,36 @@ internal static partial class UiTools
                     diffNote = a.Flag("stats")
                         ? "--diff: no earlier screenshot of exactly this area and scale in this session to compare with"
                         : "--diff: there is no earlier screenshot of exactly this area and scale in this session to compare with, so this is the whole picture.";
+                }
+            }
+        }
+
+        if (a.Flag("text"))
+        {
+            // Text instead of a picture: what Windows' text recognition reads in it, with where each line is.
+            var temp = Path.Combine(Path.GetTempPath(), $"{AppInfo.Name}-ocr-{Guid.NewGuid():N}.png");
+            try
+            {
+                using (var png = File.Create(temp)) PngWriter.Write(png, pixels, width, height);
+                var why = "";
+                var read = await ScreenText.ReadAsync(temp, a.Get("lang"), ctx.Ct, w => why = w);
+                if (read is not { } text) return ctx.Fail($"screenshot --text: {why}. Nothing was read and no picture was sent.");
+                ctx.Runtime.Audit.Write($"screenshot of {what} (text recognition only, no image)");
+                ctx.Out.WriteLine($"{text.lines.Count} line{(text.lines.Count == 1 ? "" : "s")} of text read in {width}x{height} pixels of {what}{(scale < 1 ? $" at {scale:0.##}x" : "")} by Windows' text recognition ({text.language}); no image sent. " +
+                                  "@x,y is the middle of a line on the screen. A reading, not a fact: small or stylized text comes out wrong or is missing.");
+                foreach (var l in text.lines)
+                    ctx.Out.WriteLine($"@{area.Left + (int)Math.Round((l.X + (l.Width / 2.0)) / scale)},{area.Top + (int)Math.Round((l.Y + (l.Height / 2.0)) / scale)}  {Format.Clip(l.Text, 300)}");
+                return 0;
+            }
+            finally
+            {
+                try
+                {
+                    File.Delete(temp);
+                }
+                catch (IOException)
+                {
+                    // the temp folder is cleaned by Windows
                 }
             }
         }

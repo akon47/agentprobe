@@ -442,8 +442,8 @@ internal static class ExecTools
         new("start", "Run", "Start a long-running command in the background",
             """
             start [--name NAME] [--shell ..] [--cwd DIR] [--env NAME=VALUE]... <command>
-            start [--name NAME] [--cwd DIR] [--env NAME=VALUE]... [--replace IMAGE] [--dismiss-firewall] --exe <path> [arguments for the program]
-            start [--name NAME] [--cwd DIR] [--env NAME=VALUE]... [--replace IMAGE] [--dismiss-firewall] --lnk <shortcut.lnk> [more arguments]
+            start [--name NAME] [--cwd DIR] [--env NAME=VALUE]... [--replace IMAGE] [--dismiss-firewall] [--measure] --exe <path> [arguments for the program]
+            start [--name NAME] [--cwd DIR] [--env NAME=VALUE]... [--replace IMAGE] [--dismiss-firewall] [--measure] --lnk <shortcut.lnk> [more arguments]
               Returns a job id. The job keeps running if the connection drops. Read it with `logs`, stop it with `kill`.
               --exe starts the program itself, with no shell in between: use it for an app with a window. The job
               is then that app (its pid, its exit code with crash codes and .NET host errors named, `kill <job>`
@@ -460,6 +460,11 @@ internal static class ExecTools
               does, by closing their windows, and waits for them to end (--replace-wait 15s): "swap the installed
               app for the build under test" in one command. When one does not close in time (an unsaved-changes
               question?) nothing is started and nothing is killed; `kill --name` is the forceful way.
+              --measure (with --exe or --lnk) waits for the app to come up and says how long each stage took, from
+              the moment the process was created: its first window on the screen, the first time it waits for
+              input, and its CPU use settling (under 5% of one core for a second). Numbers to compare between two
+              builds or two PCs; each is measured to about 20 ms. It gives up after --timeout (default 60s) and says
+              which stages were not reached.
               --dismiss-firewall closes a Windows Firewall prompt that appears within a minute of the start, as
               its "Cancel" would (the program stays reachable on 127.0.0.1 only): for a target without
               administrator rights, where `firewall allow` cannot prevent the prompt. `logs <job>` says when it did.
@@ -616,7 +621,7 @@ internal static class ExecTools
 
     private static async Task<int> StartCoreAsync(ToolContext ctx, string[] args)
     {
-        var a = ArgParser.Parse(args, "as-file", "dismiss-firewall");
+        var a = ArgParser.Parse(args, "as-file", "dismiss-firewall", "measure");
         var cwd = a.Get("cwd") is { } c ? ctx.Runtime.ResolvePath(c) : null;
         if (cwd != null && !Directory.Exists(cwd)) return ctx.Fail($"start: the folder {cwd} does not exist on the target.");
         var env = ParseEnv(ctx, "start", a);
@@ -700,7 +705,8 @@ internal static class ExecTools
                 ctx.Out.WriteLine($"  a new prompt of PickerHost.exe (the Windows Firewall question) within 60s, while the job runs, is closed like its Cancel (127.0.0.1 keeps working, other PCs cannot connect): `logs {job.Id}` says when");
             }
 
-            await Task.WhenAny(job.Process.WaitForExitAsync(ctx.Ct), Task.Delay(direct ? 1500 : 2500, ctx.Ct));
+            if (a.Flag("measure") && direct) await MeasureStartAsync(ctx, job, a.GetDuration("timeout") ?? TimeSpan.FromSeconds(60));
+            else await Task.WhenAny(job.Process.WaitForExitAsync(ctx.Ct), Task.Delay(direct ? 1500 : 2500, ctx.Ct));
             if (job.Process.HasExited)
             {
                 var code = Native.ProcessDetails.ExitCodeName((uint)job.Process.ExitCode);
@@ -718,6 +724,86 @@ internal static class ExecTools
         {
             return ctx.Fail("start: " + ex.Message);
         }
+    }
+
+    /// <summary>
+    /// How long a program that was just started takes to come up, from the creation of its process: its first
+    /// visible window, the first time its window thread waits for input, and its CPU use settling. The clock is
+    /// Windows' own creation time of the process, so the time agentprobe needed to get here is not lost.
+    /// </summary>
+    private static async Task MeasureStartAsync(ToolContext ctx, Job job, TimeSpan timeout)
+    {
+        DateTime created;
+        try
+        {
+            created = job.Process.StartTime.ToUniversalTime();
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception)
+        {
+            ctx.Out.WriteLine("  measure: the process ended before it could be measured");
+            return;
+        }
+
+        TimeSpan Since() => DateTime.UtcNow - created;
+        TimeSpan? window = null, input = null, quiet = null;
+        var title = "";
+        var cores = Environment.ProcessorCount;
+        var lastCpu = TimeSpan.Zero;
+        var lastAt = DateTime.UtcNow;
+        var quietSince = (DateTime?)null;
+        var inputKnown = true; // false: Windows does not track this for the program (a console program, even one that opens a window)
+        var idleTask = Task.Run(() =>
+        {
+            try
+            {
+                // Returns when the thread that owns the first window waits for input with nothing left to do.
+                return job.Process.WaitForInputIdle((int)timeout.TotalMilliseconds) ? Since() : (TimeSpan?)null;
+            }
+            catch (InvalidOperationException)
+            {
+                inputKnown = false;
+                return null;
+            }
+        });
+
+        while (Since() < timeout && !ctx.Ct.IsCancellationRequested && !job.Process.HasExited)
+        {
+            if (window == null && UiTools.EnumerateWindows().FirstOrDefault(w => w.Pid == job.Pid && w.Visible && w.Rect.Width > 1 && !w.Minimized) is { } first)
+            {
+                window = Since();
+                title = first.Title;
+            }
+
+            if (input == null && idleTask.IsCompleted) input = idleTask.Result;
+            try
+            {
+                job.Process.Refresh();
+                var cpu = job.Process.TotalProcessorTime;
+                var now = DateTime.UtcNow;
+                if ((now - lastAt).TotalMilliseconds >= 200)
+                {
+                    var share = (cpu - lastCpu).TotalMilliseconds / (now - lastAt).TotalMilliseconds; // of one core
+                    (lastCpu, lastAt) = (cpu, now);
+                    if (share < 0.05) quietSince ??= now - TimeSpan.FromMilliseconds(200);
+                    else quietSince = null;
+                    if (quiet == null && window != null && quietSince is { } q && (now - q).TotalSeconds >= 1) quiet = q - created;
+                }
+            }
+            catch (InvalidOperationException)
+            {
+                break; // it ended
+            }
+
+            if (window != null && quiet != null && (input != null || idleTask.IsCompleted)) break;
+            await Task.Delay(20, CancellationToken.None);
+        }
+
+        if (input == null && idleTask.IsCompleted) input = idleTask.Result;
+        static string T(TimeSpan? t) => t is { } v ? (v.TotalSeconds < 10 ? v.TotalSeconds.ToString("0.00", System.Globalization.CultureInfo.InvariantCulture) : v.TotalSeconds.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture)) + "s" : "not reached";
+        var gaveUp = window == null || quiet == null ? job.Process.HasExited ? " (the program ended first)" : $" (gave up after {Format.Duration(timeout)})" : "";
+        ctx.Out.WriteLine($"  measured from the creation of the process: first window {T(window)}{(title.Length > 0 ? $" (\"{Format.Clip(title, 40)}\")" : "")}, " +
+                          (inputKnown || input != null ? $"waits for input {T(input)}, " : "") + $"CPU settled {T(quiet)}{gaveUp}" +
+                          (inputKnown || input != null ? "" : " (\"waits for input\" is not known for a console program)"));
     }
 
     private static Task<int> JobsAsync(ToolContext ctx, string[] args)

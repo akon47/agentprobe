@@ -33,6 +33,10 @@ internal static class FirewallTools
                                      appears (for a target without administrator rights, where `allow` is not
                                      possible and the prompt can come back at every start of the program).
                                      It closes whatever PickerHost.exe shows, a Store app's file picker included.
+            firewall block <exe>     (elevated target) cut that program off the network for a test: its connections
+                                     out and in are refused, as with the cable pulled for that one program
+                                     (127.0.0.1 keeps working). Connections that are already open stay open.
+                                     `firewall unblock <exe>` or the end of the session takes it back.
             firewall show <exe>      the inbound rules that exist for that program, and what they do
             firewall leftovers       the rules in this PC's local firewall rule store for programs in agentprobe
                                      workspaces. After prompts were closed, block rules for those programs were
@@ -43,12 +47,61 @@ internal static class FirewallTools
             """, FirewallAsync),
     ];
 
+    /// <summary>The block rules this session made (rule name -> how to take it back), so `unblock` and the session's end do it once.</summary>
+    private static readonly Dictionary<string, Action> Blocks = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Cuts one program off the network for the session (out and in), or takes that back.</summary>
+    private static async Task<int> BlockAsync(ToolContext ctx, string path, bool block)
+    {
+        var name = RuleName(path) + " block";
+        if (!block)
+        {
+            Action? undo;
+            lock (Blocks) Blocks.Remove(name, out undo);
+            if (undo == null) return ctx.Fail($"firewall unblock: this session has not blocked {path}.");
+            ctx.Runtime.RemoveUndo(undo);
+            undo();
+            ctx.Runtime.Audit.Write($"firewall: {path} may use the network again");
+            ctx.Out.WriteLine($"{path} may use the network again (the block rules are removed)");
+            return 0;
+        }
+
+        if (!Environment.IsPrivilegedProcess)
+            return ctx.Fail("firewall block: changing firewall rules needs an elevated target (restart agentprobe there with Run as administrator). Nothing was changed.");
+        if (path.Equals(AppInfo.ExePath, StringComparison.OrdinalIgnoreCase)) return ctx.Fail("firewall block: that is agentprobe itself: the session would lose its connection. Nothing was changed.");
+        lock (Blocks)
+        {
+            if (Blocks.ContainsKey(name)) return ctx.Fail($"firewall block: this session already blocks {path}; `firewall unblock` takes it back.");
+        }
+
+        lock (ctx.Runtime.SessionFirewallRules) ctx.Runtime.SessionFirewallRules.Add(name); // this session's own: gone again at its end, so not a leftover
+        foreach (var dir in new[] { "out", "in" })
+        {
+            var (code, text) = await RunAsync(ctx, "netsh.exe", $"advfirewall firewall add rule name=\"{name}\" dir={dir} action=block program=\"{path}\" enable=yes profile=any");
+            if (code == 0) continue;
+            RunBlocking("netsh.exe", $"advfirewall firewall delete rule name=\"{name}\"");
+            return ctx.Fail($"firewall block: the rule could not be added (netsh exit {code}): {text.Trim()}. Nothing was changed.");
+        }
+
+        Action remove = () =>
+        {
+            lock (Blocks) Blocks.Remove(name);
+            RunBlocking("netsh.exe", $"advfirewall firewall delete rule name=\"{name}\"");
+        };
+        lock (Blocks) Blocks[name] = remove;
+        ctx.Runtime.AddUndo($"network block for {Path.GetFileName(path)}", remove);
+        ctx.Runtime.Audit.Write($"firewall: blocked {path} from the network for this session");
+        ctx.Out.WriteLine($"blocked {path} from the network: new connections out of it and into it are refused (127.0.0.1 still works; connections already open stay open). " +
+                          "`firewall unblock` or the end of the session takes it back.");
+        return 0;
+    }
+
     private static async Task<int> FirewallAsync(ToolContext ctx, string[] args)
     {
         var a = ArgParser.Parse(args, "auto");
         var verb = a.Positionals.Count > 0 ? a.Positionals[0].ToLowerInvariant() : "";
-        if (verb is not ("allow" or "dismiss" or "show" or "leftovers" or "cleanup") || (a.Positionals.Count < 2 && verb is "allow" or "show"))
-            return ctx.Fail("firewall: usage: firewall allow <exe> | firewall dismiss [pid | --auto [off]] | firewall show <exe> | firewall leftovers | firewall cleanup   (see `agentprobe help firewall`)");
+        if (verb is not ("allow" or "block" or "unblock" or "dismiss" or "show" or "leftovers" or "cleanup") || (a.Positionals.Count < 2 && verb is "allow" or "show" or "block" or "unblock"))
+            return ctx.Fail("firewall: usage: firewall allow <exe> | firewall block <exe> | firewall unblock <exe> | firewall dismiss [pid | --auto [off]] | firewall show <exe> | firewall leftovers | firewall cleanup   (see `agentprobe help firewall`)");
 
         if (verb == "leftovers") return ListLeftovers(ctx);
         if (verb == "cleanup") return await CleanupAsync(ctx);
@@ -59,6 +112,7 @@ internal static class FirewallTools
 
         var path = ctx.Runtime.ResolvePath(a.Positionals[1]);
         if (!File.Exists(path)) return ctx.Fail($"firewall {verb}: {path} does not exist on the target.");
+        if (verb is "block" or "unblock") return await BlockAsync(ctx, path, verb == "block");
         var (found, rules) = await RulesAsync(ctx, path);
         if (!found) return ctx.Fail($"firewall {verb}: could not read the firewall rules: {rules.FirstOrDefault().name}");
 

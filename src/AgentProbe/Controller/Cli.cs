@@ -143,6 +143,13 @@ internal static class Cli
             return 0;
         }
 
+        // What happens on this PC (a baseline picture to compare with) rather than on the target.
+        if (await ClientSide.TryRunAsync(target, tool, args, outPath) is { } here)
+        {
+            (here.code is 0 or 1 ? Console.Out : Console.Error).Write(here.text);
+            return here.code;
+        }
+
         var quietOk = false;
         var toolArgs = ExecLikeTools.Contains(tool.Name) ? BuildExecArgs(tool.Name, args, out quietOk) : args;
         if (toolArgs == null) return 2;
@@ -156,6 +163,13 @@ internal static class Cli
 
         // A screenshot nobody gave a place for goes to the temp folder, not into whatever folder the agent
         // happens to work in (a project folder would collect PNGs). Its path is printed.
+        if (tool.Name == "record" && outPath == null)
+        {
+            // The pictures of a recording: a folder of their own in the temp folder, for the same reason.
+            outPath = Path.Combine(Path.GetTempPath(), AppInfo.Name, "screenshots");
+            Directory.CreateDirectory(outPath);
+        }
+
         if (tool.Name == "screenshot" && outPath == null)
         {
             outPath = Path.Combine(Path.GetTempPath(), AppInfo.Name, "screenshots");
@@ -304,7 +318,7 @@ internal static class Cli
 
             if (wholeScript && a == "--") break; // the script's arguments start here
 
-            if ((a == "--dismiss-firewall" && tool == "start") || (a == "--no-fold" && tool == "exec"))
+            if ((a is "--dismiss-firewall" or "--measure" && tool == "start") || (a == "--no-fold" && tool == "exec"))
             {
                 options.Add(a);
                 continue;
@@ -701,12 +715,13 @@ internal static class LocalRunner
         if (tool.Name is "reboot" or "end") return Write(error, $"{tool.Name} is not available for -t local.");
 
         // Every -t local call is a new process, so anything that remembers state between calls cannot work here.
-        var stateful = tool.Name is "watch" or "dbg" or "trace" or "start" or "jobs" or "logs" or "history" or "result" or "crashdumps" or "wpr" or "freeze" or "limit"
+        var stateful = tool.Name is "watch" or "dbg" or "trace" or "start" or "jobs" or "logs" or "history" or "result" or "crashdumps" or "wpr" or "freeze" or "limit" or "hold" or "follow" or "record" or "report"
                        || (tool.Name == "read" && args.Contains("--new"))
                        || (tool.Name == "envsnap" && (args.Contains("--save") || args.Contains("--diff")))
                        || (tool.Name is "ui" or "screenshot" && args.Contains("--diff"))
                        || (tool.LoudWhen?.Invoke(args) == true)
                        || (tool.Name == "firewall" && args.Contains("--auto"))
+                       || (tool.Name == "clip" && args.Any(x => x is "set" or "clear"))
                        || (tool.Name == "kill" && args.Length > 0 && !args[0].StartsWith('-'));
         if (stateful)
             return Write(error, $"`{string.Join(' ', new[] { tool.Name }.Concat(args.Take(2)))}` keeps state between calls and needs a real session: -t local runs each command in a fresh process. " +

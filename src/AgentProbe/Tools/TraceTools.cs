@@ -14,6 +14,21 @@ internal static class TraceTools
 {
     private const string LocalDumpsKey = @"SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps";
 
+    /// <summary>The folder Windows is set to write crash dumps to (LocalDumps), or null when nothing is set.</summary>
+    internal static string? DumpFolder()
+    {
+        try
+        {
+            using var hklm = Microsoft.Win32.RegistryKey.OpenBaseKey(Microsoft.Win32.RegistryHive.LocalMachine, Microsoft.Win32.RegistryView.Registry64);
+            using var key = hklm.OpenSubKey(LocalDumpsKey);
+            return key?.GetValue("DumpFolder") is string folder && folder.Length > 0 ? Environment.ExpandEnvironmentVariables(folder) : null;
+        }
+        catch (Exception ex) when (ex is System.Security.SecurityException or UnauthorizedAccessException or IOException)
+        {
+            return null;
+        }
+    }
+
     private static readonly Dictionary<string, string> WprProfiles = new(StringComparer.OrdinalIgnoreCase)
     {
         ["general"] = "GeneralProfile", ["cpu"] = "CPU", ["disk"] = "DiskIO", ["file"] = "FileIO", ["registry"] = "Registry",

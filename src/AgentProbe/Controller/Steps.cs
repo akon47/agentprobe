@@ -265,7 +265,7 @@ internal static class Steps
                     break;
                 }
 
-                if (w is "--quiet-ok" or "--dismiss-firewall" or "--full") i++;
+                if (w is "--quiet-ok" or "--dismiss-firewall" or "--measure" or "--full") i++;
                 else if (w is "--shell" or "--cwd" or "--timeout" or "--name" or "--env" or "--replace" or "--replace-wait" or "-t" or "--target" or "-o" or "--out") i += 2;
                 else break;
             }

@@ -185,6 +185,176 @@ Start-Sleep 600
     Check 'stacks --native leaves the runtime alone: no pause, .NET frames shown as JIT code' ($r.Out -match '\.NET frames left out \(--native\)' -and $r.Out -notmatch 'paused for' -and $r.Out -match '\[managed/JIT') $r.Out
     Stop-Process -Id $dead.Id -Force -ErrorAction SilentlyContinue
 
+    # ------------------------------------------------------------------ what a crash dump says
+    # The helper writes its dumps at the first chance, on the stack that raised the exception: what Windows Error
+    # Reporting keeps of a crash nobody caught. Three of them: a .NET exception with all memory, the same without,
+    # and a native exception.
+    Write-Host "`nwhat a crash dump says (a helper writes dumps of exceptions it raises)"
+    $crashScript = Join-Path $work 'crash.ps1'
+    @'
+param([string]$Dir)
+Add-Type -TypeDefinition @"
+using System; using System.IO; using System.Runtime.InteropServices; using System.Diagnostics;
+public static class ApCrash {
+  [StructLayout(LayoutKind.Sequential, Pack = 4)] struct INFO { public uint ThreadId; public IntPtr ExceptionPointers; public int ClientPointers; }
+  [DllImport("dbghelp.dll")] static extern bool MiniDumpWriteDump(IntPtr process, int pid, IntPtr file, uint type, ref INFO ex, IntPtr user, IntPtr cb);
+  [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
+  [DllImport("kernel32.dll")] static extern void RaiseException(uint code, uint flags, uint n, IntPtr args);
+  [DllImport("kernel32.dll")] static extern IntPtr AddVectoredExceptionHandler(uint first, IntPtr handler);
+  [DllImport("kernel32.dll")] static extern uint RemoveVectoredExceptionHandler(IntPtr handle);
+  delegate int Handler(IntPtr pointers);
+  static string path; static bool full; static bool done;
+  public static uint Tid;
+  static readonly Handler handler = OnException;
+  static int OnException(IntPtr pointers) {
+    if (done || GetCurrentThreadId() != Tid) return 0;
+    done = true;
+    using (var f = File.Create(path)) {
+      var e = new INFO { ThreadId = Tid, ExceptionPointers = pointers, ClientPointers = 0 };
+      MiniDumpWriteDump(Process.GetCurrentProcess().Handle, Process.GetCurrentProcess().Id, f.SafeFileHandle.DangerousGetHandle(), full ? 2u : 0u, ref e, IntPtr.Zero, IntPtr.Zero);
+    }
+    return 0;
+  }
+  static void With(string p, bool f, Action a) {
+    path = p; full = f; done = false; Tid = GetCurrentThreadId();
+    var h = AddVectoredExceptionHandler(1, Marshal.GetFunctionPointerForDelegate(handler));
+    try { a(); } catch (Exception) { } finally { RemoveVectoredExceptionHandler(h); }
+  }
+  static void PlaceOrder(string id) { throw new InvalidOperationException("ApVerify: the order " + id + " has no customer", new ArgumentNullException("customer")); }
+  public static void Managed(string p, bool f) { With(p, f, () => PlaceOrder("A-17")); }
+  public static void Native(string p) { With(p, false, () => RaiseException(0xC0000094, 0, 0, IntPtr.Zero)); }
+}
+"@
+[ApCrash]::Managed("$Dir\managed-full.dmp", $true)
+[ApCrash]::Managed("$Dir\managed-small.dmp", $false)
+[ApCrash]::Native("$Dir\native.dmp")
+Set-Content "$Dir\crash-tid.txt" ([ApCrash]::Tid)
+'@ | Set-Content $crashScript -Encoding UTF8
+    $crash = Start-Process powershell -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$crashScript`"", '-Dir', "`"$work`"" -WindowStyle Hidden -PassThru
+    $script:extra += $crash
+    [void]$crash.WaitForExit(120000)
+    $crashTid = if (Test-Path "$work\crash-tid.txt") { "$(Get-Content "$work\crash-tid.txt" -Raw)".Trim() } else { '' }
+    Check 'the crash helper wrote its three dumps' ($crashTid -and (Test-Path "$work\managed-full.dmp") -and (Test-Path "$work\managed-small.dmp") -and (Test-Path "$work\native.dmp")) "thread '$crashTid'"
+    if ($crashTid) {
+        $r = AP -t local dump --analyze "$work\managed-full.dmp"
+        Check 'dump --analyze: a .NET exception is named with its type, its message and the exception behind it' ($r.Code -eq 0 -and $r.Out.Contains('0xE0434352') -and $r.Out.Contains('System.InvalidOperationException: ApVerify: the order A-17 has no customer') -and $r.Out.Contains('caused by: System.ArgumentNullException')) $r.Out
+        Check 'dump --analyze: the thread is the one that raised it' ($r.Out -match "in thread $crashTid\b" -and $r.Out -match "\.NET frames of thread $crashTid\b") $r.Out
+        Check 'dump --analyze: the .NET frames of that thread have the method that threw' ($r.Out -match '(?m)^\s+ApCrash\.PlaceOrder\(System\.String\)\s*$') $r.Out
+        Check 'dump --analyze: the native frames go on past the one that raised it (into the .NET runtime)' ($r.Out -match '(?m)^\s+KERNELBASE!RaiseException\+0x[0-9A-F]+\s*\n\s+clr[!+]') $r.Out
+        $r = AP -t local dump --analyze "$work\native.dmp"
+        Check 'dump --analyze: a native exception by its code and its name, in the thread that raised it' ($r.Code -eq 0 -and $r.Out -match '0xC0000094 integer divide by zero' -and $r.Out -match "in thread $crashTid\b" -and $r.Out.Contains('KERNELBASE!RaiseException')) $r.Out
+        $r = AP -t local dump --analyze "$work\managed-small.dmp"
+        Check 'dump --analyze: a small dump gives the exception object or says the heap is not in it' ($r.Code -eq 0 -and $r.Out.Contains('0xE0434352') -and ($r.Out.Contains('System.InvalidOperationException') -or $r.Out.Contains('a small dump leaves the heap out'))) $r.Out
+        Set-Content "$work\not-a-dump.dmp" 'this is a text file, not a crash dump' -Encoding ASCII
+        $r = AP -t local dump --analyze "$work\not-a-dump.dmp"
+        Check 'dump --analyze: a file that is no dump is an error that says so' ($r.Code -eq 2 -and $r.Out.Contains('it is not a minidump file')) "$($r.Code) $($r.Out)"
+        $whole = [IO.File]::ReadAllBytes("$work\native.dmp"); $cut = New-Object byte[] 3000; [Array]::Copy($whole, $cut, 3000)
+        [IO.File]::WriteAllBytes("$work\cut.dmp", $cut)
+        $r = AP -t local dump --analyze "$work\cut.dmp"
+        Check 'dump --analyze: a dump cut short is an error, not a report of what little is left' ($r.Code -eq 2 -and $r.Out.Contains('cut short')) "$($r.Code) $($r.Out)"
+        $r = AP -t local crashes --why "ApVerifyNoSuchApp$crashTid"
+        Check 'crashes --why: no dump of that program is said, with how to get one' ($r.Code -eq 2 -and $r.Out -match 'no crash dump of' -and $r.Out.Contains('crashdumps on')) "$($r.Code) $($r.Out)"
+        # A dump in the folder where Windows Error Reporting keeps them, under a name no real program has.
+        $werFolder = Join-Path $env:LOCALAPPDATA 'CrashDumps'; $werMade = -not (Test-Path $werFolder)
+        if ($werMade) { New-Item -ItemType Directory $werFolder | Out-Null }
+        $werName = "apverify$([Guid]::NewGuid().ToString('N').Substring(0, 10)).exe.4711.dmp"
+        Copy-Item "$work\native.dmp" (Join-Path $werFolder $werName)
+        try {
+            $r = AP -t local crashes --why $werName.Substring(0, 18)
+            Check 'crashes --why <name>: the newest dump of that program is the one analysed' ($r.Code -eq 0 -and $r.Out.Contains($werName) -and $r.Out -match '0xC0000094 integer divide by zero') "$($r.Code) $($r.Out)"
+        }
+        finally {
+            Remove-Item (Join-Path $werFolder $werName) -Force -ErrorAction SilentlyContinue
+            if ($werMade) { Remove-Item $werFolder -Force -ErrorAction SilentlyContinue }
+        }
+    }
+
+    # ------------------------------------------------------------------ names from the developer PC's PDBs
+    # A small C program is built twice. One build runs from another folder (the "target"); its frames must get the
+    # names and lines of that build's PDB, and never those of the other build.
+    Write-Host "`nstacks with the PDBs of this PC (a small C program, built twice)"
+    $vcvars = $null
+    $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+    if (Test-Path $vswhere) {
+        $vsPath = "$(& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1)".Trim()
+        if ($vsPath -and (Test-Path "$vsPath\VC\Auxiliary\Build\vcvars64.bat")) { $vcvars = "$vsPath\VC\Auxiliary\Build\vcvars64.bat" }
+    }
+    $symBuilt = $false
+    if ($vcvars) {
+        $symBuilt = $true
+        foreach ($build in @(@{ Dir = "$work\symA"; Ms = 600000 }, @{ Dir = "$work\symB"; Ms = 600123 })) {
+            New-Item -ItemType Directory $build.Dir | Out-Null
+            # Lines 2 and 3 of this file are what the checks below expect to read back.
+            @("#include <windows.h>", "__declspec(noinline) void DeepSleepInner(void) { Sleep($($build.Ms)); }", "__declspec(noinline) void ApVerifyOuter(volatile int *x) { DeepSleepInner(); *x = 1; }", "int main(void) { volatile int x = 0; ApVerifyOuter(&x); return x; }") | Set-Content "$($build.Dir)\apvsym.c" -Encoding ASCII
+            @("@echo off", "call `"$vcvars`" >nul 2>&1", "cl /nologo /Z7 /Od apvsym.c /Fe:apvsym.exe /link /DEBUG /INCREMENTAL:NO >build.log 2>&1") | Set-Content "$($build.Dir)\build.cmd" -Encoding ASCII
+            $cl = Start-Process cmd.exe -ArgumentList '/c', '.\build.cmd' -WorkingDirectory $build.Dir -WindowStyle Hidden -PassThru
+            $script:extra += $cl
+            if (-not $cl.WaitForExit(180000) -or -not (Test-Path "$($build.Dir)\apvsym.exe") -or -not (Test-Path "$($build.Dir)\apvsym.pdb")) { $symBuilt = $false }
+            Start-Sleep -Milliseconds 1500   # the two builds must not get the same link time stamp
+        }
+    }
+    if (-not $symBuilt) {
+        Write-Host '  skipped: no C compiler that builds here (Visual Studio "Desktop development with C++").' -ForegroundColor Yellow
+    } else {
+        New-Item -ItemType Directory "$work\symrun" | Out-Null
+        Copy-Item "$work\symA\apvsym.exe" "$work\symrun\apvsym.exe"
+        $symProc = Start-Process "$work\symrun\apvsym.exe" -WindowStyle Hidden -PassThru
+        $script:extra += $symProc
+        Start-Sleep -Milliseconds 1500
+        $r = AP -t local stacks $symProc.Id --symbols "$work\symA"
+        Check 'stacks --symbols: frames of the app get the function and the source line from this PC''s PDB' ($r.Code -eq 0 -and $r.Out -match '(?m)^\s+apvsym!DeepSleepInner\+0x[0-9A-F]+ \(apvsym\.c:2\)\s*$' -and $r.Out -match '(?m)^\s+apvsym!ApVerifyOuter\+0x[0-9A-F]+ \(apvsym\.c:3\)\s*$') $r.Out
+        Check 'stacks --symbols: the last line says which module was named' ($r.Out -match '(?m)^symbols: apvsym\.exe: named from this PC''s PDB\s*$' -and $r.Out -notmatch '#module') $r.Out
+        $r = AP -t local stacks $symProc.Id --symbols "$work\symB"
+        Check 'stacks --symbols: another build of the same file names nothing, and the answer says why' ($r.Code -eq 0 -and $r.Out -match '(?m)^symbols: apvsym\.exe: another build than the one on the target' -and $r.Out -match '(?m)^\s+apvsym\+0x[0-9A-F]+\s*$' -and $r.Out -notmatch 'apvsym\.c:') $r.Out
+        $env:AGENTPROBE_SYMBOLS = "$work\symB;$work\symA"
+        $r = AP -t local stacks $symProc.Id
+        Remove-Item Env:AGENTPROBE_SYMBOLS
+        Check 'AGENTPROBE_SYMBOLS: several folders, the one with the right build is used' ($r.Out -match '(?m)^\s+apvsym!ApVerifyOuter\+0x[0-9A-F]+ \(apvsym\.c:3\)\s*$') $r.Out
+        $r = AP -t local stacks $symProc.Id --symbols "$work\no-such-folder"
+        Check 'stacks --symbols with a folder that does not exist: an error that says so' ($r.Code -eq 2 -and $r.Out -match 'is not a folder on this PC') "$($r.Code) $($r.Out)"
+        Stop-Process -Id $symProc.Id -Force -ErrorAction SilentlyContinue
+    }
+
+    # ------------------------------------------------------------------ text read from a picture
+    # Windows' text recognition has languages installed or it has not: asked of Windows PowerShell, where Windows
+    # offers it to scripts. With none, the answer must say so and read nothing.
+    Write-Host "`ntext read from the screen (Windows' own text recognition)"
+    $ocrLangs = @("$(& "$env:WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Command '$null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType = WindowsRuntime]; ([Windows.Media.Ocr.OcrEngine]::AvailableRecognizerLanguages | ForEach-Object { $_.LanguageTag }) -join '',''')".Trim() -split ',' | Where-Object { $_ })
+    $ocrScript = Join-Path $work 'ocr.ps1'
+    @'
+Add-Type -AssemblyName System.Windows.Forms
+$f = New-Object System.Windows.Forms.Form; $f.Text = 'ApVerify Ocr'; $f.Width = 560; $f.Height = 300; $f.BackColor = 'White'
+$a = New-Object System.Windows.Forms.Label; $a.Text = 'Invoice overdue'; $a.Font = New-Object System.Drawing.Font('Segoe UI', 24); $a.Left = 30; $a.Top = 20; $a.Width = 500; $a.Height = 60; $f.Controls.Add($a)
+$b = New-Object System.Windows.Forms.Label; $b.Text = 'Retry payment'; $b.Font = New-Object System.Drawing.Font('Segoe UI', 24); $b.Left = 30; $b.Top = 130; $b.Width = 500; $b.Height = 60; $f.Controls.Add($b)
+[Windows.Forms.Application]::Run($f)
+'@ | Set-Content $ocrScript -Encoding UTF8
+    $ocrForm = Start-Process powershell -ArgumentList '-NoProfile', '-STA', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-File', "`"$ocrScript`"" -PassThru
+    $script:extra += $ocrForm
+    $ocrWindow = ''; 1..40 | ForEach-Object { if ($ocrWindow -notmatch 'ApVerify Ocr') { Start-Sleep -Milliseconds 500; $ocrWindow = (AP -t local windows 'ApVerify Ocr').Out } }
+    Start-Sleep -Milliseconds 700
+    if ($ocrLangs.Count -eq 0) {
+        $r = AP -t local screenshot --window 'ApVerify Ocr' --text
+        Check 'screenshot --text on a PC without text recognition: an error that says so, nothing read' ($r.Code -ne 0 -and $r.Out -match 'no text recognition|did not answer' -and $r.Out.Contains('Nothing was read and no picture was sent')) "$($r.Code) $($r.Out)"
+    } else {
+        $ocrLang = if ($ocrLangs -contains 'en-US') { 'en-US' } else { $ocrLangs[0] }
+        $r = AP -t local screenshot --window 'ApVerify Ocr' --text --lang $ocrLang
+        $retry = [regex]::Match($r.Out, '(?im)^@(-?\d+),(-?\d+)\s+.*retry\s*payment')
+        $invoice = [regex]::Match($r.Out, '(?im)^@(-?\d+),(-?\d+)\s+.*overdue')
+        Check 'screenshot --text: the text of the window is read, as text and without an image' ($r.Code -eq 0 -and $retry.Success -and $r.Out -match 'no image sent' -and $r.Out.Contains("($ocrLang)") -and $r.Out -notmatch '(?m)^saved: ') "$($r.Code) $($r.Out)"
+        $rect = [regex]::Match($ocrWindow, '\s(-?\d+),(-?\d+) (\d+)x(\d+)\s')
+        if ($retry.Success -and $rect.Success) {
+            $x = [int]$retry.Groups[1].Value; $y = [int]$retry.Groups[2].Value
+            $left = [int]$rect.Groups[1].Value; $top = [int]$rect.Groups[2].Value; $w = [int]$rect.Groups[3].Value; $h = [int]$rect.Groups[4].Value
+            Check 'screenshot --text: the place of a line is on the screen, inside that window, in its lower half' ($x -gt $left -and $x -lt $left + $w -and $y -gt $top + $h * 0.4 -and $y -lt $top + $h) "@$x,$y in $left,$top ${w}x$h"
+            if ($invoice.Success) { Check 'screenshot --text: the line above has the smaller y' ([int]$invoice.Groups[2].Value -lt $y) $r.Out }
+        } else { Check 'screenshot --text: the place of a line is on the screen, inside that window' $false "$ocrWindow`n$($r.Out)" }
+        $r = AP -t local screenshot --window 'ApVerify Ocr' --text --stats
+        Check 'screenshot --text with --stats: refused, they answer different questions' ($r.Code -ne 0 -and $r.Out -match 'does not go with') "$($r.Code) $($r.Out)"
+    }
+    $r = AP -t local screenshot --window 'ApVerify Ocr' --text --lang 'mi-NZ'
+    Check 'screenshot --text --lang with a language Windows has no recognition for: an error, nothing read' ($r.Code -ne 0 -and $r.Out.Contains('Nothing was read and no picture was sent')) "$($r.Code) $($r.Out)"
+    Stop-Process -Id $ocrForm.Id -Force -ErrorAction SilentlyContinue
+
     # ------------------------------------------------------------------ what handles refer to
     Write-Host "`nhandle names, named objects, GDI objects, environment, memory text"
     $guid = [Guid]::NewGuid().ToString('N').Substring(0, 12)
@@ -1592,10 +1762,11 @@ Start-Sleep 60
                 $script:extra += $netHelper
                 1..40 | ForEach-Object { if (-not (Test-Path "$work\net-ready.txt")) { Start-Sleep -Milliseconds 250 } }
                 $r = AP trace start $netHelper.Id
+                $started = $r.Out
                 if ($r.Code -ne 0) {
                     Check 'trace start: refused only when nothing asked for can be traced, with the reason' (-not $isAdmin -and $r.Code -eq 2 -and $r.Out -match 'needs agentprobe elevated on the target') "$($r.Code) $($r.Out)"
                 } else {
-                    if ($isAdmin) { Check 'trace start (elevated): files, registry, DNS lookups and TCP connects, nothing refused' ($r.Out -match 'tracing what fails \(files, registry, DNS lookups, TCP connects\)' -and $r.Out -notmatch 'NOT traced') $r.Out }
+                    if ($isAdmin) { Check 'trace start (elevated): files, registry, DNS lookups, TCP connects and .NET exceptions, nothing refused' ($r.Out -match 'tracing what fails \(files, registry, DNS lookups, TCP connects, \.NET exceptions\)' -and $r.Out -notmatch 'NOT traced') $r.Out }
                     else { Check 'trace start (not elevated): says files and registry are NOT traced and why' ($r.Out -match '(?m)^NOT traced: files and registry \(access denied: needs agentprobe elevated on the target\)') $r.Out }
                     Set-Content "$work\net-go.txt" 'go'
                     1..60 | ForEach-Object { if (-not (Test-Path "$work\net-done.txt")) { Start-Sleep -Milliseconds 250 } }
@@ -1605,6 +1776,14 @@ Start-Sleep 60
                     Check 'trace: a TCP connect that was refused, with the address and port' ($r.Out -match "(?m)^CONNECTION REFUSED\s+\d+\s+powershell\.exe\s+connect\s+127\.0\.0\.1:$closedPort\s*$") $r.Out
                     if ($isAdmin) { Check 'trace: a file that does not exist, as before' ($r.Out -match "(?m)^NAME NOT FOUND\s+\d+\s+powershell\.exe\s+file\s+.*no-such-file-$tguid\.txt") $r.Out }
                     else { Check 'trace report (not elevated): the missing file kinds are named as missing, not absent' ($r.Out -match '(?m)^NOT traced: files and registry .*missing from this report, not absent') $r.Out }
+                    # The helper's OpenRead threw a FileNotFoundException that its own catch swallowed: no log has it.
+                    $r = AP trace --status thrown --max 60
+                    if ($started -match 'tracing what fails \([^)]*\.NET exceptions') {
+                        Check 'trace: a .NET exception the program caught itself, with its type and message' ($r.Out -match "(?m)^EXCEPTION THROWN\s+\d+\s+powershell\.exe\s+\.NET throw\s+System\.IO\.FileNotFoundException: .*no-such-file-$tguid\.txt") $r.Out
+                        Check 'trace --status thrown: only the exceptions' ($r.Out -notmatch '(?m)^(DNS: NAME DOES NOT EXIST|CONNECTION REFUSED|NAME NOT FOUND)\s') $r.Out
+                    } else {
+                        Check 'trace: .NET exceptions that could not be traced are named as not traced' ($started -match '(?m)^NOT traced: .*\.NET exceptions') $started
+                    }
                     $r = AP trace stop --status dns
                     Check 'trace stop --status dns: only the DNS failures' ($r.Out -match 'DNS: NAME DOES NOT EXIST' -and $r.Out -notmatch '(?m)^(CONNECTION REFUSED|NAME NOT FOUND)\s' -and $r.Out -match 'trace stopped') $r.Out
                     if (-not $isAdmin) {
@@ -1673,6 +1852,257 @@ while (`$true) {
                 1..60 | ForEach-Object { if (-not (Test-Path "$work\victim-result.txt")) { Start-Sleep -Milliseconds 250 } }
                 Check 'limit --off: the memory limit is lifted (800 MB can be allocated again)' ("$(Get-Content "$work\victim-result.txt" -ErrorAction SilentlyContinue)" -eq 'allocated 40') "$(Get-Content "$work\victim-result.txt" -ErrorAction SilentlyContinue)"
 
+                # ------------------------------------------------------------------ what comes with the next answer: log lines, a window that stopped responding
+                $nguid = [Guid]::NewGuid().ToString('N').Substring(0, 12)
+                $ps51 = "$env:WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe"
+                $appLog = Join-Path $work 'app.log'
+                [IO.File]::WriteAllText($appLog, "INFO started`r`n")
+                $r = AP -t verify follow $appLog --grep ERROR
+                Check 'follow: says which file and which lines' ($r.Code -eq 0 -and $r.Out -match 'following .*app\.log' -and $r.Out.Contains('/ERROR/')) "$($r.Code) $($r.Out)"
+                [IO.File]::AppendAllText($appLog, "INFO nothing`r`nERROR ap-$nguid failed`r`n")
+                $r = AP -t verify ps $helper.Id
+                Check 'follow: the next answer has the new matching line and how many lines the log gained' ($r.Code -eq 0 -and $r.Out -match '\[app\.log gained 2 lines since the last command, 1 matching /ERROR/' -and $r.Out.Contains("ERROR ap-$nguid failed") -and -not $r.Out.Contains('INFO nothing')) $r.Out
+                $r = AP -t verify ps $helper.Id
+                Check 'follow: a line is told once' (-not $r.Out.Contains("ap-$nguid")) $r.Out
+                $r = AP -t verify follow --off
+                [IO.File]::AppendAllText($appLog, "ERROR ap-$nguid again`r`n")
+                $r2 = AP -t verify ps $helper.Id
+                Check 'follow --off: nothing more is added' ($r.Code -eq 0 -and $r.Out -match 'no longer following 1 log' -and -not $r2.Out.Contains("ap-$nguid")) "$($r.Out)`n$($r2.Out)"
+
+                # A window whose thread waits for a critical section another thread holds for good. Windows decides
+                # that it does not respond (IsHungAppWindow); from then on the next answer must say so, once, and why.
+                Add-Type -Namespace ApVerify -Name Hung -MemberDefinition '[DllImport("user32.dll")] public static extern bool IsHungAppWindow(IntPtr window);'
+                $hangScript = Join-Path $work 'hang.ps1'
+                @'
+Add-Type -ReferencedAssemblies System.Windows.Forms -TypeDefinition @"
+using System; using System.IO; using System.Threading; using System.Windows.Forms; using System.Runtime.InteropServices;
+public static class ApHang {
+  [DllImport("kernel32.dll")] static extern void InitializeCriticalSection(IntPtr cs);
+  [DllImport("kernel32.dll")] static extern void EnterCriticalSection(IntPtr cs);
+  static readonly IntPtr store = Marshal.AllocHGlobal(64);
+  public static void Run(string go) {
+    var f = new Form { Text = "ApVerify Hang", Width = 300, Height = 200 };
+    var t = new System.Windows.Forms.Timer { Interval = 200 };
+    t.Tick += (s, e) => {
+      if (!File.Exists(go)) return;
+      t.Stop();
+      var held = new ManualResetEvent(false);
+      InitializeCriticalSection(store);
+      new Thread(() => { EnterCriticalSection(store); held.Set(); Thread.Sleep(Timeout.Infinite); }) { IsBackground = true }.Start();
+      held.WaitOne();
+      EnterCriticalSection(store);
+    };
+    t.Start();
+    Application.Run(f);
+  }
+}
+"@
+[ApHang]::Run('__WORK__\hang-go.txt')
+'@.Replace('__WORK__', $work) | Set-Content $hangScript -Encoding UTF8
+                $hang = Start-Process powershell -ArgumentList '-NoProfile', '-STA', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-File', "`"$hangScript`"" -PassThru
+                $script:extra += $hang
+                $hangWindow = ''; 1..40 | ForEach-Object { if ($hangWindow -notmatch 'ApVerify Hang') { Start-Sleep -Milliseconds 500; $hangWindow = (AP -t verify windows 'ApVerify Hang').Out } }
+                $hangHandle = [regex]::Match($hangWindow, '(?m)^0x([0-9A-F]+)\s').Groups[1].Value
+                $r = AP -t verify ps $helper.Id
+                Check 'a window that responds is not called hung' ($hangHandle -and $r.Out -notmatch 'ApVerify Hang') "$hangWindow`n$($r.Out)"
+                if ($hangHandle) {
+                    Set-Content "$work\hang-go.txt" 'go'
+                    $windowsSaysHung = $false
+                    1..60 | ForEach-Object { if (-not $windowsSaysHung) { Start-Sleep -Milliseconds 500; $windowsSaysHung = [ApVerify.Hung]::IsHungAppWindow([IntPtr][Convert]::ToInt64($hangHandle, 16)) } }
+                    if (-not $windowsSaysHung) {
+                        Write-Host '  skipped: Windows did not call the blocked window hung within 30 seconds here.' -ForegroundColor Yellow
+                    } else {
+                        $r = AP -t verify ps $helper.Id
+                        Check 'a window that stopped responding is told with the next answer, with what its thread waits for' ($r.Code -eq 0 -and $r.Out -match "\[powershell\.exe \(pid $($hang.Id)\) window `"ApVerify Hang`" is NOT RESPONDING\." -and $r.Out -match 'critical ?section' -and $r.Out.Contains("stacks $($hang.Id)")) $r.Out
+                        $r = AP -t verify ps $helper.Id
+                        Check 'it is told once, not with every answer' ($r.Out -notmatch 'ApVerify Hang') $r.Out
+                    }
+                }
+                Stop-Process -Id $hang.Id -Force -ErrorAction SilentlyContinue
+
+                # ------------------------------------------------------------------ hold: a file nothing else can open (checked by opening it)
+                $canOpen = { param([string]$path, [string]$access) try { $s = [IO.File]::Open($path, 'Open', $access, 'ReadWrite'); $s.Close(); $true } catch { $false } }
+                $heldFile = Join-Path $work 'held.txt'; Set-Content $heldFile 'x'
+                $r = AP -t verify hold $heldFile --for 5m
+                Check 'hold: Windows refuses to open the file, for reading too' ($r.Code -eq 0 -and $r.Out -match '^holding ' -and -not (& $canOpen $heldFile 'Read')) "$($r.Code) $($r.Out)"
+                $r = AP -t verify hold --off $heldFile
+                Check 'hold --off: the file opens again' ($r.Code -eq 0 -and $r.Out -match 'released' -and (& $canOpen $heldFile 'ReadWrite')) "$($r.Code) $($r.Out)"
+                $r = AP -t verify hold $heldFile --allow-read --for 5m
+                Check 'hold --allow-read: it can be read and not written' ($r.Code -eq 0 -and (& $canOpen $heldFile 'Read') -and -not (& $canOpen $heldFile 'Write')) "$($r.Code) $($r.Out)"   # left held: `end` must release it
+                $r = AP -t verify hold "$env:WINDIR\System32\kernel32.dll"
+                Check 'hold: a file of Windows is refused' ($r.Code -ne 0 -and $r.Out -notmatch '^holding ') "$($r.Code) $($r.Out)"
+
+                # ------------------------------------------------------------------ clip: the clipboard of the target (it is this PC's: only where nobody works)
+                $clipBefore = $null
+                if (-not $SkipInput) {
+                    try { Set-Clipboard "before-$nguid"; if ("$(Get-Clipboard -Raw)".Trim() -eq "before-$nguid") { $clipBefore = "before-$nguid" } } catch { }
+                    if (-not $clipBefore) {
+                        Write-Host '  skipped: this session has no clipboard PowerShell can use.' -ForegroundColor Yellow
+                    } else {
+                        $r = AP -t verify clip
+                        Check 'clip: the text on the clipboard, with its length' ($r.Code -eq 0 -and $r.Out -match "clipboard: $($clipBefore.Length) characters of text" -and $r.Out.Contains($clipBefore)) "$($r.Code) $($r.Out)"
+                        $r = AP -t verify clip set "ap-clip-$nguid"
+                        Check 'clip set: Windows has that text on the clipboard' ($r.Code -eq 0 -and "$(Get-Clipboard -Raw)".Trim() -eq "ap-clip-$nguid") "$($r.Code) $($r.Out) / $(Get-Clipboard -Raw)"   # left there: `end` must put the earlier text back
+                    }
+                }
+
+                # ------------------------------------------------------------------ start --measure
+                $measureScript = Join-Path $work 'measure.ps1'
+                @'
+Add-Type -AssemblyName System.Windows.Forms
+Start-Sleep -Milliseconds 700
+$f = New-Object System.Windows.Forms.Form; $f.Text = 'ApVerify Measure'
+$f.Add_Shown({ $e = [DateTime]::Now.AddMilliseconds(900); while ([DateTime]::Now -lt $e) { } })
+[Windows.Forms.Application]::Run($f)
+'@ | Set-Content $measureScript -Encoding UTF8
+                $r = AP -t verify start --measure --name measure --exe $ps51 -NoProfile -ExecutionPolicy Bypass -File $measureScript
+                $m = [regex]::Match($r.Out, 'measured from the creation of the process: first window (\d+(?:\.\d+)?)s \("ApVerify Measure"\).*CPU settled (\d+(?:\.\d+)?)s')
+                Check 'start --measure: the first window not before the program made it, the CPU settled not before its work was done' ($r.Code -eq 0 -and $m.Success -and [double]$m.Groups[1].Value -ge 0.7 -and [double]$m.Groups[2].Value -ge 1.5 -and [double]$m.Groups[2].Value -ge [double]$m.Groups[1].Value) "$($r.Code) $($r.Out)"
+                [void](AP -t verify kill measure)
+
+                # ------------------------------------------------------------------ expect --looks-like: the picture against a baseline
+                # A window without a frame (a title bar is drawn differently when the window is not in front), whose
+                # look changes when a file appears.
+                $looksScript = Join-Path $work 'looks.ps1'
+                @'
+Add-Type -AssemblyName System.Windows.Forms
+$f = New-Object System.Windows.Forms.Form; $f.Text = 'ApVerify Looks'; $f.FormBorderStyle = 'None'; $f.Width = 320; $f.Height = 220; $f.BackColor = 'White'
+$script:l = New-Object System.Windows.Forms.Label; $l.Text = 'Ready'; $l.Left = 20; $l.Top = 20; $l.Width = 280; $l.Height = 60; $f.Controls.Add($l)
+$script:t = New-Object System.Windows.Forms.Timer; $t.Interval = 200
+$t.Add_Tick({ if (Test-Path '__WORK__\looks-go.txt') { $script:t.Stop(); $script:l.Text = 'Changed!'; $script:l.BackColor = 'Red' } }); $t.Start()
+[Windows.Forms.Application]::Run($f)
+'@.Replace('__WORK__', $work) | Set-Content $looksScript -Encoding UTF8
+                $looks = Start-Process powershell -ArgumentList '-NoProfile', '-STA', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-File', "`"$looksScript`"" -PassThru
+                $script:extra += $looks
+                [void](AP -t verify wait --window 'ApVerify Looks' --timeout 30s); Start-Sleep 1
+                $baseline = Join-Path $work 'looks-base.png'
+                $r = AP -t verify expect --looks-like $baseline --window 'ApVerify Looks'
+                Check 'expect --looks-like without a baseline: an error (exit 2), not "differs"' ($r.Code -eq 2 -and $r.Out -match 'does not exist on this PC' -and -not (Test-Path $baseline)) "$($r.Code) $($r.Out)"
+                $r = AP -t verify expect --looks-like $baseline --window 'ApVerify Looks' --update
+                Check 'expect --looks-like --update writes the baseline' ($r.Code -eq 0 -and $r.Out -match 'baseline written: .*\(\d+x\d+\)' -and (Test-Path $baseline)) "$($r.Code) $($r.Out)"
+                $r = AP -t verify expect --looks-like $baseline --window 'ApVerify Looks'
+                Check 'expect --looks-like: the unchanged window looks like its baseline (exit 0)' ($r.Code -eq 0 -and $r.Out -match 'looks like looks-base\.png: \d+x\d+ pixels, none differ') "$($r.Code) $($r.Out)"
+                Set-Content "$work\looks-go.txt" 'go'; Start-Sleep -Milliseconds 1500
+                $r = AP -t verify expect --looks-like $baseline --window 'ApVerify Looks'
+                # The label that turned red is 280x60 of 320x220 pixels: 23.9%.
+                $pct = if ($r.Out -match '(\d+(?:\.\d+)?)% of the \d+x\d+ pixels differ') { [double]$Matches[1] } else { -1 }
+                $diffPng = if ($r.Out -match '(?m)^that part as it is now: (.+\.png)') { $Matches[1].Trim() } else { $null }
+                Check 'expect --looks-like: the changed window differs (exit 1), by the share of pixels that changed' ($r.Code -eq 1 -and (Near $pct 23.9 0 2.5)) "$($r.Code) $($r.Out)"
+                Check 'expect --looks-like: the part that differs is saved as a picture' ($diffPng -and (Test-Path $diffPng)) "$($r.Out)"
+                $r = AP -t verify expect --looks-like $baseline --window 'ApVerify Looks' --allow 30
+                Check 'expect --looks-like --allow 30: a quarter of the pixels may differ' ($r.Code -eq 0) "$($r.Code) $($r.Out)"
+                $r = AP -t verify expect --looks-like $baseline --window 'ApVerify Looks' --allow 10
+                Check 'expect --looks-like --allow 10: a quarter is too much' ($r.Code -eq 1) "$($r.Code) $($r.Out)"
+                Stop-Process -Id $looks.Id -Force -ErrorAction SilentlyContinue
+
+                # ------------------------------------------------------------------ record: what happened on the screen, as a timeline
+                $recScript = Join-Path $work 'rec.ps1'
+                @'
+Add-Type -AssemblyName System.Windows.Forms
+$script:f = New-Object System.Windows.Forms.Form; $f.Text = 'ApVerify Record'; $f.Width = 360; $f.Height = 240
+$script:l = New-Object System.Windows.Forms.Label; $l.Text = 'idle'; $l.Left = 20; $l.Top = 20; $l.Width = 200; $f.Controls.Add($l)
+$script:k = New-Object System.Windows.Forms.Timer; $k.Interval = 1200; $k.Add_Tick({ $script:k.Stop(); $script:d.Close(); $script:l.Text = 'done' })
+$script:t = New-Object System.Windows.Forms.Timer; $t.Interval = 200
+$t.Add_Tick({ if (Test-Path '__WORK__\rec-go.txt') { $script:t.Stop(); $script:l.Text = 'working'; $script:d = New-Object System.Windows.Forms.Form; $script:d.Text = 'ApVerify Flash'; $script:d.Width = 220; $script:d.Height = 100; $script:d.Show($script:f); $script:k.Start() } }); $t.Start()
+[Windows.Forms.Application]::Run($f)
+'@.Replace('__WORK__', $work) | Set-Content $recScript -Encoding UTF8
+                $rec = Start-Process powershell -ArgumentList '-NoProfile', '-STA', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-File', "`"$recScript`"" -PassThru
+                $script:extra += $rec
+                [void](AP -t verify wait --window 'ApVerify Record' --timeout 30s); Start-Sleep 1
+                $r = AP -t verify record start --window 'ApVerify Record' --interval 150ms --for 2m
+                Check 'record start: says what is recorded and how often it looks' ($r.Code -eq 0 -and $r.Out -match 'recording .*ApVerify Record.*a look every 150ms') "$($r.Code) $($r.Out)"
+                Start-Sleep 1; Set-Content "$work\rec-go.txt" 'go'; Start-Sleep 4
+                $r = AP -t verify record
+                $appeared = [regex]::Match($r.Out, '(?m)^\s*\+?(\d+(?:\.\d+)?)s\s.*"ApVerify Flash".*appeared')
+                $went = [regex]::Match($r.Out, '(?m)^\s*\+?(\d+(?:\.\d+)?)s\s.*"ApVerify Flash".*(went|closed|gone)')
+                Check 'record: the timeline has the dialog that came and went, in that order and about as far apart as it was shown' ($r.Code -eq 0 -and $appeared.Success -and $went.Success -and (Near ([double]$went.Groups[1].Value - [double]$appeared.Groups[1].Value) 1.2 0 1.0)) "$($r.Code) $($r.Out)"
+                $recOut = Join-Path $work 'rec-out'
+                $r = AP -t verify record stop -o $recOut
+                $frames = @(Get-ChildItem $recOut -Recurse -Filter 'frame-*.png' -ErrorAction SilentlyContinue)
+                $said = if ($r.Out -match '(\d+) pictures? \(frame-NN') { [int]$Matches[1] } else { -1 }
+                Check 'record stop: the pictures of the changes arrive on the developer PC, as many as it says' ($r.Code -eq 0 -and $frames.Count -ge 2 -and $frames.Count -eq $said) "$($r.Code) frames $($frames.Count), said $said`n$($r.Out)"
+                $r = AP -t verify record
+                Check 'record after stop: an error, nothing is recorded' ($r.Code -ne 0 -and $r.Out -match 'nothing is being recorded') "$($r.Code) $($r.Out)"
+                Stop-Process -Id $rec.Id -Force -ErrorAction SilentlyContinue
+
+                # ------------------------------------------------------------------ history --as-steps and report
+                $stepFile = Join-Path $work 'step-made.txt'
+                [void](AP -t verify exec "Set-Content '$stepFile' 'step-$nguid'")
+                [void](AP -t verify expect --file $stepFile)
+                $r = AP -t verify expect --timeout 1s --window "NoSuchWindow$nguid"
+                [void](AP -t verify exec "Write-Output '<b>ap-$nguid</b>'")
+                $r = AP -t verify history --as-steps --last 4
+                $stepLines = @($r.Out -split "`n" | Where-Object { $_ -and $_ -notmatch '^#' })
+                Check 'history --as-steps: what was done as lines `run` takes; what failed is left out and counted' ($r.Code -eq 0 -and $stepLines.Count -eq 3 -and $stepLines[0] -match '^exec Set-Content ' -and $stepLines[1] -match '^expect --file ' -and $r.Out -match '(?m)^#.*\b1 that failed') "$($r.Code) $($r.Out)"
+                $stepsPath = Join-Path $work 'again.steps'
+                [IO.File]::WriteAllLines($stepsPath, [string[]]@($stepLines | Select-Object -First 2))
+                Remove-Item $stepFile -Force
+                $r = AP -t verify run $stepsPath
+                Check 'the steps run again and do the same (the file is there again)' ($r.Code -eq 0 -and $r.Out -match 'ok: 2 steps in' -and (Test-Path $stepFile) -and "$(Get-Content $stepFile -Raw)".Trim() -eq "step-$nguid") "$($r.Code) $($r.Out)"
+
+                $reportPath = Join-Path $work 'report.html'
+                $r = AP -t verify report -o $reportPath
+                $html = if (Test-Path $reportPath) { [IO.File]::ReadAllText($reportPath) } else { '' }
+                $said = [regex]::Match($r.Out, '(\d+) commands of the session.*: (\d+) passed, (\d+) failed')
+                Check 'report: one HTML file on the developer PC, and the answer says where' ($r.Code -eq 0 -and $r.Out.Contains("saved: $reportPath") -and $html.StartsWith('<!doctype html>') -and $html -notmatch '<script|<link|<img|<iframe') "$($r.Code) $($r.Out)"
+                Check 'report: as many lines as commands, as many passed checks as it says' ($said.Success -and ([regex]::Matches($html, '<tr class="')).Count -eq [int]$said.Groups[1].Value -and ([regex]::Matches($html, '<tr class="pass"')).Count -eq [int]$said.Groups[2].Value -and [int]$said.Groups[3].Value -ge 1) "$($r.Out)"
+                # Every command the target's history has is on the page (history, result and report themselves are left out).
+                $h = AP -t verify history --last 100000
+                $historyText = if ($h.Out -match 'Full output \(\d+ lines\): (.+?\.txt)') { [IO.File]::ReadAllText($Matches[1]) } else { $h.Out }
+                $historyRows = @($historyText -split "`r?`n" | Where-Object { $_ -match '^\s*\d+\s+\S' })
+                $onPage = @{}; [regex]::Matches($html, '<tr class="[a-z]+"><td class="n">(\d+)</td>') | ForEach-Object { $onPage[$_.Groups[1].Value] = $true }
+                $missing = @($historyRows | Where-Object { $_ -match '^\s*(\d+)\s' -and -not $onPage.ContainsKey($Matches[1]) -and $_ -notmatch '\s(history|result|report)(\s|$)' })
+                Check 'report: no command of the history is missing from the page' ($historyRows.Count -gt 3 -and $missing.Count -eq 0) "history rows $($historyRows.Count), on the page $($onPage.Count), missing: $($missing | Select-Object -First 3 | Out-String)"
+                Check 'report: the check that failed is marked as failed' ($html -match "(?m)^<tr class=`"fail`">.*NoSuchWindow$nguid") ''
+                Check 'report: output is shown as text (markup in it is escaped)' ($html.Contains("&lt;b&gt;ap-$nguid&lt;/b&gt;") -and -not $html.Contains("<b>ap-$nguid</b>")) ''
+
+                # ------------------------------------------------------------------ firewall block: a program without network
+                $r = AP -t verify firewall block $fwApp
+                $blockRules = @(Get-NetFirewallApplicationFilter -Program $fwApp -ErrorAction SilentlyContinue | Get-NetFirewallRule | Where-Object { "$($_.Action)" -eq 'Block' })
+                if (-not $elevated) {
+                    Check 'firewall block without administrator rights: refused with the reason, nothing changed' ($r.Code -ne 0 -and $r.Out -match 'needs an elevated target' -and $blockRules.Count -eq 0) "$($r.Code) $($r.Out)"
+                } else {
+                    Check 'firewall block: enabled block rules for exactly that program, outbound and inbound' ($r.Code -eq 0 -and @($blockRules | Where-Object { "$($_.Direction)" -eq 'Outbound' -and "$($_.Enabled)" -eq 'True' }).Count -eq 1 -and @($blockRules | Where-Object { "$($_.Direction)" -eq 'Inbound' -and "$($_.Enabled)" -eq 'True' }).Count -eq 1) "$($r.Code) $($r.Out) rules: $($blockRules.Count)"
+                    $r = AP -t verify firewall unblock $fwApp
+                    $left = @(Get-NetFirewallApplicationFilter -Program $fwApp -ErrorAction SilentlyContinue | Get-NetFirewallRule | Where-Object { "$($_.Action)" -eq 'Block' })
+                    Check 'firewall unblock takes the block rules away' ($r.Code -eq 0 -and $left.Count -eq 0) "$($r.Code) $($r.Out) left: $($left.Count)"
+                    $r = AP -t verify firewall block $fwApp   # left blocked: `end` must take it back (checked with the session's other firewall rules)
+                    Check 'firewall block again after unblock' ($r.Code -eq 0) "$($r.Code) $($r.Out)"
+                }
+
+                # ------------------------------------------------------------------ share --read-only: a PC that may be looked at and not touched
+                $env:AGENTPROBE_INSTANCE = 'verify2'
+                $roShare = Start-Process $Exe -ArgumentList 'share', '--trust', $myKey, '--name', 'lookonly', '--read-only' -WindowStyle Minimized -PassThru
+                $env:AGENTPROBE_INSTANCE = 'verify'
+                $script:extra += $roShare
+                $roUp = $false; 1..30 | ForEach-Object { if (-not $roUp) { Start-Sleep -Milliseconds 700; if ((AP list).Out -match '(?m)^lookonly\s') { $roUp = $true } } }
+                if (-not $roUp) { Check 'a target shared read-only connects' $false (AP list).Out }
+                else {
+                    Check 'list says that the PC is shared read-only' ((AP list).Out -match '(?m)^lookonly\s.*read-only') (AP list).Out
+                    $r = AP -t lookonly ps $helper.Id
+                    Check 'read-only: looking works' ($r.Code -eq 0 -and $r.Out -match "(?m)^\s*$($helper.Id)\s") "$($r.Code) $($r.Out)"
+                    $roMarker = Join-Path $work 'ro-marker.txt'
+                    $r = AP -t lookonly exec "Set-Content '$roMarker' x"
+                    Check 'read-only: exec is refused with exit code 6 and did not run' ($r.Code -eq 6 -and $r.Out -match 'read-only' -and -not (Test-Path $roMarker)) "$($r.Code) $($r.Out)"
+                    $r = AP -t lookonly kill $helper.Id
+                    Check 'read-only: kill is refused and the process lives' ($r.Code -eq 6 -and (Get-Process -Id $helper.Id -ErrorAction SilentlyContinue)) "$($r.Code) $($r.Out)"
+                    $roPushed = Join-Path $work 'ro-pushed.txt'
+                    $r = AP -t lookonly push $appLog $roPushed
+                    Check 'read-only: a file is not taken' ($r.Code -eq 6 -and -not (Test-Path $roPushed)) "$($r.Code) $($r.Out)"
+                    $r = AP -t lookonly ui click 'Nothing' --window 'ApVerify'
+                    Check 'read-only: a click is refused' ($r.Code -eq 6) "$($r.Code) $($r.Out)"
+                    $roShot = Join-Path $work 'ro-shot.png'
+                    $r = AP -t lookonly screenshot --scale 0.25 -o $roShot
+                    Check 'read-only: a screenshot is looking' ($r.Code -eq 0 -and (Test-Path $roShot)) "$($r.Code) $($r.Out)"
+                    $activity = @(Get-Content (Join-Path (Split-Path $Exe) 'agentprobe-activity.log') -Tail 200 -Encoding UTF8 -ErrorAction SilentlyContinue)
+                    Check 'read-only: what was refused is in the activity log of that PC, as refused' (@($activity | Where-Object { $_.Contains('refused (read-only)') -and $_.Contains('exec') }).Count -ge 1) ($activity | Select-Object -Last 8 | Out-String)
+                    $r = AP -t lookonly history --last 20
+                    Check 'read-only: what was refused did not run, so the history does not list it as run' ($r.Out -notmatch '(?m)exit 0\s+exec ') $r.Out
+                    [void](AP -t lookonly end)
+                    1..20 | ForEach-Object { if ((AP list).Out -match '(?m)^lookonly\s') { Start-Sleep -Milliseconds 500 } }
+                }
+                if (-not $roShare.HasExited) { Stop-Process -Id $roShare.Id -Force -ErrorAction SilentlyContinue }
+
                 # Frozen and limited when the session ends: `end` puts both back (checked after `end` below).
                 [void](AP limit $victim.Id --cores 1)
                 [void](AP freeze $victim.Id)
@@ -1683,6 +2113,8 @@ while (`$true) {
                 Check 'end closes the session and removes the workspace' ($e.Code -eq 0 -and $share.WaitForExit(8000)) $e.Out
                 $now = Get-Process -Id $victim.Id -ErrorAction SilentlyContinue
                 Check 'end puts back what freeze and limit changed, and says so' ($e.Out -match "put back: (.*, )?limits on powershell\.exe \(pid $($victim.Id)\), freeze of powershell\.exe \(pid $($victim.Id)\)" -and $now -and (SuspendedThreads $victim) -eq 0 -and [int64]$now.ProcessorAffinity -eq $oldAffinity) "$($e.Out)  suspended $(SuspendedThreads $victim) affinity $($now.ProcessorAffinity)"
+                Check 'end releases the file that was held, and says so' ((& $canOpen $heldFile 'ReadWrite') -and $e.Out -match 'put back: .*lock on ') $e.Out
+                if ($clipBefore) { Check 'end puts the earlier clipboard text back' ("$(Get-Clipboard -Raw)".Trim() -eq $clipBefore -and $e.Out -match 'put back: .*clipboard text') "$(Get-Clipboard -Raw) / $($e.Out)" }
                 Stop-Process -Id $victim.Id -Force -ErrorAction SilentlyContinue
                 if ($elevated) {
                     $after = @(Get-NetFirewallApplicationFilter -Program $fwApp -ErrorAction SilentlyContinue)

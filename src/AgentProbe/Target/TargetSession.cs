@@ -33,6 +33,7 @@ internal sealed class TargetSession(SecureChannel channel, TargetRuntime runtime
                         case "cancel":
                             if (_running.TryGetValue(m.Id, out var cts)) cts.Cancel();
                             if (_uploads.TryRemove(m.Id, out var cancelled)) cancelled.Abort(); // a push that was interrupted: drop its temp file
+                            if (_uploadRuns.TryRemove(m.Id, out var stopped)) (stopped.ExitCode, stopped.EndUtc) = (130, DateTime.UtcNow);
                             _pausedUploads.TryRemove(m.Id, out _);
                             break;
                         case "upload":
@@ -85,6 +86,7 @@ internal sealed class TargetSession(SecureChannel channel, TargetRuntime runtime
         }
     }
 
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<int, RunRecord> _uploadRuns = new(); // a push in flight, as history lists it
     private readonly System.Collections.Concurrent.ConcurrentDictionary<int, bool> _pausedUploads = new(); // pushes refused because the person paused
 
     private const string PausedText = "paused by the person at the target: they have paused remote commands in agentprobe's window on that PC (Enter there resumes). " +
@@ -106,6 +108,15 @@ internal sealed class TargetSession(SecureChannel channel, TargetRuntime runtime
         {
             await TrySendAsync(new Msg { Type = "out", Id = m.Id, Err = true, Text = PausedText + "\n" });
             await TrySendAsync(new Msg { Type = "exit", Id = m.Id, Code = 5 });
+            return;
+        }
+
+        // Shared read-only: what would change this PC is not run, and the answer says what is allowed instead.
+        if (runtime.ReadOnly && ToolPolicy.ReadOnlyRefusal(tool, args) is { } refusal)
+        {
+            if (!m.Background) runtime.Audit.Write($"refused (read-only): {Format.Clip(tool.Name + " " + string.Join(' ', args.Where(x => x is not ("--script" or "--as-file"))), 200)}");
+            await TrySendAsync(new Msg { Type = "out", Id = m.Id, Err = true, Text = refusal + "\n" });
+            await TrySendAsync(new Msg { Type = "exit", Id = m.Id, Code = 6 });
             return;
         }
 
@@ -157,6 +168,9 @@ internal sealed class TargetSession(SecureChannel channel, TargetRuntime runtime
             {
                 if (tool.Name is "crashes" or "triage") runtime.CrashesSeenUtc = DateTime.UtcNow; // those list them themselves
                 else CrashNotes.Report(runtime, ctx.Err);
+
+                // And what the followed logs gained, and a window that stopped responding (with what it waits for).
+                SessionNotes.Report(runtime, ctx.Err, hangsShown: tool.Name is "stacks" or "windows" or "triage" or "freeze");
             }
 
             _running.TryRemove(m.Id, out _);
@@ -255,15 +269,20 @@ internal sealed class TargetSession(SecureChannel channel, TargetRuntime runtime
     {
         try
         {
-            if (runtime.Paused)
+            if (runtime.Paused || runtime.ReadOnly)
             {
-                _pausedUploads[m.Id] = true; // its data is let pass, and the answer comes when it has all arrived
+                _pausedUploads[m.Id] = runtime.Paused; // its data is let pass, and the answer comes when it has all arrived
+                if (!runtime.Paused) runtime.Audit.Write($"refused (read-only): push -> {Format.Clip(m.Path ?? "", 150)}");
                 return;
             }
 
             var dest = runtime.ResolvePath(m.Path ?? "");
             var upload = new Upload(dest, m.Zip, m.Name);
             _uploads[m.Id] = upload;
+
+            // A push is part of what was done here: `history` lists it (with the developer PC's path, when that PC
+            // says it), so that the commands of a session can be run again as steps.
+            _uploadRuns[m.Id] = runtime.NewRun("push", string.IsNullOrEmpty(m.Path) ? [m.Text ?? m.Name ?? "?"] : [m.Text ?? m.Name ?? "?", m.Path], controllerName);
             runtime.Audit.Write($"push {Format.Bytes(m.Size)} -> {dest}");
             activity("push " + Format.Clip(dest, 60));
         }
@@ -278,9 +297,10 @@ internal sealed class TargetSession(SecureChannel channel, TargetRuntime runtime
         if (_pausedUploads.ContainsKey(frame.DataId))
         {
             if (!frame.Eof) return;
-            _pausedUploads.TryRemove(frame.DataId, out _);
-            await TrySendAsync(new Msg { Type = "out", Id = frame.DataId, Err = true, Text = PausedText + "\n" });
-            await TrySendAsync(new Msg { Type = "exit", Id = frame.DataId, Code = 5 });
+            _pausedUploads.TryRemove(frame.DataId, out var paused);
+            var why = paused ? PausedText : "this PC is shared read-only: nothing is written to it, so the file was not stored. For more, the person there starts agentprobe again without --read-only.";
+            await TrySendAsync(new Msg { Type = "out", Id = frame.DataId, Err = true, Text = why + "\n" });
+            await TrySendAsync(new Msg { Type = "exit", Id = frame.DataId, Code = paused ? 5 : 6 });
             return;
         }
 
@@ -290,6 +310,12 @@ internal sealed class TargetSession(SecureChannel channel, TargetRuntime runtime
 
         _uploads.TryRemove(frame.DataId, out _);
         var (ok, text) = upload.Finish();
+        if (_uploadRuns.TryRemove(frame.DataId, out var pushed))
+        {
+            pushed.Append(text + "\n");
+            pushed.ExitCode = ok ? 0 : 1;
+            pushed.EndUtc = DateTime.UtcNow;
+        }
         await TrySendAsync(new Msg { Type = "out", Id = frame.DataId, Err = !ok, Text = text + "\n" });
         await TrySendAsync(new Msg { Type = "exit", Id = frame.DataId, Code = ok ? 0 : 1 });
     }

@@ -137,6 +137,9 @@ internal sealed class TargetRuntime
 
     public Watcher? Watcher { get; set; }
 
+    /// <summary>A recording of what changes on the screen (`record`).</summary>
+    public Tools.Recorder? Recorder { get; set; }
+
     public AccessTracer? Tracer { get; set; }
 
     public string? Label { get; set; }
@@ -156,6 +159,12 @@ internal sealed class TargetRuntime
     public Action<bool>? RequestEnd { get; set; }
 
     public bool RebootPending { get; set; }
+
+    /// <summary>
+    /// The person shared this PC with <c>share --read-only</c>: commands that look are run, commands that change
+    /// anything (start, stop, write, send input) are refused. See <see cref="Tools.ToolPolicy"/>.
+    /// </summary>
+    public bool ReadOnly { get; init; }
 
     /// <summary>
     /// The person at this PC has paused remote commands (the space bar in agentprobe's window; Enter resumes): every new command is refused
@@ -194,6 +203,12 @@ internal sealed class TargetRuntime
     {
         lock (_undo) _undo.RemoveAll(u => u.undo == undo);
     }
+
+    /// <summary>Logs whose new lines are added to the answers of the commands that follow (`follow`).</summary>
+    public List<Tools.SessionNotes.Followed> Followed { get; } = [];
+
+    /// <summary>Windows already reported as not responding, so each hang is said once.</summary>
+    public HashSet<nint> HungReported { get; } = [];
 
     /// <summary>Processes this session froze or limited (`freeze`, `limit`), with what to put back.</summary>
     public Tools.ProcessControls Controls { get; } = new();
@@ -299,6 +314,7 @@ internal sealed class TargetRuntime
         foreach (var (name, stop) in new (string, Action)[]
                  {
                      ("watch", () => { var w = Watcher; Watcher = null; w?.Dispose(); if (w != null) stopped.Add("watch"); }),
+                     ("screen recording", () => { var r = Recorder; Recorder = null; r?.Dispose(); if (r != null) stopped.Add("screen recording"); }),
                      ("debug-output capture", () => { var d = DebugCapture; DebugCapture = null; d?.Dispose(); if (d != null) stopped.Add("debug-output capture"); }),
                      ("access trace", () => { var t = Tracer; Tracer = null; t?.Dispose(); if (t != null) stopped.Add("access trace"); }),
                  })
@@ -364,6 +380,7 @@ internal sealed class TargetRuntime
                      () => Jobs.KillAll(),
                      () => DebugCapture?.Dispose(),
                      () => Watcher?.Dispose(),
+                     () => Recorder?.Dispose(),
                      () => Tracer?.Dispose(), // an ETW session left running would outlive this process
                      () =>
                      {

@@ -332,7 +332,7 @@ internal static partial class FileTools
     private static partial System.Text.RegularExpressions.Regex LineTime();
 
     /// <summary>UTF-16 (with a BOM, or recognisable by its zero bytes), or null for byte-oriented text (UTF-8 / ANSI).</summary>
-    private static Encoding? DetectUtf16(FileStream fs)
+    internal static Encoding? DetectUtf16(FileStream fs)
     {
         var probe = new byte[4096];
         fs.Position = 0;
@@ -357,7 +357,7 @@ internal static partial class FileTools
     /// Each line is decoded on its own (strict UTF-8, else the ANSI code page), so a multi-byte character can never be
     /// cut by a buffer boundary and a file that mixes encodings still reads correctly.
     /// </summary>
-    private static IEnumerable<(string text, long end, bool complete)> Lines(FileStream fs, long start, Encoding? utf16)
+    internal static IEnumerable<(string text, long end, bool complete)> Lines(FileStream fs, long start, Encoding? utf16)
     {
         const int maxLine = 1 << 20; // a "line" longer than 1 MB is binary data or a minified blob: hand it out in pieces
         var strict = new UTF8Encoding(false, true);
@@ -642,6 +642,9 @@ internal static partial class FileTools
         foreach (var f in found) ctx.Out.WriteLine("  " + f);
         return 0;
     }
+
+    /// <summary>"MyApp.exe (pid 12), Other.exe (pid 34)": who has the file open, or "" when nobody is found.</summary>
+    internal static string WhoHolds(string path) => string.Join(", ", WhoLocks(path, out _).Select(h => $"{h.name} (pid {h.pid})"));
 
     /// <summary>Restart Manager answers "who has this file open" without touching other processes' handles.</summary>
     private static unsafe List<(int pid, string name)> WhoLocks(string path, out string? error)

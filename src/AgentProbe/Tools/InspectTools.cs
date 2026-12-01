@@ -17,12 +17,16 @@ internal static partial class InspectTools
     [
         new("stacks", "Processes", "Call stacks of a live process, identical stacks grouped (where is it stuck / busy)",
             """
-            stacks <pid|name> [--tid N] [--frames 14] [--top 12] [--native]
+            stacks <pid|name> [--tid N] [--frames 14] [--top 12] [--native] [--symbols DIR-ON-THE-DEVELOPER-PC]
               Suspends each thread for an instant, walks its stack and resumes it; the process keeps running.
               Threads with the same stack are printed once. The thread that owns the windows is marked "UI thread".
               Function names come from PDB files when they sit next to the module (or _NT_SYMBOL_PATH is set on the
               target), otherwise from the nearest exported function: exact for Windows API calls, approximate inside a
               module. 64-bit processes only.
+              --symbols DIR (or the environment variable AGENTPROBE_SYMBOLS on the developer PC): the folder with
+              your build output, where the PDBs are. The frames of the app's own modules then come back with the
+              function's name and its source file and line, looked up on the developer PC: nothing is pushed.
+              Only for a file that is the very build the target runs; the last line says which modules were named.
               Who waits for whom ("> waits for ..." under a stack, "! DEADLOCK" at the top when threads wait for each
               other): Windows' wait chains (critical sections, mutexes, SendMessage to another thread's window,
               ALPC/RPC, a thread or process to end; also into other processes) and, in a .NET process, the .NET
@@ -53,7 +57,12 @@ internal static partial class InspectTools
 
     private static Task<int> StacksAsync(ToolContext ctx, string[] args)
     {
-        var a = ArgParser.Parse(args, "native");
+        var a = ArgParser.Parse(args, "native", "rva");
+
+        // --rva (sent by a developer PC that has PDBs): frames in the app's own modules are given as module+offset,
+        // without a guess from the export table, and each such module is described at the end, so that the
+        // developer PC can name them from the build they came from.
+        var ownModules = a.Flag("rva") ? new HashSet<string>(StringComparer.OrdinalIgnoreCase) : null;
         if (a.Positionals.Count == 0) return Task.FromResult(ctx.Fail("stacks: which process? pid or name."));
         var matches = ProcessTools.Find(ProcessSnapshot.Take(true), a.Positionals[0]);
         if (matches.Count == 0) return Task.FromResult(ctx.Fail($"stacks: no process matches '{a.Positionals[0]}'."));
@@ -113,7 +122,7 @@ internal static partial class InspectTools
                         foreach (var t in threads)
                         {
                             var candidates = new List<(ulong value, int frame)>();
-                            var frames = WalkThread(process, t.Tid, modules, maxFrames, functionTable, moduleBase, ref hasPdb, managed?.Modules, candidates);
+                            var frames = WalkThread(process, t.Tid, modules, maxFrames, functionTable, moduleBase, ref hasPdb, managed?.Modules, candidates, ownModules);
                             if (frames != null) stacks.Add((t, frames));
 
                             // Windows' wait chain says nothing about critical sections on some builds (26100: Windows 11
@@ -142,7 +151,7 @@ internal static partial class InspectTools
             var rows = stacks.Select(s =>
             {
                 var cut = s.frames.Count >= maxFrames;
-                var frames = Fold(s.frames);
+                var frames = Fold(s.frames, ownModules);
                 var handover = frames.Count > 0 && (frames[^1] == NetMarker || frames[^1].StartsWith("[managed/JIT", StringComparison.Ordinal));
                 if (managed != null && managed.Frames.TryGetValue(s.thread.Tid, out var net))
                 {
@@ -211,6 +220,18 @@ internal static partial class InspectTools
             }
 
             if (groups.Count > top) ctx.Out.WriteLine($"… {groups.Count - top} more distinct stacks ({groups.Skip(top).Sum(g => g.Count())} threads); raise --top or use --tid");
+            foreach (var path in ownModules ?? [])
+            {
+                try
+                {
+                    using var pe = new System.Reflection.PortableExecutable.PEReader(new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete));
+                    ctx.Out.WriteLine($"#module|{Path.GetFileNameWithoutExtension(path)}|{Path.GetFileName(path)}|{(uint)pe.PEHeaders.CoffHeader.TimeDateStamp:X}|{(uint)pe.PEHeaders.PEHeader!.SizeOfImage:X}");
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or BadImageFormatException)
+                {
+                    // then the developer PC cannot tell which build it is, and leaves its frames as offsets
+                }
+            }
             return Task.FromResult(0);
         }
         finally
@@ -219,18 +240,50 @@ internal static partial class InspectTools
         }
     }
 
+    /// <summary>
+    /// One sentence about why a thread does not get on: what it waits for and who holds that (a deadlock named as
+    /// such), or where it is busy. The `stacks` answer for that one thread, cut down to what a note can carry.
+    /// </summary>
+    internal static string WhyBlocked(Target.TargetRuntime runtime, int pid, int tid)
+    {
+        var output = new StringWriter();
+        var ctx = new ToolContext { Out = output, Err = TextWriter.Null, Ct = CancellationToken.None, Runtime = runtime, SendFile = (_, _, _, _) => Task.CompletedTask };
+        try
+        {
+            if (StacksAsync(ctx, [pid.ToString(), "--tid", tid.ToString(), "--frames", "8"]).GetAwaiter().GetResult() != 0) return "";
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or IOException)
+        {
+            return "";
+        }
+
+        var lines = output.ToString().Split('\n', StringSplitOptions.RemoveEmptyEntries);
+        if (lines.FirstOrDefault(l => l.StartsWith("! DEADLOCK", StringComparison.Ordinal) && l.Contains($"thread {tid} ", StringComparison.Ordinal)) is { } deadlock)
+            return deadlock.TrimStart('!', ' ') + ".";
+        if (lines.FirstOrDefault(l => l.StartsWith("   > waits", StringComparison.Ordinal)) is { } wait)
+            return $"Its window thread ({tid}) {wait[5..].Split("  -> ")[0]}.";
+        var header = Array.FindIndex(lines, l => l.StartsWith("== ", StringComparison.Ordinal));
+        if (header < 0) return "";
+        var state = lines[header].Contains("wait:", StringComparison.Ordinal) ? "waits" : "is busy";
+        var frames = lines.Skip(header + 1).Where(l => l.StartsWith("   ", StringComparison.Ordinal) && !l.TrimStart().StartsWith('>') && !l.TrimStart().StartsWith('…')).Take(4).Select(l => Format.Clip(l.Trim().Split("  (")[0], 70));
+        return $"Its window thread ({tid}) {state} in: {string.Join(" < ", frames)}.";
+    }
+
     private static string Key(List<string> frames, List<string> notes) => string.Join('\n', notes) + "\n--\n" + string.Join('\n', frames);
 
     /// <summary>
     /// Runs of three or more internal frames of the same module (a runtime's own plumbing, without names) become the
     /// first of them and a line that says how many followed.
     /// </summary>
-    private static List<string> Fold(List<string> frames)
+    private static List<string> Fold(List<string> frames, HashSet<string>? keep = null)
     {
+        // Frames the developer PC is going to name from its PDBs are not folded away.
+        var kept = keep?.Select(Path.GetFileNameWithoutExtension).ToHashSet(StringComparer.OrdinalIgnoreCase);
         var result = new List<string>();
         for (var i = 0; i < frames.Count; i++)
         {
             var module = InternalModule(frames[i]);
+            if (module != null && kept?.Contains(module) == true) module = null;
             var j = i + 1;
             while (module != null && j < frames.Count && InternalModule(frames[j]) == module) j++;
             result.Add(frames[i]);
@@ -250,6 +303,8 @@ internal static partial class InspectTools
         var plus = frame.IndexOf("+0x", StringComparison.Ordinal);
         return plus > 0 && !frame.AsSpan(0, plus).Contains('!') && !frame.StartsWith('[') ? frame[..plus] : null;
     }
+
+    private static readonly string WindowsFolder = Environment.GetFolderPath(Environment.SpecialFolder.Windows) + "\\";
 
     /// <summary>Where a native walk reaches .NET code and the runtime's frames take over.</summary>
     private const string NetMarker = "[.NET code]";
@@ -303,7 +358,7 @@ internal static partial class InspectTools
                               " (Windows' wait chain said nothing)", null, false);
     }
 
-    private static unsafe List<string>? WalkThread(nint process, int tid, List<(nint baseAddr, uint size, string path)> modules, int maxFrames, nint functionTable, nint moduleBase, ref bool hasPdb, HashSet<string>? managedModules = null, List<(ulong value, int frame)>? registers = null)
+    private static unsafe List<string>? WalkThread(nint process, int tid, List<(nint baseAddr, uint size, string path)> modules, int maxFrames, nint functionTable, nint moduleBase, ref bool hasPdb, HashSet<string>? managedModules = null, List<(ulong value, int frame)>? registers = null, HashSet<string>? ownModules = null)
     {
         var thread = OpenThread(0x0002 | 0x0008 | 0x0040, 0, (uint)tid); // SUSPEND_RESUME | GET_CONTEXT | QUERY_INFORMATION
         if (thread == 0) return null;
@@ -366,6 +421,13 @@ internal static partial class InspectTools
                 var name = Path.GetFileNameWithoutExtension(module.path);
                 var offset = pc - (ulong)module.baseAddr;
                 if (collecting && frames.Count > 0 && frames[^1].Contains("RtlEnterCriticalSection", StringComparison.Ordinal)) collecting = false;
+                if (ownModules != null && !module.path.StartsWith(WindowsFolder, StringComparison.OrdinalIgnoreCase))
+                {
+                    ownModules.Add(module.path);
+                    frames.Add($"{name}+0x{offset:X}");
+                    continue;
+                }
+
                 new Span<byte>(symbol, 88 + 512).Clear();
                 *(uint*)symbol = 88;
                 *(uint*)(symbol + 80) = 255;

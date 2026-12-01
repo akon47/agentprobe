@@ -22,8 +22,9 @@ This is the short guide. Topics to read when you need them are listed at the end
    - Say what you expect instead of looking: `expect --ui "#status" --has Saved` is one line, pass or fail.
    - A sequence you will repeat (push the build, start it, drive it, check it) goes in a file and runs as ONE
      command: `agentprobe run steps.txt` (see below).
-   - A crash or hang on the target is added to the next command's answer by itself: no need to ask `crashes`
-     after every step.
+   - A crash, or a window that stopped responding (with what its thread waits for), is added to the next
+     command's answer by itself: no need to ask `crashes` or `windows` after every step. `follow <log> --grep ERROR`
+     does the same for a log: its new matching lines come with the answers that follow.
 5. **Filter on the target.** Use `--grep`, `--tail`, `--since`, `--top`, `--new` so only the relevant lines come back.
    Read a window again with `ui --diff` (only what changed), take a picture with `screenshot --diff` / `--control`.
 6. **Do not poll.** `wait` blocks until something happens (also a control: `wait --ui "#status" --has Done`), and
@@ -36,7 +37,8 @@ This is the short guide. Topics to read when you need them are listed at the end
 9. Leave the target as you found it. Things agentprobe itself changed are undone by `agentprobe end`; things you
    changed with `exec` are yours to undo.
 10. **`paused by the person at the target` (exit 5) means stop.** Someone at that PC needs it. Nothing was run. Do not
-    retry in a loop: tell the user, and go on when they say so.
+    retry in a loop: tell the user, and go on when they say so. **Exit 6: the PC is shared read-only** (`list` says
+    so): looking works, whatever would change the PC is refused. Do not look for a way around it; tell the user.
 
 ## Which tool for which question
 
@@ -49,14 +51,16 @@ This is the short guide. Topics to read when you need them are listed at the end
 | Is it running? How big? | `ps <name>`, `proc <name>` |
 | What is using the CPU? The GPU? Which thread? | `top` (`--gpu`), `threads <pid>` (`--grep <name>`, `--by-name`) |
 | Is it frozen? Where is it stuck? | `windows` (NOT RESPONDING), `stacks <pid>` (what each thread waits for and who holds it; `! DEADLOCK`; .NET frames), then `dump <pid>` |
+| Which function and line of MY code is that? | `stacks <pid> --symbols <your build output folder>` (names from the PDBs on this PC; nothing is pushed) |
 | Is it leaking memory / handles / GDI objects? | `watch start <name>` ... run scenario for 2+ minutes ... `watch`; `handles <pid> --names --interval 30s` (which file, key or object); `handles <pid> --gdi` (which GDI kind); `vmmap <pid> --interval 30s` |
 | Is a driver leaking kernel memory? | `mem --pool --interval 60s` (the tag that grows, and the driver file it is in) |
 | .NET app: how many objects of a type are alive, and what holds them? | `heap <name> --windows`, `heap <name> --live --type "A,B"`, `heap <name> --why <Type>`, `heap <name> --show <Type> --fields a,b` |
 | Which file or registry access fails? | `trace start <name>` ... reproduce ... `trace` (needs an elevated target) |
-| Did it crash? Why? | `crashes`, `events --level error`, `watch` (exit codes), `crashdumps on` before reproducing |
+| Nothing happens and nothing is logged (an exception the app swallows)? | `trace start <name> --exceptions` ... reproduce ... `trace` (every .NET exception thrown, caught or not) |
+| Did it crash? Why? | `crashes`, then `crashes --why [app]` (reads the dump: the exception, its thread and stack, the .NET exception); `events --level error`, `watch` (exit codes), `crashdumps on` before reproducing |
 | Did the PC itself crash, reset or lose power ("a blue screen sometimes")? | `crashes --system`, `boots`, `events --around unexpected --all-logs` (see `guide system`) |
 | Which driver, which device? Is the card there, at what PCIe link? Too hot? | `drivers`, `devices --grep <VEN_xxxx\|name> --long`, `sensors` |
-| What does the app log? | `read <file> --new` / `--grep` / `--between 12:02 12:05`, `dbg` (OutputDebugString), `logs <job>` |
+| What does the app log? | `read <file> --new` / `--grep` / `--between 12:02 12:05`, `follow <file> --grep ERROR` (new lines come with your next answers), `dbg` (OutputDebugString), `logs <job>` |
 | Which DLL version did it load, from where? | `modules <pid> --grep <name>` |
 | Which server, path or setting is it really using? | `proc <pid> --env --grep <name>`, `vmmap <pid> --strings 'https?://\S+'`, `net --name <app>` (with host names) |
 | Works as admin only? Settings not saved? | `proc <name>` (elevated, UAC virtualization), `trace start <name>` (ACCESS DENIED) |
@@ -64,12 +68,19 @@ This is the short guide. Topics to read when you need them are listed at the end
 | Who holds this file open? "Already running"? | `locks <file>`, `locks --object Local\MyApp.SingleInstance` |
 | Can it reach the server? Who listens on the port? | `net check host:port`, `net --listen`, `net --name <app>`; `trace start <app>` (failed DNS lookups and connects) |
 | What does the app do when its server hangs, or on a weak PC? | `freeze <pid> --for 30s`, `limit <pid> --cores 1 --memory 300MB` (put back at `--off` and at `end`) |
+| ... when its file is in use, or the network is gone? | `hold <file> --for 30s` (others get a sharing violation), `firewall block <exe>` / `unblock` (elevated target) |
+| How long does it take to start? | `start --measure --exe <path>` (first window, ready for input, CPU settled) |
 | What did the installer / update change? | `envsnap --save before` ... `envsnap --diff before` (`--dir`, `--reg`) |
 | What is in this window? Press a button, fill a field | `ui <window>` (controls as text with their state), `ui click <name>`, `ui set <name> <text>`, `ui get <name>`, `ui rclick` / `dblclick` |
 | Did that have the effect I expect? | it is in the action's own answer; later: `expect --ui <name> --has <regex>`, `wait --ui ...`, `ui <window> --diff` |
 | Does it work by touch? | `touch tap <x> <y>`, `touch dtap`, `touch hold`, `touch drag`, `ui tap <name>`, `ui dtap <name>` |
 | What does the screen show? Is a menu open? | `windows` first (cheap; an open menu is a `popup` line), `ui` for the controls; pixels only when you must judge how something looks: `screenshot --control <name>`, `--window <title> --scale 0.5`, `--diff` |
 | Is it black / is the video moving? | `screenshot --window <title> --stats` (numbers, no image), twice with `--diff --stats` |
+| Does it still look as it should? | `expect --looks-like baseline.png --window <title>` (one line; `--update` writes the baseline) |
+| What happened on the screen meanwhile (a dialog that flashed)? | `record start --window <title>` ... act ... `record stop` (a timeline; pictures only of the changes) |
+| Text that `ui` cannot read (a game, a video overlay)? | `screenshot --window <title> --text` (Windows' text recognition: a reading, not a fact) |
+| What is on the clipboard? Did Copy work? | `clip`, `clip set <text>` |
+| What did I do, as a repeatable test or for a person to read? | `history --as-steps > steps.txt` (for `run`), `report -o report.html` |
 | Where is the time going (deep)? | `wpr start cpu file` ... `wpr stop` (needs an elevated target) |
 
 ## Running things
@@ -114,7 +125,8 @@ again: one turn each time instead of eight. `try` in front of a step lets it fai
 ## Exit codes
 
 The remote command's own exit code for `exec`; `0` success; `1` a tool's "no" (`expect` failed); `2` usage;
-`3` no such target; `4` an update held back; `5` paused by the person at the target (ask the user); `75` connection
+`3` no such target; `4` an update held back; `5` paused by the person at the target (ask the user); `6` refused: the
+PC is shared read-only; `75` connection
 lost (the command may still be running: see `history`); `124` timeout; `130` cancelled. Crash codes are decoded,
 e.g. `0xC0000005 access violation`, `0xC0000135 DLL not found`, `0xE0434352 .NET exception`; `0x80008081` to
 `0x800080A7` come from the .NET host (`deps <exe>` says why).
@@ -354,6 +366,7 @@ agentprobe deps 'C:\App\MyApp.exe'        # missing DLL / x86-x64 mismatch / mis
 agentprobe deps 'C:\App\MyApp.exe' --run  # .NET app that just vanishes: what its host decided, and its exit code
 agentprobe crashdumps on MyApp.exe        # (elevated target) capture a dump at the moment of the crash
 agentprobe exec 'C:\App\MyApp.exe'; agentprobe crashes MyApp
+agentprobe crashes --why MyApp            # the newest dump, read on the target: exception, thread, stack, .NET exception
 agentprobe pull 'C:\Users\...\CrashDumps\MyApp.exe.1234.dmp' .\dumps\
 ```
 
@@ -392,7 +405,27 @@ one call (`--type "A,B"`) rather than one call each. `heap --show` prints fields
 enums as numbers. `threads` shows a thread's name only when the app set one that Windows knows (.NET Core and later,
 native code); .NET Framework names stay empty. `read --between` goes by the time of day at the start of each line
 and knows nothing about dates. `stacks` names internal functions as module+offset unless a PDB is present, and
-cannot walk managed/JIT frames. `trace` says so if events were dropped.
+cannot walk managed/JIT frames. `stacks --symbols <folder>` names the app's own frames from the PDBs on the
+developer PC, and only from a file that is the very build the target runs (same link time stamp and size): for
+another build it names nothing and its last line says so. `trace` says so if events were dropped.
+
+`dump --analyze` and `crashes --why` read a dump on the target: the exception and its thread are what Windows wrote
+into the dump; native frames are named from the files on that PC (exports, so internal functions are module+offset);
+the .NET exception, its inner exceptions and stack come from the runtime's own data in the dump. A small dump has
+no heap: then the answer says that the exception object could not be read, and `crashdumps on --full` gets a full
+one for the next crash. `trace --exceptions` lists exceptions as they are THROWN: most apps throw and catch some as
+a matter of routine, so a line there is not a bug by itself; look for the one that belongs to what you just did.
+
+The hang line added to an answer is Windows' own verdict (the window has not taken a message for 5 seconds), told
+once per window. A UI thread that waits inside a .NET `lock` still pumps messages and is never called hung: `stacks`
+shows it. `expect --looks-like` compares pixels (a color channel may be off by `--tolerance`, default 8): a title
+bar is drawn differently when the window is not in front, so compare `--control` or a region when that matters, and
+a picture of another size is "DIFFERENT SIZE", never compared. `record` looks every `--interval` (default 250 ms):
+something shorter than that can be missed, and its times are exact to one interval. `screenshot --text` is Windows'
+text recognition in the languages installed on the target: small or stylized text comes out wrong or not at all
+(`1` and `l`, `0` and `O`), so match it loosely and prefer `ui` where `ui` can read the control.
+`start --measure` counts from the creation of the process; "CPU settled" is the start of the first second, after
+the first window, in which the process used under 5% of one core, and "waits for input" is not known for a console program.
 
 `stacks` "waits for" lines come from two places. Windows' wait chains name the owner of a critical section or mutex,
 the thread whose window a SendMessage waits for and the server of an ALPC/RPC call; an event or a semaphore has no
@@ -439,3 +472,9 @@ agentprobe's own messages come out in Korean, set `AGENTPROBE_LANG=en`.
 
 `paused by the person at the target` (exit 5): someone at that PC pressed the space bar in agentprobe's window
 (Enter there resumes) because they need the PC. Commands and jobs that were already running go on.
+
+A PC shared with `agentprobe share --read-only` (`list` shows `read-only`) may be looked at and not touched:
+`triage`, `ps`, `stacks`, `events`, `read`, `ui` without an action, `screenshot`, `dump`, `pull`, `trace`, `record`,
+`wait` and `expect` work; `exec`, `start`, `kill`, `push`, clicks and keys, `freeze` and every other command that
+changes something end with exit 6 and are written to that PC's activity log as refused. Only the person there can
+change it, by starting agentprobe again without `--read-only`.

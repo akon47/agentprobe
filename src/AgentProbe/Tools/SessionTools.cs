@@ -10,7 +10,12 @@ internal static class SessionTools
         new("history", "Session", "What was run on this target, and where it stopped",
             """
             history [--last 20] [--by-size]
+            history --as-steps [--all] [--last N]
               One line per command: run number, start time, duration, how much it wrote, exit code, command.
+              --as-steps: the commands of this session that DID something (ran, pushed, started, clicked, typed,
+              waited, checked) and succeeded, as lines for `agentprobe run`: what you found out by trying becomes
+              a test you can run again (`history --as-steps > steps.txt`, then `run steps.txt`). Looks in between
+              (ps, ui, windows ...) and failed commands are left out and counted in a # line; --all keeps the looks.
               OUT is the characters of text the command produced on the target: about 4 of them make a token
               in English output, fewer in Korean (an estimate either way). It is where an agent's context goes:
               --by-size puts the biggest first. Output that is cut on the developer PC (long output is, to its
@@ -21,6 +26,15 @@ internal static class SessionTools
               so its result was never delivered. Fetch that result with `result <#>`.
               Use this first after a reconnect to see how far the previous work got.
             """, HistoryAsync) { Quiet = true },
+        new("report", "Session", "The session as a page a person can read: what was run, what passed and failed, with the output",
+            """
+            report [-o report.html]
+              Writes an HTML file on the developer PC: the PC that was tested, every command of the session in
+              order with its time, how long it took and how it ended, the checks (expect, wait) marked passed
+              or FAILED, and each command's output to unfold. A picture comparison (expect --looks-like) is
+              decided on the developer PC: the page shows its screenshot command, not its verdict. One file, nothing loaded from elsewhere: evidence of
+              what an agent tested, to attach to a ticket or to read afterwards. Its path is printed.
+            """, ReportAsync) { Quiet = true },
         new("result", "Session", "Output and exit code of an earlier run (e.g. one cut off by a disconnect)",
             "result <run#> [--tail N] [--grep REGEX]", ResultAsync) { Quiet = true },
         new("reboot", "Session", "Reboot the target and come back automatically",
@@ -48,7 +62,8 @@ internal static class SessionTools
 
     private static Task<int> HistoryAsync(ToolContext ctx, string[] args)
     {
-        var a = ArgParser.Parse(args);
+        var a = ArgParser.Parse(args, "as-steps", "all", "by-size");
+        if (a.Flag("as-steps")) return Task.FromResult(AsSteps(ctx, a));
         var runs = ctx.Runtime.History().Where(r => r.Tool is not ("history" or "result")).TakeLast(a.GetInt("last", 20)).ToList();
         if (a.Has("by-size")) runs = [.. runs.OrderByDescending(r => r.OutputChars)];
         static string Size(long chars) => chars < 1000 ? chars.ToString(System.Globalization.CultureInfo.InvariantCulture) : chars < 1_000_000 ? (chars / 1000.0).ToString(chars < 10_000 ? "0.#" : "0", System.Globalization.CultureInfo.InvariantCulture) + "K" : (chars / 1_000_000.0).ToString("0.#", System.Globalization.CultureInfo.InvariantCulture) + "M";
@@ -75,6 +90,119 @@ internal static class SessionTools
             ctx.Out.WriteLine($"OUT: {Size(counted.Sum(r => r.OutputChars))} characters of output in these {counted.Count} commands (about 4 per token for English text: an estimate)");
         var jobs = ctx.Runtime.Jobs.List().Count(j => j.ExitCode == null);
         if (jobs > 0) ctx.Out.WriteLine($"{jobs} background job(s) still running (see `jobs`)");
+        return Task.FromResult(0);
+    }
+
+    /// <summary>One word of a step line: quoted when it has to be, null when the line syntax cannot hold it.</summary>
+    private static string? StepWord(string word)
+    {
+        if (word.Length > 0 && !word.Any(c => char.IsWhiteSpace(c) || c is '"' or '\'')) return word;
+        if (word.Contains('\n')) return null;
+        if (!word.Contains('"')) return $"\"{word}\"";
+        return word.Contains('\'') ? null : $"'{word}'";
+    }
+
+    /// <summary>The session's commands that acted, as a step file for <c>agentprobe run</c>.</summary>
+    private static int AsSteps(ToolContext ctx, ArgParser a)
+    {
+        var all = ctx.Runtime.History().Where(r => r.Tool is not ("history" or "result" or "end" or "selfupdate" or "reboot")).ToList();
+        if (a.Has("last")) all = all.TakeLast(a.GetInt("last", 20)).ToList();
+        var lines = new List<string>();
+        int looks = 0, failed = 0, running = 0, unwritable = 0, steps = 0;
+        foreach (var r in all)
+        {
+            if (r.BeforeReboot)
+            {
+                // Carried over a restart as text only: the words are not known apart any more.
+                lines.Add($"# before the {(r.Restart == "update" ? "update" : "reboot")}, as it was typed (check its quoting): {r.CommandLine}");
+                continue;
+            }
+
+            var tool = ToolRegistry.Find(r.Tool);
+            var acts = tool != null && (ToolPolicy.Acts(tool, r.Args) || r.Tool is "wait" or "expect" or "push");
+            if (!acts && !a.Flag("all"))
+            {
+                looks++;
+                continue;
+            }
+
+            if (r.ExitCode == null)
+            {
+                running++;
+                continue;
+            }
+
+            if (r.ExitCode != 0)
+            {
+                failed++;
+                continue;
+            }
+
+            string? line;
+            var script = Array.IndexOf(r.Args, "--as-file");
+            if (r.Tool == "exec" && script >= 0)
+            {
+                // exec -f: the script came from a file on the developer PC, whose path this PC never saw.
+                var rest = r.Args.Skip(script + 1).SkipWhile(x => x == "--script").Skip(1).SkipWhile(x => x == "--").Select(StepWord).ToList(); // --as-file --script <text> -- <its arguments>
+                var before = r.Args.Take(script).Where(x => x != "--script").Select(StepWord).ToList();
+                line = rest.Concat(before).Any(w => w == null) ? null : $"exec {string.Join(' ', before.Concat(["-f", $"SCRIPT-OF-RUN-{r.No}.ps1"]).Concat(rest.Count > 0 ? ["--"] : []).Concat(rest))}".Replace("  ", " ");
+                if (line != null) lines.Add($"# run #{r.No} sent a script file: put its path in place of SCRIPT-OF-RUN-{r.No}.ps1 (`result {r.No}` has what it printed)");
+            }
+            else if (r.Tool is "exec" or "start" && r.Args.Length > 0 && !(r.Tool == "start" && r.Args.Any(x => x is "--exe" or "--lnk")))
+            {
+                // The command text is the rest of the line, taken as it stands.
+                var options = r.Args.Take(r.Args.Length - 1).Where(x => x != "--script").Select(StepWord).ToList();
+                line = options.Any(w => w == null) || r.Args[^1].Contains('\n') ? null : string.Join(' ', new[] { r.Tool }.Concat(options!).Append(r.Args[^1]));
+            }
+            else
+            {
+                // start --exe <path> -- <the app's arguments>: in a step line the arguments follow the path directly.
+                var marker = r.Tool == "start" ? Array.FindIndex(r.Args, x => x is "--exe" or "--lnk") + 2 : -1;
+                var words = r.Args.Where((x, i) => !(x == "--" && i == marker)).Select(StepWord).ToList();
+                line = words.Any(w => w == null) ? null : string.Join(' ', new[] { r.Tool }.Concat(words!));
+            }
+
+            if (line == null)
+            {
+                unwritable++;
+                lines.Add($"# run #{r.No} ({r.Tool}) cannot be written as one step line (a line break, or both kinds of quotes): send it as a script with `exec -f`");
+                continue;
+            }
+
+            steps++;
+            lines.Add(line);
+        }
+
+        var left = new List<string>();
+        if (looks > 0) left.Add($"{looks} that only looked (--all keeps them)");
+        if (failed > 0) left.Add($"{failed} that failed");
+        if (running > 0) left.Add($"{running} still running");
+        ctx.Out.WriteLine($"# {steps} steps from this session, for `agentprobe run`" + (left.Count > 0 ? "; left out: " + string.Join(", ", left) : "") +
+                          (unwritable > 0 ? $"; {unwritable} could not be written as a line (see below)" : ""));
+        foreach (var line in lines) ctx.Out.WriteLine(line);
+        return 0;
+    }
+
+    /// <summary>The session's runs in a form the developer PC turns into a page (it knows the reader's language).</summary>
+    private static Task<int> ReportAsync(ToolContext ctx, string[] args)
+    {
+        static string B64(string s) => Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(s));
+        var (product, build, display) = SystemTools.OsInfo();
+        ctx.Out.WriteLine(string.Join('\t', "#target", B64(Environment.MachineName), B64(ctx.Runtime.Label ?? ""), B64(Environment.UserName), B64($"{product} {display} ({build})"), AppInfo.Version,
+            ctx.Runtime.ReadOnly ? "1" : "0", Environment.IsPrivilegedProcess ? "1" : "0", ctx.Runtime.StartedUtc.Ticks));
+        foreach (var r in ctx.Runtime.History().Where(r => r.Tool is not ("history" or "result" or "report")))
+        {
+            var output = r.BeforeReboot ? "" : r.Output();
+            const int keep = 12000;
+            // A very long output is kept by its end only (what `result` returns): then the page must not claim a beginning.
+            var endOnly = r.OutputChars > output.Length + 16;
+            var cut = endOnly ? "2" : output.Length > keep ? "1" : "0";
+            if (endOnly && output.Length > keep) output = output[^keep..];
+            else if (output.Length > keep) output = output[..(keep / 3)] + "\n…\n" + output[^(keep * 2 / 3)..];
+            var state = r.BeforeReboot ? (r.Restart == "update" ? "before-update" : "before-reboot") : r.Orphaned ? "orphaned" : "";
+            ctx.Out.WriteLine(string.Join('\t', "#run", r.No, r.StartUtc.Ticks, r.EndUtc?.Ticks.ToString() ?? "", r.ExitCode?.ToString() ?? "", state, B64(r.CommandLine), B64(output), r.OutputChars, cut));
+        }
+
         return Task.FromResult(0);
     }
 

@@ -97,6 +97,9 @@ internal sealed class ResumeState
     /// <summary>Sharing was started with --minimized: the next instance keeps its window out of the way too.</summary>
     public bool Minimized { get; set; }
 
+    /// <summary>The PC was shared read-only; a session that resumes after a reboot or an update stays that way.</summary>
+    public bool ReadOnly { get; set; }
+
     /// <summary>The person at the PC had paused remote commands: the next instance starts paused.</summary>
     public bool Paused { get; set; }
 

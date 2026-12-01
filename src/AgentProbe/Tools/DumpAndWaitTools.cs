@@ -13,6 +13,13 @@ internal static class DumpTool
         new("dump", "Processes", "Write a memory dump of a process and bring it to the developer PC",
             """
             dump <pid|name> [--full] [-o folder-or-file] [--keep-remote]
+            dump --analyze <file.dmp on the target>
+              --analyze reads a crash dump where it lies and says what it holds: the exception Windows recorded and
+              where (module+offset, a null pointer named as one), the stack of the thread that crashed with names
+              from the binaries on that PC, and for a .NET process the exception with its message, its own stack
+              and what caused it. `crashes --why [app]` does this for the newest dump Windows kept. A .NET
+              exception needs a dump with the heap (`crashdumps on --full`); a small one still gives the code,
+              the place and the native stack.
               Default is a small dump (stacks, modules, handles, data segments): enough for "where is it stuck".
               --full includes all memory (heap contents, needed for leak analysis and .NET objects); it can be large.
               Open it with WinDbg / Visual Studio / dotnet-dump on the developer PC. The process keeps running.
@@ -25,6 +32,8 @@ internal static class DumpTool
     private static async Task<int> DumpAsync(ToolContext ctx, string[] args)
     {
         var a = ArgParser.Parse(args, "full", "keep-remote");
+        if (a.Get("analyze") is { Length: > 0 } dumpFile) return DumpAnalysis.Report(ctx, ctx.Runtime.ResolvePath(dumpFile));
+        if (a.Has("analyze")) return ctx.Fail("dump --analyze: which dump file? (`crashes` lists the ones Windows kept; `crashes --why` analyses the newest)");
         if (a.Positionals.Count == 0) return ctx.Fail("dump: which process? pid or name.");
         var matches = ProcessTools.Find(ProcessSnapshot.Take(), a.Positionals[0]);
         if (matches.Count == 0) return ctx.Fail($"dump: no process matches '{a.Positionals[0]}'.");
@@ -119,12 +128,15 @@ internal static class WaitTool
                   expect --ui "#status" --has Saved
                   FAILED after 5s: control '#status' to read /Saved/ (it reads: Text "Disk full" #status)
               Say what you expect instead of reading the state and judging it: one short line either way.
-            """, ExpectAsync),
+
+            """ + "\n" + Controller.ClientSide.LooksLikeUsage, ExpectAsync),
     ];
 
     private static Task<int> WaitAsync(ToolContext ctx, string[] args) => CheckAsync(ctx, args, "wait");
 
-    private static Task<int> ExpectAsync(ToolContext ctx, string[] args) => CheckAsync(ctx, args, "expect");
+    private static Task<int> ExpectAsync(ToolContext ctx, string[] args) => args.Contains("--looks-like")
+        ? Task.FromResult(ctx.Fail("expect --looks-like is compared on the developer PC, with a picture that is there; this command reached the target instead (an older agentprobe on the developer PC?). Nothing was checked."))
+        : CheckAsync(ctx, args, "expect");
 
     /// <summary><c>wait</c> and <c>expect</c>: the same conditions; they differ in how long they wait by default and in how they answer.</summary>
     private static async Task<int> CheckAsync(ToolContext ctx, string[] args, string tool)

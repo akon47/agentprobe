@@ -92,7 +92,11 @@ internal static partial class EventTools
             """
             crashes [--since 7d] [--max 20] [name]
               From Application Error / .NET Runtime / Application Hang events, plus crash dump files Windows kept
-              (%LOCALAPPDATA%\CrashDumps). `pull` a dump to analyze it on the developer PC.
+              (%LOCALAPPDATA%\CrashDumps).
+            crashes --why [name]
+              Reads the newest of those dump files (of that app) where it lies: the exception, where it happened,
+              the crashed thread's stack, and a .NET exception with its message and stack (see `help dump`).
+              No dump there? Windows keeps none unless told to: `crashdumps on [app.exe] --full`, then reproduce.
             crashes --system [--since 30d]
               The PC as a whole: blue screens and resets. Unexpected shutdowns and what Kernel-Power 41 recorded about
               them, bugchecks, kernel dumps, whether a dump could have been written (dump settings, page file, volmgr
@@ -656,8 +660,25 @@ internal static partial class EventTools
 
     private static Task<int> CrashesAsync(ToolContext ctx, string[] args)
     {
-        var a = ArgParser.Parse(args, "system");
+        var a = ArgParser.Parse(args, "system", "why");
         if (a.Flag("system")) return Task.FromResult(BootHistory.SystemReport(ctx, a.GetDuration("since") ?? TimeSpan.FromDays(30)));
+        if (a.Has("why"))
+        {
+            // --why MyApp and --why (then a name) both work: the name is whatever follows.
+            var app = a.Get("why") ?? (a.Positionals.Count > 0 ? a.Positionals[0] : null);
+            var folders = new[] { Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "CrashDumps"), TraceTools.DumpFolder() }
+                .Where(f => !string.IsNullOrEmpty(f) && Directory.Exists(f)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+            var newest = folders.SelectMany(f => new DirectoryInfo(f!).GetFiles("*.dmp"))
+                .Where(f => app == null || f.Name.Contains(app.Replace(".exe", "", StringComparison.OrdinalIgnoreCase), StringComparison.OrdinalIgnoreCase))
+                .OrderByDescending(f => f.LastWriteTimeUtc).FirstOrDefault();
+            if (newest == null)
+            {
+                return Task.FromResult(ctx.Fail($"crashes --why: no crash dump{(app != null ? $" of '{app}'" : "")} in {(folders.Count > 0 ? string.Join(" or ", folders) : "%LOCALAPPDATA%\\CrashDumps (the folder does not exist)")}. " +
+                                                "Windows keeps none unless told to: `crashdumps on [app.exe] --full` (elevated target), then reproduce the crash. `crashes` lists what the event log knows."));
+            }
+
+            return Task.FromResult(DumpAnalysis.Report(ctx, newest.FullName));
+        }
 
         var since = a.GetDuration("since") ?? TimeSpan.FromDays(7);
         var filter = a.Positionals.Count > 0 ? a.Positionals[0] : null;

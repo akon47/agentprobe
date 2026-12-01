@@ -47,6 +47,7 @@ internal static class ToolRegistry
     [
         .. ExecTools.Tools,
         .. ControlTools.Tools,
+        .. ClipTools.Tools,
         .. FileTools.Tools,
         .. ProcessTools.Tools,
         .. SystemTools.Tools,
@@ -55,6 +56,7 @@ internal static class ToolRegistry
         .. NetTools.Tools,
         .. FirewallTools.Tools,
         .. EventTools.Tools,
+        .. SessionNotes.Tools,
         .. BootHistory.Tools,
         .. DebugOutputTools.Tools,
         .. DepsTool.Tools,
@@ -65,6 +67,7 @@ internal static class ToolRegistry
         .. TraceTools.Tools,
         .. UiTools.Tools,
         .. UiaTools.Tools,
+        .. RecordTools.Tools,
         .. WatchTools.Tools,
         .. WaitTool.Tools,
         .. SessionTools.Tools,
