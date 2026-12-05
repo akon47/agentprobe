@@ -35,6 +35,9 @@ internal static partial class UiTools
               name. --class adds each window's class.
               "covered" marks a window that is mostly behind other windows: a screenshot of the screen, or a click
               there, gets what is in front (`focus` brings it forward; `screenshot --window` shows it anyway).
+              "fullscreen" marks a window that covers its whole display without a title bar (":2" says which
+              display when there are several), "exclusive" a Direct3D app Windows reports in exclusive full
+              screen: a game like that can bypass the desktop composer, and a screenshot may show it black.
               "no-capture" marks a window that keeps itself out of screen captures (a player of protected video,
               a password manager, a meeting app): the person at the PC sees it, a `screenshot` shows black or
               what is behind it there. `ui` still reads its controls.
@@ -189,6 +192,8 @@ internal static partial class UiTools
         var anyDisabled = false;
         var anyNoCapture = false;
         var anyCovered = false;
+        var anyFullScreen = false;
+        var displays = DisplayInfo.GdiDisplays();
 
         // Prompts Windows shows in windows of its own (firewall, UAC, credentials) are listed whatever the filter:
         // their top-level windows are often untitled or empty, and they are exactly what an agent must not miss.
@@ -228,6 +233,12 @@ internal static partial class UiTools
                 anyNoCapture = true;
             }
 
+            if (FullScreenOn(w, displays) is { } full)
+            {
+                state = (state + $" fullscreen{(displays.Count > 1 ? $":{full.Number}" : "")}{(w.Hwnd == foreground && DisplayInfo.ExclusiveFullScreen ? " exclusive" : "")}").TrimStart();
+                anyFullScreen = true;
+            }
+
             if (w.Visible && !w.Minimized && !w.Disabled && !w.Hung && !popup && w.Title.Length > 0 && w.Rect.Width > 1
                 && w.Class is not ("Progman" or "WorkerW") && !Cloaked(w.Hwnd) // the desktop is behind everything by nature; a cloaked window is not on the screen
                 && CoveredBy(w, 3, [w.Hwnd, .. OwnedBy(windows, w.Hwnd).Select(x => x.Hwnd)]).share >= 0.5)
@@ -245,6 +256,8 @@ internal static partial class UiTools
         if (anySuspended) ctx.Out.WriteLine("SUSPENDED = every thread of that process is suspended (agentprobe's `freeze`, or a debugger): its windows take no input and answer nothing. Windows does not mark them NOT RESPONDING.");
         if (anyDisabled) ctx.Out.WriteLine("disabled = that window takes no mouse or keyboard input now, usually because a dialog that belongs to it is open: close the dialog first; `ui click` goes through UI Automation instead of the mouse where the control allows it, and may still work.");
         if (anyCovered) ctx.Out.WriteLine("covered = most of that window is behind other windows on the screen: a screenshot of the screen or a click there gets what is in front. `focus <title>` brings it forward; `screenshot --window <title>` shows the window itself all the same.");
+        if (anyFullScreen)
+            ctx.Out.WriteLine("fullscreen = that window covers its whole display without a title bar (a game, a video, a kiosk app; :N is the display); exclusive = Windows reports a Direct3D app in exclusive full screen. Such a window can bypass the desktop composer: a `screenshot` (a GDI copy of the screen) may show it black or stale.");
         if (anyNoCapture) ctx.Out.WriteLine("no-capture = that window keeps itself out of screen captures: the person at the PC sees it, a `screenshot` shows black or what is behind it there. `ui` still reads its controls.");
         if (SystemPrompts.SecureDesktopShowing())
             ctx.Out.WriteLine("The secure desktop is showing (a UAC prompt, the lock screen or Ctrl+Alt+Del): the windows above cannot be seen or clicked until the person there answers.");
@@ -266,6 +279,18 @@ internal static partial class UiTools
 
         return false;
     }).ToList();
+
+    /// <summary>
+    /// The display (as `screenshot --display N` numbers them) that a window covers whole without a title bar, as a
+    /// game or a video in full screen does, or null. The desktop itself and windows that are not on the screen do not count.
+    /// </summary>
+    internal static GdiDisplay? FullScreenOn(WindowInfo w, IReadOnlyList<GdiDisplay> displays)
+    {
+        if (!w.Visible || w.Minimized || w.Title.Length == 0 || w.Class is "Progman" or "WorkerW" or "Shell_TrayWnd" || w.Pid == Environment.ProcessId) return null;
+        if ((Win32.GetWindowLongPtrW(w.Hwnd, -16) & 0x00C00000) == 0x00C00000) return null; // GWL_STYLE has WS_CAPTION: a framed (maybe maximized) window
+        var d = displays.FirstOrDefault(d => w.Rect.Left <= d.Rect.Left && w.Rect.Top <= d.Rect.Top && w.Rect.Right >= d.Rect.Right && w.Rect.Bottom >= d.Rect.Bottom);
+        return d == null || Cloaked(w.Hwnd) ? null : d;
+    }
 
     /// <summary>Not on the screen at all although it counts as visible: on another virtual desktop, or a suspended Store app.</summary>
     internal static bool Cloaked(nint hwnd) => Win32.DwmGetWindowAttribute(hwnd, 14, out var cloaked, 4) == 0 && cloaked != 0; // DWMWA_CLOAKED
@@ -916,9 +941,10 @@ internal static partial class UiTools
             var top = Array.IndexOf(buckets, buckets.Max());
             static string Share(long part, long whole) => (100.0 * part / whole).ToString("0.#", System.Globalization.CultureInfo.InvariantCulture);
             ctx.Runtime.Audit.Write($"screenshot of {what} (statistics only, no image)");
-            ctx.Out.WriteLine($"{width}x{height} pixels of {what}{(scale < 1 ? $" at {scale:0.##}x" : "")}, no image sent: average color #{sumR / count:X2}{sumG / count:X2}{sumB / count:X2}; " +
+            ctx.Out.WriteLine($"{width}x{height} pixels of {what}{(scale < 1 ? $" at {scale:0.##}x" : "")} ({Method(fromScreen)}), no image sent: average color #{sumR / count:X2}{sumG / count:X2}{sumB / count:X2}; " +
                               $"{Share(black, count)}% near black, {Share(white, count)}% near white; the most common color, about #{((top >> 8) << 4) + 8:X2}{(((top >> 4) & 15) << 4) + 8:X2}{((top & 15) << 4) + 8:X2}, covers {Share(buckets[top], count)}%" +
                               (diffNote.Length > 0 ? "; " + diffNote : ""));
+            if (BlackCaveat(area, fromScreen, (double)black / count) is { } caveat) ctx.Out.WriteLine(caveat);
             return 0;
         }
 
@@ -934,8 +960,9 @@ internal static partial class UiTools
         {
             (_shotX, _shotY, _shotScale) = (area.Left, area.Top, scale); // click coordinates follow the agent's own screenshots only
             ctx.Runtime.Audit.Write($"screenshot of {what}");
-            ctx.Out.WriteLine($"{width}x{height} PNG of {what}" + (scale < 1 ? $" at {scale:0.##}x" : "") + "; click/drag take coordinates in this image");
+            ctx.Out.WriteLine($"{width}x{height} PNG of {what}" + (scale < 1 ? $" at {scale:0.##}x" : "") + $" ({Method(fromScreen)}); click/drag take coordinates in this image");
             if (diffNote.Length > 0) ctx.Out.WriteLine(diffNote);
+            if (BlackCaveat(area, fromScreen, NearBlack(pixels)) is { } caveat) ctx.Out.WriteLine(caveat);
             if (itself != null)
             {
                 // What is in front of it on the screen. A disabled window cannot be asked about (Windows skips
@@ -984,6 +1011,44 @@ internal static partial class UiTools
 
         await ctx.SendFile($"screenshot-{DateTime.Now:HHmmss}.png", file, false, true);
         return 0;
+    }
+
+    private static string Method(bool fromScreen) => fromScreen ? "a GDI copy of the screen" : "the window drew itself (PrintWindow)";
+
+    /// <summary>The share of pixels that are near black (each of R, G and B under 24).</summary>
+    private static double NearBlack(byte[] pixels)
+    {
+        long black = 0;
+        for (var i = 0; i + 2 < pixels.Length; i += 4)
+            if (pixels[i] < 24 && pixels[i + 1] < 24 && pixels[i + 2] < 24) black++;
+        return pixels.Length < 4 ? 0 : (double)black / (pixels.Length / 4);
+    }
+
+    /// <summary>
+    /// When a picture is mostly black, what on this PC can make a capture black although the person there would see
+    /// something: a full-screen window (a game can bypass the desktop composer, and a GDI copy then shows it black or
+    /// stale) or no monitor at all. Null when it is not mostly black or nothing like that applies.
+    /// </summary>
+    private static string? BlackCaveat(RECT area, bool fromScreen, double blackShare)
+    {
+        if (blackShare < 0.5) return null;
+        var reasons = new List<string>();
+        if (fromScreen)
+        {
+            var displays = DisplayInfo.GdiDisplays();
+            foreach (var w in EnumerateWindows())
+            {
+                if (FullScreenOn(w, displays) is not { } d) continue;
+                if (w.Rect.Right <= area.Left || w.Rect.Left >= area.Right || w.Rect.Bottom <= area.Top || w.Rect.Top >= area.Bottom) continue;
+                var shell = w.Hwnd == Win32.GetForegroundWindow() ? DisplayInfo.ForegroundState() : null;
+                reasons.Add($"\"{Format.Clip(w.Title, 50)}\" is full screen on display {d.Number}{(shell != null ? $" and Windows says {shell}" : "")}: a full-screen game can bypass the desktop composer, and a GDI copy then shows it black or stale");
+                break;
+            }
+        }
+
+        if (DisplayInfo.HeadlessNote(DisplayInfo.PresentMonitors()) != null) reasons.Add("this PC has no monitor connected, and what is drawn for no screen can differ from what a monitor would show");
+        if (reasons.Count == 0) return null;
+        return $"{Math.Round(blackShare * 100)}% of it is near black, which is not proof that the app draws black: {string.Join("; ", reasons)}. `display` says how the screen can be captured here.";
     }
 
     /// <summary>The last screenshot an agent took, for <c>--diff</c>: which area it was of, and its pixels.</summary>

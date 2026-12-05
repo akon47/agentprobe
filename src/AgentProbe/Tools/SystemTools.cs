@@ -166,25 +166,18 @@ internal static partial class SystemTools
         return list;
     }
 
-    private static unsafe List<string> Displays()
+    /// <summary>The displays, numbered as `screenshot --display N`, each with the monitor behind it and how it is connected.</summary>
+    private static List<string> Displays()
     {
-        var result = new List<string>();
-        var handle = GCHandle.Alloc(result);
-        Win32.EnumDisplayMonitors(0, 0, &DisplayProc, GCHandle.ToIntPtr(handle));
-        handle.Free();
-        return result;
-    }
-
-    [UnmanagedCallersOnly(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvStdcall)])]
-    private static unsafe int DisplayProc(nint monitor, nint hdc, RECT* rect, nint data)
-    {
-        var list = (List<string>)GCHandle.FromIntPtr(data).Target!;
-        var info = default(MONITORINFOEX);
-        info.cbSize = (uint)sizeof(MONITORINFOEX);
-        Win32.GetMonitorInfo(monitor, &info);
-        var scale = Win32.GetDpiForMonitor(monitor, 0, out var dpi, out _) == 0 ? dpi * 100 / 96 : 100;
-        list.Add($"{rect->Width}x{rect->Height}@{scale}%{((info.dwFlags & 1) != 0 ? " primary" : "")} at {rect->Left},{rect->Top}");
-        return 1;
+        var paths = DisplayInfo.ActivePaths(out _);
+        return DisplayInfo.GdiDisplays().Select(d =>
+        {
+            var p = paths.FirstOrDefault(x => x.GdiName.Equals(d.Name, StringComparison.OrdinalIgnoreCase));
+            var hz = p is { RefreshHz: > 0 } ? $" {Math.Round(p.RefreshHz).ToString(CultureInfo.InvariantCulture)}Hz" : "";
+            var monitor = p == null ? "" : p.NoMonitor ? $" (no monitor identified behind it: no EDID, {p.Connection})"
+                : $" ({(p.Monitor.Length > 0 ? p.Monitor : "monitor " + p.PnpId)} via {p.Connection})";
+            return $"{d.Rect.Width}x{d.Rect.Height}@{d.ScalePercent}%{hz}{(d.Primary ? " primary" : "")} at {d.Rect.Left},{d.Rect.Top}{monitor}";
+        }).ToList();
     }
 
     private static List<string> Networks()
@@ -248,7 +241,9 @@ internal static partial class SystemTools
 
         foreach (var (name, driver, date) in Gpus()) o.WriteLine($"gpu      {name}  driver {driver} ({date})");
         var displays = Displays();
-        o.WriteLine($"display  {string.Join("; ", displays)}");
+        var headless = DisplayInfo.HeadlessNote(DisplayInfo.PresentMonitors());
+        o.WriteLine($"display  {(displays.Count == 0 ? "none" : string.Join("; ", displays))}{(DisplayInfo.RemoteSession ? "  (Remote Desktop session: the client's displays)" : "")}" +
+                    (headless != null ? $"  ! {headless} (`display` says more)" : ""));
         foreach (var n in Networks()) o.WriteLine($"net      {n}");
         var runtimes = DotnetRuntimes();
         o.WriteLine("dotnet   " + (runtimes.Count == 0 ? "no .NET (Core) runtime installed" : string.Join("; ", runtimes.GroupBy(r => r.name).Select(g => $"{g.Key} {string.Join(",", LatestPerMajor(g.Select(r => r.version)))}"))));

@@ -57,6 +57,9 @@ internal sealed class Device
 
     public uint? MaxLinkWidth { get; set; }
 
+    /// <summary>False for a device Windows remembers but that is not plugged in or not found now (a "phantom").</summary>
+    public bool Present { get; set; } = true;
+
     public bool Started => (Status & 0x8) != 0; // DN_STARTED
 
     public bool HasProblem => (Status & 0x400) != 0 && Problem != 0; // DN_HAS_PROBLEM
@@ -76,7 +79,7 @@ internal static unsafe partial class DeviceTools
             """, DriversAsync) { Quiet = true },
         new("devices", "System", "Plug and Play devices: problem codes, driver, PCIe link speed, when they came and went",
             """
-            devices [--grep REGEX] [--class NAME] [--long] [--all]
+            devices [--grep REGEX] [--class NAME] [--long] [--all] [--history]
               Without options: the devices that have a problem (Device Manager's yellow mark), with its code
               explained, and how many devices are present.
               --grep   devices whose name, instance id, hardware id, class, driver or service matches (VEN_10EE, capture)
@@ -84,6 +87,9 @@ internal static unsafe partial class DeviceTools
                        do), the driver's INF, when it was installed, first installed, last arrived and last removed,
                        and its events in Kernel-PnP/Configuration
               --all    every present device, one line each
+              --history  also the devices Windows remembers that are NOT present now (unplugged, or not found at
+                       the last start), marked "not present" with when each last arrived and was removed: what
+                       was plugged in before (a monitor, a USB dongle, a capture card). With --grep or --class.
             """, DevicesAsync) { Quiet = true },
     ];
 
@@ -109,37 +115,54 @@ internal static unsafe partial class DeviceTools
     private const string Pci = "3ab22e31-8264-4b4e-9af5-a8d2d8e33e62";
 
     /// <summary>Every device that is present now.</summary>
-    public static List<Device> Present(out string? error)
+    public static List<Device> Present(out string? error) => Devices(false, out error);
+
+    /// <summary>
+    /// Every device that is present now and, with <paramref name="withGone"/>, also the ones Windows remembers that
+    /// are not present (<see cref="Device.Present"/> false). <paramref name="classGuid"/> ("{...}") keeps one class.
+    /// </summary>
+    public static List<Device> Devices(bool withGone, out string? error, string? classGuid = null)
     {
         error = null;
         var list = new List<Device>();
-        if (CM_Get_Device_ID_List_Size(out var length, null, 0x100) != 0 || length == 0) // CM_GETIDLIST_FILTER_PRESENT
+        var flags = (withGone ? 0u : 0x100u) | (classGuid != null ? 0x200u : 0u); // CM_GETIDLIST_FILTER_PRESENT, CM_GETIDLIST_FILTER_CLASS
+        char[] buffer;
+        fixed (char* filter = classGuid)
         {
-            error = "the device list could not be read";
-            return list;
-        }
-
-        var buffer = new char[length + 1024];
-        fixed (char* b = buffer)
-        {
-            var cr = CM_Get_Device_ID_List(null, b, (uint)buffer.Length, 0x100);
-            if (cr != 0)
+            if (CM_Get_Device_ID_List_Size(out var length, filter, flags) != 0 || (length == 0 && classGuid == null))
             {
-                error = $"the device list could not be read (CONFIGRET 0x{cr:X})";
+                error = "the device list could not be read";
                 return list;
+            }
+
+            buffer = new char[length + 1024];
+            fixed (char* b = buffer)
+            {
+                var cr = CM_Get_Device_ID_List(filter, b, (uint)buffer.Length, flags);
+                if (cr != 0)
+                {
+                    error = $"the device list could not be read (CONFIGRET 0x{cr:X})";
+                    return list;
+                }
             }
         }
 
         foreach (var id in new string(buffer).Split('\0', StringSplitOptions.RemoveEmptyEntries))
         {
             uint node;
+            var present = true;
             fixed (char* p = id)
             {
-                if (CM_Locate_DevNode(out node, p, 0) != 0) continue;
+                if (CM_Locate_DevNode(out node, p, 0) != 0)
+                {
+                    // Not present: Windows still knows it, and its properties can be read as a phantom.
+                    if (!withGone || CM_Locate_DevNode(out node, p, 1) != 0) continue; // CM_LOCATE_DEVNODE_PHANTOM
+                    present = false;
+                }
             }
 
-            var d = new Device { Id = id };
-            if (CM_Get_DevNode_Status(out var status, out var problem, node, 0) == 0)
+            var d = new Device { Id = id, Present = present };
+            if (present && CM_Get_DevNode_Status(out var status, out var problem, node, 0) == 0)
             {
                 d.Status = status;
                 d.Problem = problem;
@@ -259,7 +282,9 @@ internal static unsafe partial class DeviceTools
         return slower ? $"{now}, below the {max} the device can do" : $"{now}, the most the device can do";
     }
 
-    private static string State(Device d) => d.HasProblem ? $"PROBLEM {d.Problem}: {ProblemText(d.Problem)}" : d.Started ? "ok" : "not started";
+    private static string State(Device d) => !d.Present ? $"not present (last arrived {When(d.LastArrival)}, last removed {When(d.LastRemoval)})" : d.HasProblem ? $"PROBLEM {d.Problem}: {ProblemText(d.Problem)}" : d.Started ? "ok" : "not started";
+
+    internal static string When(DateTime? t) => t is { } v ? v.ToLocalTime().ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture) : "not recorded";
 
     private static string Day(DateTime? t) => t is { } v ? v.ToLocalTime().ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) : "?";
 
@@ -276,9 +301,13 @@ internal static unsafe partial class DeviceTools
 
     private static Task<int> DevicesAsync(ToolContext ctx, string[] args)
     {
-        var a = ArgParser.Parse(args, "long", "all");
-        var devices = Present(out var error);
+        var a = ArgParser.Parse(args, "long", "all", "history");
+        var history = a.Flag("history");
+        if (history && !a.Has("grep") && !a.Has("class"))
+            return Task.FromResult(ctx.Fail("devices --history: say which devices with --grep or --class (Windows remembers hundreds that are not present), e.g. devices --history --class Monitor"));
+        var known = Devices(history, out var error);
         if (error != null) return Task.FromResult(ctx.Fail("devices: " + error));
+        var devices = known.Where(d => d.Present).ToList();
         Regex? re = null;
         if (a.Get("grep") is { } grep)
         {
@@ -293,7 +322,7 @@ internal static unsafe partial class DeviceTools
         }
 
         var cls = a.Get("class");
-        var picked = devices.Where(d => cls == null || d.Class.Equals(cls, StringComparison.OrdinalIgnoreCase))
+        var picked = known.Where(d => cls == null || d.Class.Equals(cls, StringComparison.OrdinalIgnoreCase))
             .Where(d => re == null || re.IsMatch(d.Name) || re.IsMatch(d.Id) || re.IsMatch(d.Class) || re.IsMatch(d.Service) || re.IsMatch(d.DriverProvider) || d.HardwareIds.Any(h => re.IsMatch(h)))
             .ToList();
         var filtered = re != null || cls != null;
@@ -301,15 +330,17 @@ internal static unsafe partial class DeviceTools
 
         var o = ctx.Out;
         var problems = devices.Count(d => d.HasProblem);
-        o.WriteLine($"{devices.Count} devices present, {problems} with a problem" + (filtered ? $"; {picked.Count} match" : !a.Flag("all") && problems > 0 ? ":" : ""));
+        var gone = picked.Count(d => !d.Present);
+        o.WriteLine($"{devices.Count} devices present, {problems} with a problem" +
+                    (filtered ? $"; {picked.Count} match" + (history ? $" ({picked.Count - gone} present, {gone} not present)" : "") : !a.Flag("all") && problems > 0 ? ":" : ""));
         if (picked.Count == 0)
         {
-            if (filtered) o.WriteLine("no present device matches (a device that is unplugged or disabled in the firmware is not present)");
+            if (filtered) o.WriteLine(history ? "no device matches, present or remembered" : "no present device matches (a device that is unplugged or disabled in the firmware is not present; --history also searches the ones Windows remembers)");
             return Task.FromResult(0);
         }
 
         var max = a.GetInt("max", a.Flag("long") ? 10 : 60);
-        foreach (var d in picked.OrderBy(d => d.HasProblem ? 0 : 1).ThenBy(d => d.Class, StringComparer.OrdinalIgnoreCase).ThenBy(d => d.Name, StringComparer.OrdinalIgnoreCase).Take(max))
+        foreach (var d in picked.OrderBy(d => d.HasProblem ? 0 : d.Present ? 1 : 2).ThenByDescending(d => d.Present ? DateTime.MinValue : d.LastRemoval ?? d.LastArrival ?? DateTime.MinValue).ThenBy(d => d.Class, StringComparer.OrdinalIgnoreCase).ThenBy(d => d.Name, StringComparer.OrdinalIgnoreCase).Take(max))
         {
             if (a.Flag("long"))
             {
@@ -318,7 +349,7 @@ internal static unsafe partial class DeviceTools
             }
 
             var link = Link(d);
-            o.WriteLine($"{d.Name}  [{d.Class}]  {State(d)}  {DriverText(d)}" + (link != null ? $"  {link}" : ""));
+            o.WriteLine($"{d.Name}  [{d.Class}]  {State(d)}  {DriverText(d)}" + (link != null && d.Present ? $"  {link}" : ""));
             if (filtered || d.HasProblem) o.WriteLine($"  {d.Id}" + (d.Location.Length > 0 ? $"  at {d.Location}" : ""));
         }
 
@@ -333,7 +364,7 @@ internal static unsafe partial class DeviceTools
         if (d.HardwareIds.Length > 0) o.WriteLine($"  hardware  {Format.Clip(string.Join("; ", d.HardwareIds), 300)}");
         if (d.Location.Length > 0 || d.LocationPaths.Length > 0) o.WriteLine($"  location  {d.Location}{(d.LocationPaths.Length > 0 ? $"; paths {string.Join(", ", d.LocationPaths)}" : "")}");
         if (d.Parent.Length > 0) o.WriteLine($"  parent    {d.Parent}");
-        if (Link(d) is { } link) o.WriteLine($"  link      {link}");
+        if (d.Present && Link(d) is { } link) o.WriteLine($"  link      {link}");
         o.WriteLine($"  driver    {(d.Service.Length > 0 ? $"service {d.Service}, " : "")}{(d.DriverProvider.Length > 0 ? d.DriverProvider + " " : "")}{(d.DriverVersion.Length > 0 ? d.DriverVersion : "no driver installed")}" +
                     (d.DriverDate != null ? $" dated {Day(d.DriverDate)}" : "") + (d.DriverInf.Length > 0 ? $", {d.DriverInf}" : "") + (d.Manufacturer.Length > 0 ? $"; made by {d.Manufacturer}" : ""));
         o.WriteLine($"  dates     installed {Day(d.Installed)}, first installed {Day(d.FirstInstalled)}, last arrived {(d.LastArrival is { } la ? Format.Time(la) : "?")}, last removed {(d.LastRemoval is { } lr ? Format.Time(lr) : "never recorded")}");

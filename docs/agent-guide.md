@@ -59,7 +59,7 @@ This is the short guide. Topics to read when you need them are listed at the end
 | Nothing happens and nothing is logged (an exception the app swallows)? | `trace start <name> --exceptions` ... reproduce ... `trace` (every .NET exception thrown, caught or not) |
 | Did it crash? Why? | `crashes`, then `crashes --why [app]` (reads the dump: the exception, its thread and stack, the .NET exception); `events --level error`, `watch` (exit codes), `crashdumps on` before reproducing |
 | Did the PC itself crash, reset or lose power ("a blue screen sometimes")? | `crashes --system`, `boots`, `events --around unexpected --all-logs` (see `guide system`) |
-| Which driver, which device? Is the card there, at what PCIe link? Too hot? | `drivers`, `devices --grep <VEN_xxxx\|name> --long`, `sensors` |
+| Which driver, which device? Is the card there, at what PCIe link? Too hot? | `drivers`, `devices --grep <VEN_xxxx\|name> --long`, `sensors`; what WAS plugged in: `devices --history --grep <name>` |
 | What does the app log? | `read <file> --new` / `--grep` / `--between 12:02 12:05`, `follow <file> --grep ERROR` (new lines come with your next answers), `dbg` (OutputDebugString), `logs <job>` |
 | Which DLL version did it load, from where? | `modules <pid> --grep <name>` |
 | Which server, path or setting is it really using? | `proc <pid> --env --grep <name>`, `vmmap <pid> --strings 'https?://\S+'`, `net --name <app>` (with host names) |
@@ -76,6 +76,7 @@ This is the short guide. Topics to read when you need them are listed at the end
 | Does it work by touch? | `touch tap <x> <y>`, `touch dtap`, `touch hold`, `touch drag`, `ui tap <name>`, `ui dtap <name>` |
 | What does the screen show? Is a menu open? | `windows` first (cheap; an open menu is a `popup` line), `ui` for the controls; pixels only when you must judge how something looks: `screenshot --control <name>`, `--window <title> --scale 0.5`, `--diff` |
 | Is it black / is the video moving? | `screenshot --window <title> --stats` (numbers, no image), twice with `--diff --stats` |
+| Is a monitor connected? Why is the screen black or not captured? | `display` (the monitor behind each display, NO MONITOR, does capture get frames, full screen in front) |
 | Does it still look as it should? | `expect --looks-like baseline.png --window <title>` (one line; `--update` writes the baseline) |
 | What happened on the screen meanwhile (a dialog that flashed)? | `record start --window <title>` ... act ... `record stop` (a timeline; pictures only of the changes) |
 | Text that `ui` cannot read (a game, a video overlay)? | `screenshot --window <title> --text` (Windows' text recognition: a reading, not a fact) |
@@ -101,7 +102,9 @@ agentprobe kill app
   quotes; when it needs both kinds of quotes, save it as a file and send it with `exec -f`.
 - Start a GUI app with `start --exe`, not as a command. stdin is closed: pass `-Force`/`-Confirm:$false`/`/quiet`.
 - The default folder is the session workspace: `agentprobe push .\bin\Release build` puts a folder there. It is
-  deleted at `end`. Rights are those of whoever started agentprobe on the target; you cannot elevate remotely.
+  deleted at `end`. One file pushed to a name without an extension goes into a folder of that name
+  (`push .\pub\Probe.exe probe` gives `probe\Probe.exe`); the answer says where it went. Rights are those of
+  whoever started agentprobe on the target; you cannot elevate remotely.
 
 ## A test as one command
 
@@ -215,6 +218,16 @@ A screenshot is not always what the person at the PC sees. A window can keep its
 names every such window in the area it captured and says whether it came out black or was left out. `ui` reads
 those windows all the same. agentprobe's own "remote control" banner on the target is left out of screenshots too.
 
+The answer says how the picture was made: "a GDI copy of the screen", or "the window drew itself (PrintWindow)".
+A full-screen game can bypass the desktop composer, and a GDI copy then shows it black or stale: `windows` marks
+such a window `fullscreen` (`exclusive` when Windows reports exclusive Direct3D full screen), and a mostly black
+picture says when a full-screen window or a missing monitor may be the reason. A black picture is then not proof
+that the app draws black. `display` answers the questions behind it in one command: which monitor is behind each
+display and how it is connected, NO MONITOR when there is none at all (a headless PC with a simulated display), the
+monitors Windows remembers that are not connected now (a dummy plug, a capture dongle), whether desktop duplication,
+which screen sharing and recording tools use, gets frames ("opens but gave NO FRAME" is typical of a PC without a
+monitor), and whether the window in front is full screen.
+
 <!-- topic: exec | running commands, scripts and apps on the target: quoting, jobs, swapping a build, what goes wrong -->
 ## Running things, in detail
 
@@ -300,6 +313,7 @@ agentprobe boots --since 60d --logs 'C:\App\Logs'   # each start: how long it ra
 agentprobe events --around unexpected --since 60d --all-logs   # every log, just before each unexpected end
 agentprobe drivers                          # kernel drivers that are not from Microsoft: version, company, dates
 agentprobe devices --grep VEN_10EE --long   # that card: problem code, location, PCIe link, arrivals and removals, PnP events
+agentprobe devices --history --class Monitor   # also what is NOT plugged in now: when each last arrived and was removed
 agentprobe sensors                          # disk temperatures, thermal zones, throttling, power
 agentprobe crashdumps --no-autoreboot       # (elevated target) a bugcheck stays on the screen instead of restarting
 ```
@@ -321,6 +335,10 @@ agentprobe crashdumps --no-autoreboot       # (elevated target) a bugcheck stays
 - `drivers` lists drivers that run as a service of their own; one loaded only as a dependency of another is not
   listed. MODIFIED is the file's date, INF DATE the driver date Device Manager shows. `devices` without options
   lists only devices with a problem; a device that is unplugged or switched off in the firmware is not present.
+  `--history` (with `--grep` or `--class`) adds the devices Windows remembers that are not present, marked "not
+  present" with when each last arrived and was removed: the monitor or dongle that was there last week.
+- `crashes` gives a HANG with its pid, how long the process had run, and the hang type Windows recorded
+  ("Cross-process": it was waiting for another process). The event does not record who closed the app.
 - `sensors` reads what Windows can read without a vendor driver. An ACPI thermal zone is a firmware value and often
   not the CPU's temperature; voltages and fan speeds are not readable, and the answer says so.
 - Event messages come in English where Windows has the English text (Event Viewer may show the PC's language);

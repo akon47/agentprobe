@@ -21,6 +21,9 @@ internal static partial class FileTools
             push <local-path> [remote-path]
               A folder is sent zipped and unpacked. A relative remote path lands in the session workspace
               (the default folder of `exec`), which is deleted when the session ends.
+              A file goes INTO remote-path, under its own name, when remote-path is an existing folder, ends
+              in \, or has no extension while the file has one (push .\pub\Probe.exe probe -> probe\Probe.exe);
+              otherwise remote-path is the file's new name. The answer says where it went.
             """, (ctx, _) => Task.FromResult(ctx.Fail("push runs from the developer PC: agentprobe push <local> [remote]"))),
         new("pull", "Files", "Copy a file or folder from the target to the developer PC",
             """

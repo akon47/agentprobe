@@ -621,6 +621,49 @@ Start-Sleep 600
         Check 'devices --long: the PCIe link is the one Windows reports' ($r.Out -match "(?m)^\s+link\s+PCIe Gen$($link.Speed) x$($link.Width),") "$($link.Id) Gen$($link.Speed) x$($link.Width): $($r.Out)"
     }
 
+    # Devices Windows remembers but that are not plugged in now: as many as Get-PnpDevice counts in the class with the most.
+    $allPnp = @(Get-PnpDevice)
+    $goneClass = $allPnp | Where-Object { -not $_.Present -and $_.Class } | Group-Object Class | Sort-Object Count -Descending | Select-Object -First 1
+    if ($goneClass) {
+        $r = AP -t local devices --history --class $goneClass.Name --max 1000
+        $inClass = @($allPnp | Where-Object Class -eq $goneClass.Name)
+        Check "devices --history: present and not present devices of class $($goneClass.Name) as Get-PnpDevice counts them" ($r.Out -match '; (\d+) match \((\d+) present, (\d+) not present\)' -and [int]$Matches[3] -eq $goneClass.Count -and [int]$Matches[2] -eq @($inClass | Where-Object Present).Count) "Windows: $(@($inClass | Where-Object Present).Count) present, $($goneClass.Count) not / $(($r.Out -split "`n")[0])"
+        Check 'devices --history: a device that is not present says so, with when it last arrived and was removed' ($r.Out -match '(?m)\snot present \(last arrived [^,]+, last removed [^)]+\)') ($r.Out -split "`n" | Select-Object -First 3)
+    } else { Write-Host '  skipped: Windows remembers no device that is not present' -ForegroundColor Yellow }
+    $r = AP -t local devices --history
+    Check 'devices --history without --grep or --class asks which devices (exit 2)' ($r.Code -eq 2 -and $r.Out -match '--class') $r.Out
+
+    # Displays and monitors: what sys and display say against Windows' own lists.
+    Add-Type -AssemblyName System.Windows.Forms
+    $screens = @([System.Windows.Forms.Screen]::AllScreens)
+    $presentMonitors = @(Get-PnpDevice -Class Monitor -PresentOnly -ErrorAction SilentlyContinue)
+    $goneMonitors = @(Get-PnpDevice -Class Monitor -ErrorAction SilentlyContinue | Where-Object { -not $_.Present })
+    $edidNames = @(Get-CimInstance -Namespace root\wmi WmiMonitorID -ErrorAction SilentlyContinue | Where-Object Active | ForEach-Object { -join ($_.UserFriendlyName | Where-Object { $_ -ne 0 } | ForEach-Object { [char]$_ }) } | Where-Object { $_ })
+    $r = AP -t local display
+    Check 'display: one block per display Windows has, with its size and place' ($r.Code -eq 0 -and @($r.Out -split "`n" | Where-Object { $_ -match '^display \d+  ' }).Count -eq $screens.Count -and @($screens | Where-Object { $r.Out -notmatch "(?m)^display \d+  $([regex]::Escape($_.DeviceName))  $($_.Bounds.Width)x$($_.Bounds.Height) at $($_.Bounds.X),$($_.Bounds.Y)" }).Count -eq 0) $r.Out
+    Check 'display: as many monitors present, and as many remembered but not connected, as Device Manager lists' ($r.Out -match "(?m)^monitors  $($presentMonitors.Count) present in Device Manager; " -and $(if ($goneMonitors.Count -eq 0) { $r.Out -match 'no other monitor remembered' } else { $r.Out -match 'remembered but NOT connected now: ' })) ($r.Out -split "`n" | Where-Object { $_ -match '^monitors' })
+    $sys = (AP -t local sys).Out
+    $displayLine = ($sys -split "`n" | Where-Object { $_ -match '^display ' }) -join ' '
+    Check 'sys and display: every monitor name in the EDIDs Windows read is on the display line' (@($edidNames | Where-Object { -not $displayLine.Contains($_) -or -not $r.Out.Contains($_) }).Count -eq 0) "EDID: $($edidNames -join ', ') / $displayLine"
+    if ($presentMonitors.Count -gt 0) {
+        Check 'sys: no NO MONITOR while a monitor is present' ($displayLine -notmatch 'NO MONITOR' -and $r.Out -notmatch 'NO MONITOR') $displayLine
+        if (-not [System.Windows.Forms.SystemInformation]::TerminalServerSession) {
+            Check 'display: desktop duplication gives frames on every display of a PC with a monitor' (@($r.Out -split "`n" | Where-Object { $_ -match '^\s+capture\s+desktop duplication works: first frame after \d+ ms' }).Count -eq $screens.Count) ($r.Out -split "`n" | Where-Object { $_ -match 'capture' })
+        }
+    } else {
+        Check 'sys and display: NO MONITOR when no monitor device is present' ($displayLine -match 'NO MONITOR' -and $r.Out -match '(?m)^! NO MONITOR') $displayLine
+    }
+
+    # A hang Windows recorded: its pid, how long it had run and its hang type are the event's.
+    $hang = Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'Application Hang'; Id = 1002 } -MaxEvents 1 -ErrorAction SilentlyContinue
+    if ($hang -and $hang.TimeCreated -gt (Get-Date).AddDays(-60)) {
+        $hx = [xml]$hang.ToXml(); $hd = @{}; foreach ($d in $hx.Event.EventData.Data) { $hd[$d.Name] = $d.'#text' }
+        $hangPid = [Convert]::ToInt32(($hd['ProcessId'] -replace '^0x', ''), 16)
+        $r = AP -t local crashes --since '60d' --max 200 $hd['AppName']
+        $line = [string](($r.Out -split "`n" | Where-Object { $_ -match "^$([regex]::Escape($hang.TimeCreated.ToString('MM-dd HH:mm:ss'))) HANG " }) | Select-Object -First 1)
+        Check 'crashes: a HANG has the pid and hang type of its event, and how long the process had run' ($line -match "\(pid $hangPid; it had run [^;]+; hang type $([regex]::Escape($hd['HangType']))") "$($hd['HangType']) pid $hangPid / $line"
+    } else { Write-Host '  skipped: no application hang recorded in the last 60 days' -ForegroundColor Yellow }
+
     $r = AP -t local sensors
     Check 'sensors: answers, and says what it cannot read' ($r.Code -eq 0 -and $r.Out -match '(?m)^not readable here: voltages') $r.Out
     foreach ($z in @(Get-CimInstance Win32_PerfFormattedData_Counters_ThermalZoneInformation -ErrorAction SilentlyContinue) | Select-Object -First 2) {
@@ -1314,6 +1357,25 @@ Add-Type -ReferencedAssemblies System.Windows.Forms, System.Drawing 'namespace A
     $sr = AP -t local screenshot --window 'AP Verify Window' --diff -o $none
     Check 'screenshot --diff needs a session (the picture before is kept on the target): -t local says so' ($sr.Code -eq 2 -and $sr.Out -match 'keeps state between calls' -and -not (Test-Path $none)) "$($sr.Code) $($sr.Out)"
 
+    # A window that covers its display without a frame: `windows` says fullscreen, and a black picture of it says
+    # that black is not proof (a full-screen game can bypass the composer, and the GDI copy then shows black).
+    if (-not $SkipInput) {
+        $fullScript = Join-Path $work 'fullscreen.ps1'
+        Set-Content $fullScript -Encoding UTF8 -Value 'Add-Type -AssemblyName System.Windows.Forms; $f = New-Object Windows.Forms.Form; $f.Text = "AP Verify Full"; $f.FormBorderStyle = "None"; $f.StartPosition = "Manual"; $f.Bounds = [Windows.Forms.Screen]::PrimaryScreen.Bounds; $f.BackColor = "Black"; $f.TopMost = $true; $f.ShowInTaskbar = $false; $t = New-Object Windows.Forms.Timer; $t.Interval = 20000; $t.Add_Tick({ $f.Close() }); $t.Start(); [Windows.Forms.Application]::Run($f)'
+        $full = Start-Process powershell -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $fullScript -PassThru
+        $script:extra += $full
+        if ((AP -t local wait --window 'AP Verify Full' --timeout 15s).Code -eq 0) {
+            Start-Sleep -Milliseconds 500
+            $w = (AP -t local windows 'AP Verify').Out
+            Check 'windows marks a frameless window that covers its display as fullscreen, and not a framed one' ($w -match '(?m)\sfullscreen(:1)?(\s+exclusive)?\s+AP Verify Full\s*$' -and $w -notmatch '(?m)fullscreen.*AP Verify Window\s*$' -and $w -match '(?m)^fullscreen = ') $w
+            $sr = AP -t local screenshot --display 1 --stats --scale 0.25
+            Check 'screenshot --stats of a black full-screen window: says how it was taken and that black is not proof' ($sr.Code -eq 0 -and $sr.Out -match '\(a GDI copy of the screen\), no image sent' -and $sr.Out -match '"AP Verify Full" is full screen on display 1' -and $sr.Out -match 'not proof that the app draws black') $sr.Out
+            $dr = AP -t local display
+            if ($dr.Out -match '(?m)^front\s+"AP Verify Full"') { Check 'display: the full-screen window in front is called full screen' ($dr.Out -match '(?m)^front\s+"AP Verify Full" .*: FULL SCREEN on display 1') ($dr.Out -split "`n" | Where-Object { $_ -match '^front' }) }
+        } else { Check 'the full-screen window appeared' $false '' }
+        Stop-Process -Id $full.Id -ErrorAction SilentlyContinue
+    }
+
     # The guide: a short core that stays in an agent's context, and topics that are read when needed.
     $core = AP guide; $all = AP guide all; $topic = AP guide ui
     Check 'guide: the core is short and lists the topics; a topic is that part; all is everything' ($core.Code -eq 0 -and $core.Out.Length -lt ($all.Out.Length / 2) -and $core.Out -match '(?m)^\s+guide ui\s' -and $topic.Out -match '^## Driving the UI' -and $all.Out.Contains($topic.Out.Trim()) -and ($core.Out + $all.Out) -notmatch '<!-- topic') "core $($core.Out.Length) characters, all $($all.Out.Length)"
@@ -1496,6 +1558,13 @@ Add-Type -ReferencedAssemblies System.Windows.Forms, System.Drawing 'namespace A
                 $more = Join-Path $work 'more'; New-Item -ItemType Directory $more | Out-Null; 'b' | Set-Content "$more\b.txt"
                 $p2 = AP -t verify push $more 'treecopy'
                 Check 'folder push says how many files were sent, and separately what a merged folder now holds' ($p1.Out -match '\(2 files, ' -and $p2.Out -match '\(1 file sent, .*merged into the existing folder, which now holds 3 files\)') "$($p1.Out) / $($p2.Out)"
+                # One file pushed to a name without an extension: read as a folder (as `push .\bin\Release build` is), not a file that nothing runs.
+                $p3 = AP -t verify push $bin 'noext'
+                $p3Where = (AP -t verify exec 'if (Test-Path -PathType Leaf noext\random.bin) { "in folder" } elseif (Test-Path -PathType Leaf noext) { "as file" } else { "missing" }').Out.Trim()
+                Check 'push of a file to a name without an extension puts it into that folder under its own name, and says so' ($p3.Code -eq 0 -and $p3Where -eq 'in folder' -and $p3.Out -match 'pushed file -> .*\\noext\\random\.bin .*"noext" has no extension, so it was taken as a folder') "$p3Where / $($p3.Out)"
+                [void](AP -t verify exec 'Set-Content -NoNewline -Path plainname -Value old')
+                $p4 = AP -t verify push $bin 'plainname'
+                Check 'push onto an existing file without an extension still replaces that file' ($p4.Code -eq 0 -and (AP -t verify exec '(Get-Item plainname).Length').Out.Trim() -eq "$($rnd.Length)") $p4.Out
 
                 # A script sent with -f is run as a file: its param block works and what follows the file name reaches it.
                 $ps = Join-Path $work 'params.ps1'

@@ -385,12 +385,26 @@ internal sealed class TargetSession(SecureChannel channel, TargetRuntime runtime
                     return (true, $"pushed folder -> {_dest} ({files} sent, {Format.Bytes(_bytes)} zipped; merged into the existing folder, which now holds {total} files)");
                 }
 
-                // Pushing a file onto an existing folder (or a path ending in a slash) drops it inside.
+                // Pushing a file onto an existing folder, or a path ending in a slash, drops it inside under its own
+                // name. So does a name without an extension for a file that has one (`push .\pub\Probe.exe probe`):
+                // read like the folder in `push .\bin\Release build`, it would otherwise make a file "probe" that
+                // nothing runs or opens. A file that already has that name is replaced as before.
                 var dest = _dest;
-                if (Directory.Exists(dest) && _fileName != null) dest = Path.Combine(dest, _fileName);
+                var why = "";
+                var endsInSlash = dest.EndsWith('\\') || dest.EndsWith('/');
+                if (_fileName != null && (Directory.Exists(dest) || endsInSlash))
+                {
+                    dest = Path.Combine(dest, _fileName);
+                }
+                else if (_fileName != null && Path.HasExtension(_fileName) && !Path.HasExtension(dest) && !File.Exists(dest))
+                {
+                    dest = Path.Combine(dest, _fileName);
+                    why = $"; \"{Path.GetFileName(_dest)}\" has no extension, so it was taken as a folder";
+                }
+
                 Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
                 File.Move(_temp, dest, overwrite: true);
-                return (true, $"pushed -> {dest} ({Format.Bytes(_bytes)})");
+                return (true, $"pushed file -> {dest} ({Format.Bytes(_bytes)}{why})");
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException)
             {

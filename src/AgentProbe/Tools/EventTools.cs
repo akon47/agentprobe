@@ -609,7 +609,25 @@ internal static partial class EventTools
         }
         else if (e.Provider == "Application Hang" && e.Id == 1002)
         {
-            line = $"HANG  {e.Field("AppName", 0)} {e.Field("AppVersion", 1)} stopped responding and was closed";
+            // What the event holds beyond the name: the pid, when the process had started (a hang at start-up or
+            // after hours), and how Windows classified the hang. Who closed it is not recorded.
+            var facts = new List<string> { "pid " + Pid(e.Field("ProcessId", 2)) };
+            var start = e.Field("StartTime", 3)?.Trim() ?? "";
+            if (start.StartsWith("0x", StringComparison.OrdinalIgnoreCase)) start = start[2..];
+            if (long.TryParse(start, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var ft) && ft > 0 && DateTime.FromFileTimeUtc(ft) is var started && started <= e.TimeUtc)
+                facts.Add($"it had run {Format.Duration(e.TimeUtc - started)}");
+            var type = e.Field("HangType", 9)?.Trim();
+            if (!string.IsNullOrEmpty(type))
+            {
+                facts.Add("hang type " + type switch
+                {
+                    "Cross-process" => "Cross-process (it was waiting for another process)",
+                    "Unknown" => "Unknown (Windows did not classify it)",
+                    _ => type,
+                });
+            }
+
+            line = $"HANG  {e.Field("AppName", 0)} {e.Field("AppVersion", 1)} stopped responding and was closed ({string.Join("; ", facts)})";
         }
         else if (e.Provider == ".NET Runtime" && e.Id == 1026)
         {

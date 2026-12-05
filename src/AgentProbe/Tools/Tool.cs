@@ -66,6 +66,7 @@ internal static class ToolRegistry
         .. AccessTraceTools.Tools,
         .. TraceTools.Tools,
         .. UiTools.Tools,
+        .. DisplayTools.Tools,
         .. UiaTools.Tools,
         .. RecordTools.Tools,
         .. WatchTools.Tools,
