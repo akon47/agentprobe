@@ -60,6 +60,16 @@ internal sealed unsafe partial class AccessTracer : IDisposable
     /// <summary>The stack of the first throw of each (process, exception text), as instruction pointers, top first.</summary>
     private readonly ConcurrentDictionary<(string process, string what), (int pid, ulong[] stack, bool fromRuntime, DateTime at)> _throwStacks = new();
 
+    /// <summary>
+    /// When the first exception of each watched process was seen. A .NET runtime takes the trace a moment after it
+    /// is started (seconds, in a big app): exceptions it threw before that are not seen, and this says from when on
+    /// they are.
+    /// </summary>
+    public readonly ConcurrentDictionary<int, DateTime> FirstException = new();
+
+    /// <summary>The processes running now that this trace watches.</summary>
+    public List<(int pid, string name)> WatchedRunning() => ProcessSnapshot.Take().Where(p => p.Pid > 4 && Watched(p.Pid)).Select(p => (p.Pid, p.Name)).ToList();
+
     /// <summary>A thread's last ExceptionThrown, waiting for the runtime's own stack walk (ClrStackWalk) that follows it.</summary>
     private readonly ConcurrentDictionary<int, (string process, string what, int pid)> _awaitingWalk = new();
 
@@ -233,6 +243,7 @@ internal sealed unsafe partial class AccessTracer : IDisposable
         *(uint*)(props + 52) = 16;          // MinimumBuffers
         *(uint*)(props + 56) = 128;         // MaximumBuffers
         *(uint*)(props + 64) = 0x00000100;  // LogFileMode: EVENT_TRACE_REAL_TIME_MODE
+        *(uint*)(props + 68) = 1;           // FlushTimer: what has come is delivered every second, also from a quiet session
         *(uint*)(props + 116) = 120;        // LoggerNameOffset
     }
 
@@ -291,6 +302,7 @@ internal sealed unsafe partial class AccessTracer : IDisposable
                 {
                     _names[started] = Path.GetFileName(image);
                     _processes.TryRemove(started, out _); // the pid may have belonged to another program before
+                    FirstException.TryRemove(started, out _);
                 }
             }
 
@@ -330,6 +342,7 @@ internal sealed unsafe partial class AccessTracer : IDisposable
             }
 
             if (id != 80 || !Watched(pid)) return;
+            FirstException.TryAdd(pid, EventTime(record)); // when it was thrown, not when the event came (they come a second or so later)
             var type = Text(record, "ExceptionType");
             var message = Text(record, "ExceptionMessage").ReplaceLineEndings(" ");
             Stat(".net exception thrown");
@@ -430,7 +443,14 @@ internal sealed unsafe partial class AccessTracer : IDisposable
         if (key.Length > 0) Count(pid, kind, RegistryPath(key), regStatus);
     }
 
-    /// <summary>The stack Windows recorded with an event (EVENT_HEADER_EXT_TYPE_STACK_TRACE64), top first; null when there is none.</summary>
+    /// <summary>When the event was written: EVENT_HEADER.TimeStamp, which ProcessTrace gives as a FILETIME.</summary>
+    private static DateTime EventTime(byte* record)
+    {
+        var stamp = *(long*)(record + 16);
+        return stamp > 0 ? DateTime.FromFileTimeUtc(stamp) : DateTime.UtcNow;
+    }
+
+        /// <summary>The stack Windows recorded with an event (EVENT_HEADER_EXT_TYPE_STACK_TRACE64), top first; null when there is none.</summary>
     private static ulong[]? EventStack(byte* record)
     {
         var count = *(ushort*)(record + 84);
@@ -671,8 +691,22 @@ internal sealed unsafe partial class AccessTracer : IDisposable
 
         var all = _failures.Select(kv => (kv.Key.process, kv.Key.kind, kv.Key.path, kv.Key.status, count: kv.Value)).ToList();
         var sb = new StringBuilder();
-        sb.Append($"tracing {Description} for {Format.Duration(DateTime.UtcNow - StartedUtc)}: {Events} events seen, {all.Sum(f => f.count)} failures in {all.Count} distinct places\n");
+        var age = DateTime.UtcNow - StartedUtc;
+        sb.Append($"tracing {Description} for {Format.Duration(age)}: {Events} events seen, {all.Sum(f => f.count)} failures in {all.Count} distinct places" +
+                  (age < TimeSpan.FromSeconds(5) ? " (events come about a second after they happen: the last second may be missing)" : "") + "\n");
         if (NotTraced.Length > 0) sb.Append($"NOT traced: {NotTraced}. Failures of those kinds are missing from this report, not absent.\n");
+        // From when on each watched process's exceptions were seen: one thrown before its runtime took the trace is not.
+        if (Exceptions && !Refused.ContainsKey(".NET exceptions") && _filter.Count > 0)
+        {
+            var watched = WatchedRunning();
+            var parts = watched.Take(6).Select(p => FirstException.TryGetValue(p.pid, out var first)
+                ? $"{p.name} ({p.pid}) thrown {Format.Duration(first - StartedUtc)} after the start"
+                : $"{p.name} ({p.pid}) none yet (it threw none, or its runtime has not taken the trace yet)").ToList();
+            if (parts.Count > 0)
+                sb.Append("first .NET exception seen: " + string.Join("; ", parts) + (watched.Count > 6 ? $"; and {watched.Count - 6} more processes" : "") +
+                          " (an exception thrown earlier may not have been seen: a runtime takes the trace a moment after the start)\n");
+        }
+
         var lost = QueryLost();
         var lostNote = lost > 0 ? $"[{lost} events/buffers were dropped under load, so accesses may be missing from this report]\n" : "";
         if (all.Count == 0)
@@ -869,7 +903,7 @@ internal static class AccessTraceTools
             """, TraceAsync),
     ];
 
-    private static Task<int> TraceAsync(ToolContext ctx, string[] args)
+    private static async Task<int> TraceAsync(ToolContext ctx, string[] args)
     {
         var a = ArgParser.Parse(args, "files", "registry", "network", "exceptions", "stacks", "debug");
         var sub = a.Positionals.Count > 0 ? a.Positionals[0].ToLowerInvariant() : "report";
@@ -881,43 +915,56 @@ internal static class AccessTraceTools
             {
                 tracer?.Dispose();
                 var everything = !a.Flag("files") && !a.Flag("registry") && !a.Flag("network") && !a.Flag("exceptions");
-                if (a.Flag("stacks") && !(everything || a.Flag("exceptions"))) return Task.FromResult(ctx.Fail("trace: --stacks is about .NET exceptions: it goes with --exceptions (or with tracing everything)."));
+                if (a.Flag("stacks") && !(everything || a.Flag("exceptions"))) return ctx.Fail("trace: --stacks is about .NET exceptions: it goes with --exceptions (or with tracing everything).");
                 tracer = new AccessTracer(a.Positionals.Skip(1).ToList(), everything || a.Flag("files"), everything || a.Flag("registry"), everything || a.Flag("network"), everything || a.Flag("exceptions"), a.Flag("stacks"));
                 var error = tracer.Start();
                 if (error != null)
                 {
                     ctx.Runtime.Tracer = null;
-                    return Task.FromResult(ctx.Fail("trace: " + error));
+                    return ctx.Fail("trace: " + error);
                 }
 
                 ctx.Runtime.Tracer = tracer;
                 ctx.Runtime.Audit.Write("access trace started: " + tracer.Description);
+
+                // A .NET runtime takes the trace a moment after it is started (in the field: seconds, for a big app
+                // with --stacks); exceptions thrown before that are not seen, and a runtime does not say when it has
+                // taken it. The answer comes after a moment of its own, says so, and the report says from when on
+                // each watched process's exceptions were seen.
+                var ready = "";
+                if (tracer.Exceptions && !tracer.Refused.ContainsKey(".NET exceptions"))
+                {
+                    await Task.Delay(1000, ctx.Ct);
+                    ready = "\n.NET exceptions: a runtime takes the trace a moment after this, and one thrown before is not seen; for the processes named here, `trace` says when the first exception of each was thrown. " +
+                            "Events come about a second after they happen: give `trace` that second after reproducing.";
+                }
+
                 ctx.Out.WriteLine($"tracing what fails ({tracer.Traced}) for {tracer.Description}. Reproduce the problem, then run `agentprobe trace`." +
-                                  (tracer.NotTraced.Length > 0 ? $"\nNOT traced: {tracer.NotTraced}." : ""));
-                return Task.FromResult(0);
+                                  (tracer.NotTraced.Length > 0 ? $"\nNOT traced: {tracer.NotTraced}." : "") + ready);
+                return 0;
             }
 
             case "stop":
-                if (tracer == null) return Task.FromResult(ctx.Fail("trace: not running."));
+                if (tracer == null) return ctx.Fail("trace: not running.");
                 tracer.Dispose();
                 ctx.Out.Write(tracer.Report(a.Get("grep"), a.Get("status"), max, ctx.Err));
                 ctx.Out.WriteLine("trace stopped");
                 ctx.Runtime.Tracer = null;
-                return Task.FromResult(0);
+                return 0;
 
             case "report" or "status":
-                if (tracer == null) return Task.FromResult(ctx.Fail("trace: not running. Start it with: trace start <process>"));
+                if (tracer == null) return ctx.Fail("trace: not running. Start it with: trace start <process>");
                 if (a.Flag("debug"))
                 {
                     foreach (var kv in tracer.Stats.OrderByDescending(kv => kv.Value).Take(40)) ctx.Out.WriteLine($"{kv.Value,8}  {kv.Key}");
-                    return Task.FromResult(0);
+                    return 0;
                 }
 
                 ctx.Out.Write(tracer.Report(a.Get("grep"), a.Get("status"), max, ctx.Err));
-                return Task.FromResult(0);
+                return 0;
 
             default:
-                return Task.FromResult(ctx.Fail($"trace: unknown subcommand '{sub}'. Use start, stop, or nothing for a report."));
+                return ctx.Fail($"trace: unknown subcommand '{sub}'. Use start, stop, or nothing for a report.");
         }
     }
 }

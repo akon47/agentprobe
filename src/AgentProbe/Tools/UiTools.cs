@@ -119,9 +119,14 @@ internal static partial class UiTools
         new("drag", "Desktop", "Drag from one position to another", "drag <x1> <y1> <x2> <y2> [--screen] [--no-watch]", DragAsync),
         new("scroll", "Desktop", "Turn the mouse wheel", "scroll <notches> [x y] [--screen] [--no-watch]     positive = up, negative = down", ScrollAsync),
         new("type", "Desktop", "Type text into the focused window",
-            "type <text>     Types exactly what you give it (backslashes included, words that look like options too). For Enter or Tab use: key enter / key tab", TypeAsync),
+            """
+            type <text> [--no-watch]
+            type [--no-watch] -- <text>   everything after -- is typed, words like --no-watch, -t or -o too
+              Types exactly what you give it (backslashes included), apart from --no-watch, which leaves out the
+              look at what changed, and agentprobe's own -t/-o/--full before a --. For Enter or Tab use: key enter / key tab
+            """, TypeAsync),
         new("key", "Desktop", "Press a key or shortcut",
-            "key <combo> [more combos...]     e.g. key ctrl+s   key alt+f4   key win+r   key enter   key ctrl+shift+esc", KeyAsync),
+            "key <combo> [more combos...] [--no-watch]     e.g. key ctrl+s   key alt+f4   key win+r   key enter   key ctrl+shift+esc", KeyAsync),
         new("focus", "Desktop", "Bring a window to the foreground", "focus <TITLE|HWND>", FocusAsync),
     ];
 
@@ -1531,10 +1536,16 @@ internal static partial class UiTools
     private static async Task<int> TypeAsync(ToolContext ctx, string[] args)
     {
         // Literal text only: a path like C:\temp\new.txt must arrive as typed, not as "C:<Tab>emp<Enter>ew.txt".
-        var text = string.Join(' ', args);
+        // --no-watch, as for every action, is not text (it was typed into a file name once); after a leading --
+        // everything is text.
+        var dashes = Array.IndexOf(args, "--");
+        var before = dashes < 0 ? args : args[..dashes];
+        var noWatch = before.Contains("--no-watch");
+        string[] words = [.. before.Where(x => x != "--no-watch"), .. dashes < 0 ? [] : args[(dashes + 1)..]];
+        var text = string.Join(' ', words);
         if (text.Length == 0) return ctx.Fail("type: no text.");
         if (KeyboardOnOwnWindow() is { } own) return ctx.Fail("type: " + own);
-        var watch = await WatchAsync(false, Win32.GetForegroundWindow());
+        var watch = await WatchAsync(noWatch, Win32.GetForegroundWindow());
         var typed = 0;
         foreach (var ch in text)
         {

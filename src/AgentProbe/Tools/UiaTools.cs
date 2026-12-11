@@ -68,9 +68,10 @@ internal static unsafe partial class UiaTools
               by name; take a screenshot only when you need to judge how something looks.
               ui click uses the control's own action where it has one (it works even when the control is
               covered or scrolled away) and the mouse otherwise; --mouse makes it the mouse in any case. A button
-              that can only be toggled (a WPF ToggleButton) is clicked with the mouse: its own action would flip
-              its state without the app's click handler running (when the mouse cannot reach it, it is toggled
-              and the answer says so). After toggling, the answer gives the new state.
+              that can only be toggled (a WPF ToggleButton) and a radio button are clicked with the mouse: their
+              own action would set them without the app's click handler or command running (when the mouse
+              cannot reach one, its own action is used and the answer says so). After toggling, the answer
+              gives the new state.
               ui set puts the text into the edit field of a combo box when the name is the combo box's, reads
               the value back, and fails when the control still reads as before; --nth counts the edit fields,
               combo boxes, documents and spinners of that name when there are any. An action that finds no such
@@ -963,6 +964,7 @@ internal static unsafe partial class UiaTools
                 var why = _mouseOnly ? "--mouse" : "the control has no action of its own that worked";
                 var hadInvoke = false;
                 var toggleOnly = false; // a button whose only action is "toggle": the mouse is tried first
+                var selectOnly = false; // a radio button: its "select" sets it without the app's click handler; the mouse first
 
                 // Toggle, and say which way it went ("toggled" alone does not).
                 (int, string)? Toggle(string note)
@@ -981,6 +983,23 @@ internal static unsafe partial class UiaTools
 
                     var state = StateProperty(node.Element, 30086) switch { 0 => ": now unchecked", 1 => ": now checked", 2 => ": now indeterminate", _ => "" };
                     return (0, $"toggled {label}{state}{note}");
+                }
+
+                (int, string)? Select(string note)
+                {
+                    var sel = Pattern(node.Element, 10010, IidSelectionItem);
+                    if (sel == 0) return null;
+                    if (!logged) ctx.Runtime.Audit.Write($"ui click {label}");
+                    logged = true;
+                    var result = ((delegate* unmanaged[Stdcall]<nint, int>)(*(void***)sel)[3])(sel); // Select
+                    Release(sel);
+                    if (result < 0)
+                    {
+                        refused = $" (its own action answered 0x{result:X8} first, and may have had an effect)";
+                        return null;
+                    }
+
+                    return (0, $"selected {label}{note}");
                 }
 
                 // Prefer the control's own action; it works even when the window is covered or scrolled.
@@ -1006,6 +1025,19 @@ internal static unsafe partial class UiaTools
                         continue;
                     }
 
+                    // A radio button (WPF, WinForms) offers "select", which sets it the way a binding to IsChecked sees
+                    // but runs neither its Click handler nor its Command, and an app that acts there does nothing.
+                    // The mouse does both; selecting is what is left when the mouse cannot reach it.
+                    if (patternId == 10010 && node.Type == 50013 && !hadInvoke)
+                    {
+                        var only = Pattern(node.Element, patternId, iid);
+                        if (only == 0) continue;
+                        Release(only);
+                        selectOnly = true;
+                        why = "a radio button: its own action (select) would set it without the app's click handler or command running";
+                        break;
+                    }
+
                     var p = Pattern(node.Element, patternId, iid);
                     if (p == 0) continue;
                     if (patternId == 10000) hadInvoke = true;
@@ -1026,8 +1058,10 @@ internal static unsafe partial class UiaTools
                 {
                     // The mouse cannot get to it. A toggle-only button can still be toggled, and the answer says
                     // what that does not do.
+                    var refusedBefore = refused;
                     if (toggleOnly && !_mouseOnly && Toggle(" (the mouse could not reach it, so it was only toggled: the app's click handler may not have run)") is { } instead) return instead;
-                    return (1, unreachable);
+                    if (selectOnly && !_mouseOnly && Select(" (the mouse could not reach it, so it was only selected: the app's click handler or command may not have run)") is { } selected) return selected;
+                    return (1, unreachable + (refused != refusedBefore ? $" Its own action was tried instead{refused}." : ""));
                 }
 
                 // No action of its own: the mouse does it, and a disabled window ignores the mouse.

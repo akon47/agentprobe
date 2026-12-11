@@ -111,7 +111,7 @@ internal sealed class ArgParser
     {
         var v = Get(name);
         if (v == null) return null;
-        return ParseDuration(v) ?? throw new UsageException($"--{name} wants a length of time like 30s, 10m, 2h or 7d; '{v}' is not one. Nothing was done.");
+        return ParseDuration(v) ?? throw new UsageException($"--{name} wants a length of time like 30s, 10m, 2h, 6h30m or 7d; '{v}' is not one. Nothing was done.");
     }
 
     /// <summary>A number option; a value that is not a number is refused rather than replaced by the default.</summary>
@@ -128,18 +128,36 @@ internal sealed class ArgParser
     {
         v = v.Trim().ToLowerInvariant();
         if (v.Length == 0) return null;
+
+        // Several parts, as people write it: 6h30m, 1h15m, 2m30s, 1d12h.
+        var parts = System.Text.RegularExpressions.Regex.Matches(v, @"(\d+(?:\.\d+)?)(ms|d|h|m|s)");
+        if (parts.Count > 1 && string.Concat(parts.Select(m => m.Value)) == v)
+        {
+            var total = TimeSpan.Zero;
+            foreach (System.Text.RegularExpressions.Match m in parts) total += ParseDuration(m.Value)!.Value;
+            return total;
+        }
+
         if (v.EndsWith("ms", StringComparison.Ordinal))
             return double.TryParse(v[..^2], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var ms) ? TimeSpan.FromMilliseconds(ms) : null;
         var unit = v[^1];
+        if (char.IsLetter(unit) && unit is not ('s' or 'm' or 'h' or 'd')) return null; // 2w is not 2 seconds
         var num = char.IsLetter(unit) ? v[..^1] : v;
-        if (!double.TryParse(num, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var n)) return null;
-        return unit switch
+        if (!double.TryParse(num, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var n) || n < 0 || !double.IsFinite(n)) return null;
+        try
         {
-            'm' => TimeSpan.FromMinutes(n),
-            'h' => TimeSpan.FromHours(n),
-            'd' => TimeSpan.FromDays(n),
-            _ => TimeSpan.FromSeconds(n),
-        };
+            return unit switch
+            {
+                'm' => TimeSpan.FromMinutes(n),
+                'h' => TimeSpan.FromHours(n),
+                'd' => TimeSpan.FromDays(n),
+                _ => TimeSpan.FromSeconds(n),
+            };
+        }
+        catch (OverflowException)
+        {
+            return null; // more than a TimeSpan holds
+        }
     }
 }
 

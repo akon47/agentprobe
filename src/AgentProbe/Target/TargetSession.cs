@@ -397,11 +397,15 @@ internal sealed class TargetSession(SecureChannel channel, TargetRuntime runtime
                     int sent;
                     using (var zip = ZipFile.OpenRead(_temp)) sent = zip.Entries.Count(e => !e.FullName.EndsWith('/') && !e.FullName.EndsWith('\\'));
                     Directory.CreateDirectory(_dest);
+                    List<string> scripts;
+                    using (var zip = ZipFile.OpenRead(_temp))
+                        scripts = zip.Entries.Where(e => IsPowerShellScript(e.FullName)).Select(e => Path.Combine(_dest, e.FullName)).ToList();
                     ZipFile.ExtractToDirectory(_temp, _dest, overwriteFiles: true);
+                    var marked = MarkUtf8(scripts);
                     var files = sent == 1 ? "1 file" : $"{sent} files";
-                    if (!merged) return (true, $"pushed folder -> {_dest} ({files}, {Format.Bytes(_bytes)} zipped)");
+                    if (!merged) return (true, $"pushed folder -> {_dest} ({files}, {Format.Bytes(_bytes)} zipped){marked}");
                     var total = Directory.EnumerateFiles(_dest, "*", SearchOption.AllDirectories).Count();
-                    return (true, $"pushed folder -> {_dest} ({files} sent, {Format.Bytes(_bytes)} zipped; merged into the existing folder, which now holds {total} files)");
+                    return (true, $"pushed folder -> {_dest} ({files} sent, {Format.Bytes(_bytes)} zipped; merged into the existing folder, which now holds {total} files){marked}");
                 }
 
                 // Pushing a file onto an existing folder, or a path ending in a slash, drops it inside under its own
@@ -423,7 +427,7 @@ internal sealed class TargetSession(SecureChannel channel, TargetRuntime runtime
 
                 Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
                 File.Move(_temp, dest, overwrite: true);
-                return (true, $"pushed file -> {dest} ({Format.Bytes(_bytes)}{why})");
+                return (true, $"pushed file -> {dest} ({Format.Bytes(_bytes)}{why}){(IsPowerShellScript(dest) ? MarkUtf8([dest]) : "")}");
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException)
             {
@@ -433,6 +437,60 @@ internal sealed class TargetSession(SecureChannel channel, TargetRuntime runtime
             {
                 Abort();
             }
+        }
+
+        private static bool IsPowerShellScript(string path) => Path.GetExtension(path).ToLowerInvariant() is ".ps1" or ".psm1" or ".psd1";
+
+        /// <summary>
+        /// Windows PowerShell 5.1 reads a script without a byte-order mark in the PC's ANSI code page, so the Korean
+        /// (or any non-ASCII) text of a UTF-8 script turns into other characters when it runs it (`powershell -File`).
+        /// A pushed script that is UTF-8 with such text and no mark gets the mark; PowerShell 7 reads it either way.
+        /// Returns what the answer says about it.
+        /// </summary>
+        private static string MarkUtf8(IEnumerable<string> scripts)
+        {
+            var marked = new List<string>();
+            var failed = new List<string>();
+            foreach (var file in scripts)
+            {
+                try
+                {
+                    var bytes = File.ReadAllBytes(file);
+                    if (bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF) continue; // has it
+                    if (bytes.Length >= 2 && (bytes[0] == 0xFF || bytes[0] == 0xFE)) continue; // UTF-16
+                    if (bytes.All(b => b < 0x80)) continue; // plain ASCII reads the same either way
+                    try
+                    {
+                        _ = new System.Text.UTF8Encoding(false, true).GetString(bytes);
+                    }
+                    catch (System.Text.DecoderFallbackException)
+                    {
+                        continue; // not UTF-8 (saved in the ANSI code page already): left as it is
+                    }
+
+                    // Written next to it and moved over it: a write that fails leaves the pushed file as it came.
+                    var temp = file + ".bom-" + Guid.NewGuid().ToString("N")[..6];
+                    try
+                    {
+                        File.WriteAllBytes(temp, [0xEF, 0xBB, 0xBF, .. bytes]);
+                        File.Move(temp, file, overwrite: true);
+                    }
+                    finally
+                    {
+                        if (File.Exists(temp)) File.Delete(temp);
+                    }
+
+                    marked.Add(Path.GetFileName(file));
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    failed.Add($"{Path.GetFileName(file)} ({ex.Message.TrimEnd('.')})");
+                }
+            }
+
+            return (marked.Count == 0 ? ""
+                       : $"; added a UTF-8 byte-order mark to {(marked.Count == 1 ? marked[0] : $"{marked.Count} scripts ({string.Join(", ", marked.Take(3))}{(marked.Count > 3 ? ", …" : "")})")}: Windows PowerShell 5.1 reads non-ASCII text in a script without one wrongly") +
+                   (failed.Count == 0 ? "" : $"; could NOT add the byte-order mark to {string.Join(", ", failed.Take(3))}: Windows PowerShell 5.1 will read its non-ASCII text wrongly");
         }
 
         public void Abort()

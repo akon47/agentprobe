@@ -24,6 +24,8 @@ internal static partial class FileTools
               A file goes INTO remote-path, under its own name, when remote-path is an existing folder, ends
               in \, or has no extension while the file has one (push .\pub\Probe.exe probe -> probe\Probe.exe);
               otherwise remote-path is the file's new name. The answer says where it went.
+              A PowerShell script (.ps1, .psm1, .psd1) that is UTF-8 with non-ASCII text and no byte-order mark gets
+              one: Windows PowerShell 5.1 reads it in the ANSI code page otherwise (Korean paths in it break).
             """, (ctx, _) => Task.FromResult(ctx.Fail("push runs from the developer PC: agentprobe push <local> [remote]"))),
         new("pull", "Files", "Copy a file or folder from the target to the developer PC",
             """

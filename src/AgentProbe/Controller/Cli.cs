@@ -631,12 +631,17 @@ internal static partial class Cli
 
         var script = DecodeScript(buffer.ToArray(), console);
 
-        // Windows PowerShell 5.1 pipes text to a program as ASCII unless $OutputEncoding says otherwise: what it could
-        // not send became ?. That cannot be told from a real ?, so a script from there that has one is warned about.
-        if (script.Contains('?') && script.All(c => c < 128) && ParentIsWindowsPowerShell())
-            Console.Error.WriteLine($"[{tool}: the script came from Windows PowerShell 5.1, which pipes text as ASCII unless $OutputEncoding = [Text.UTF8Encoding]::new($false) is set first: a ? in it may stand for a character it could not send]");
+        // Windows PowerShell 5.1 pipes text to a program as ASCII unless $OutputEncoding says otherwise: each character
+        // it could not send became a ?. A word of Korean then is a run of them (C:\???\x), unlike the single ? of a URL
+        // (?id=1) or a C# ?? between spaces; such a run in an all-ASCII script from there is warned about.
+        if (script.All(c => c < 128) && LostCharacters().Match(script) is { Success: true } lost && ParentIsWindowsPowerShell())
+            Console.Error.WriteLine($"[{tool}: the script came from Windows PowerShell 5.1, which pipes text as ASCII unless $OutputEncoding = [Text.UTF8Encoding]::new($false) is set first: '{Util.Format.Clip(script.Substring(Math.Max(0, lost.Index - 12), Math.Min(script.Length - Math.Max(0, lost.Index - 12), lost.Length + 24)), 40)}' looks like characters it could not send]");
         return script;
     }
+
+    /// <summary>Three or more ?, or two right next to text: what non-ASCII words become when they are sent as ASCII.</summary>
+    [System.Text.RegularExpressions.GeneratedRegex(@"\?{3,}|(?<=[^\s?])\?{2,}|\?{2,}(?=[^\s?])")]
+    private static partial System.Text.RegularExpressions.Regex LostCharacters();
 
     private static bool ParentIsWindowsPowerShell()
     {

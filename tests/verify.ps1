@@ -823,6 +823,12 @@ Start-Sleep 600
     Check 'an unknown option after an option whose value is -- is still found and refused' ($r.Code -eq 2 -and $r.Out -match "unknown option '--sinze'" -and $r.Out -match '--option=value') "$($r.Code) $($r.Out)"
     $r = AP -t local screenshot --scale '0,5' --stats
     Check 'a decimal number written with a comma is refused, not taken as 1' ($r.Code -eq 2 -and $r.Out -match "--scale wants a number like 0\.5; '0,5'") "$($r.Code) $($r.Out)"
+    $r = AP -t local key --no-watch
+    Check 'key takes --no-watch (it is not refused as an unknown option)' ($r.Code -eq 2 -and $r.Out -match 'which key\?' -and $r.Out -notmatch 'unknown option') "$($r.Code) $($r.Out)"
+    $r = AP -t local type --no-watch
+    Check 'type: --no-watch is not text (with nothing else, there is no text)' ($r.Code -eq 2 -and $r.Out -match 'no text') "$($r.Code) $($r.Out)"
+    $r = AP -t local wait --exit 1 --timeout 1h30m
+    Check 'a length of time in several parts (1h30m) is taken' ($r.Code -eq 0) "$($r.Code) $($r.Out)"
     $r = AP -t local screenshot --region 0 0 40 30 --stats
     Check 'screenshot --region as four words (PowerShell can split X,Y,W,H): the same as with commas' ($r.Code -eq 0 -and $r.Out -match 'the region 0,0 40x30') "$($r.Code) $($r.Out)"
 
@@ -1092,10 +1098,13 @@ public static class CredPrompt {
     Copy-Item "$env:WINDIR\System32\PING.EXE" "$work\apwait.exe"
     $first = Start-Process "$work\apwait.exe" -ArgumentList '-n', '4', '127.0.0.1' -WindowStyle Hidden -PassThru
     $script:extra += $first
-    $restarter = Start-Process powershell -ArgumentList '-NoProfile', '-Command', "Wait-Process -Id $($first.Id); Start-Process '$work\apwait.exe' -ArgumentList '-n','40','127.0.0.1' -WindowStyle Hidden" -WindowStyle Hidden -PassThru
+    Copy-Item "$env:WINDIR\System32\PING.EXE" "$work\apwait_setup.exe"
+    # As an update does it: the app ends, its setup program runs a while, then the app starts again.
+    $restarter = Start-Process powershell -ArgumentList '-NoProfile', '-Command', "Wait-Process -Id $($first.Id); & '$work\apwait_setup.exe' -n 4 127.0.0.1 | Out-Null; Start-Process '$work\apwait.exe' -ArgumentList '-n','40','127.0.0.1' -WindowStyle Hidden" -WindowStyle Hidden -PassThru
     $script:extra += $restarter
     $r = AP -t local wait --restart apwait --timeout 30s
     Check 'wait --restart: the one that ran ended (when, with its exit code) and a new one of that name runs' ($r.Code -eq 0 -and $r.Out -match "apwait\.exe pid $($first.Id) ended at \d\d:\d\d:\d\d, exit 0\b" -and $r.Out -match 'then a new apwait\.exe pid \d+ started at \d\d:\d\d:\d\d') "$($r.Code) $($r.Out)"
+    Check 'wait --restart: a program whose name only contains the name (its setup program) is not the app starting again' ($r.Out -notmatch 'apwait_setup') $r.Out
     $second = Get-Process apwait -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($second) {
         $script:extra += $second
@@ -1105,6 +1114,13 @@ public static class CredPrompt {
         Check 'wait --exit by name: ends when the ones that ran have ended, though a new one of that name started; the answer names it' ($r.Code -eq 0 -and $r.Out -match "apwait\.exe pid $($second.Id) ended at" -and $r.Out -match 'meanwhile a new apwait\.exe pid \d+ started') "$($r.Code) $($r.Out)"
     } else { Check 'the restarted helper runs' $false '' }
     Get-Process apwait -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    # By pid, while another copy of the same program runs since before: that one is not "new".
+    $short = Start-Process "$work\apwait.exe" -ArgumentList '-n', '3', '127.0.0.1' -WindowStyle Hidden -PassThru
+    $long = Start-Process "$work\apwait.exe" -ArgumentList '-n', '30', '127.0.0.1' -WindowStyle Hidden -PassThru
+    $script:extra += $short, $long
+    $r = AP -t local wait --exit $short.Id --timeout 20s
+    Check 'wait --exit <pid>: another copy that was already running is not reported as a new one' ($r.Code -eq 0 -and $r.Out -match "pid $($short.Id) ended at" -and $r.Out -notmatch "new apwait\.exe pid $($long.Id)") $r.Out
+    Get-Process apwait -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 
     # ------------------------------------------------------------------ desktop
     Write-Host "`ndesktop and UI automation (a small test window appears)"
@@ -1112,6 +1128,7 @@ public static class CredPrompt {
     $touchFile = Join-Path $work 'touched.txt'
     $tapsFile = Join-Path $work 'taps.txt'
     $toggleFile = Join-Path $work 'toggled.txt'
+    $radioFile = Join-Path $work 'radio.txt'
     $hwndFile = Join-Path $work 'hwnd.txt'
     $affinityFile = Join-Path $work 'affinity.txt'
     $formScript = @"
@@ -1121,11 +1138,13 @@ Add-Type -ReferencedAssemblies System.Windows.Forms, System.Drawing 'namespace A
 [Windows.Forms.Application]::EnableVisualStyles()
 `$neverShown = 1..3 | ForEach-Object { New-Object ApVerify.Views.EditorForm }
 `$wpfNeverShown = 1..2 | ForEach-Object { New-Object System.Windows.Window }
-`$wpfShown = New-Object System.Windows.Window; `$wpfShown.Title = 'ApWpf'; `$wpfShown.Width = 220; `$wpfShown.Height = 130; `$wpfShown.Left = 700; `$wpfShown.Top = 520; `$wpfShown.ShowInTaskbar = `$false; `$wpfShown.ShowActivated = `$false
+`$wpfShown = New-Object System.Windows.Window; `$wpfShown.Title = 'ApWpf'; `$wpfShown.Width = 220; `$wpfShown.Height = 150; `$wpfShown.Left = 700; `$wpfShown.Top = 520; `$wpfShown.ShowInTaskbar = `$false; `$wpfShown.ShowActivated = `$false
 `$wpfSlider = New-Object System.Windows.Controls.Slider; `$wpfSlider.Name = 'wpfSlider'; `$wpfSlider.Minimum = 0; `$wpfSlider.Maximum = 1; `$wpfSlider.Value = 0.25
 `$wpfToggle = New-Object System.Windows.Controls.Primitives.ToggleButton; `$wpfToggle.Name = 'wpfToggle'; `$wpfToggle.Content = 'Gear'; `$wpfToggle.Height = 30
 `$wpfToggle.Add_Click({ [IO.File]::WriteAllText('$toggleFile', 'toggle-clicked') })
-`$wpfPanel = New-Object System.Windows.Controls.StackPanel; [void]`$wpfPanel.Children.Add(`$wpfSlider); [void]`$wpfPanel.Children.Add(`$wpfToggle); `$wpfShown.Content = `$wpfPanel
+`$wpfRadio = New-Object System.Windows.Controls.RadioButton; `$wpfRadio.Name = 'wpfRadio'; `$wpfRadio.Content = 'Switcher'; `$wpfRadio.Height = 20
+`$wpfRadio.Add_Click({ [IO.File]::WriteAllText('$radioFile', 'radio-clicked') })
+`$wpfPanel = New-Object System.Windows.Controls.StackPanel; [void]`$wpfPanel.Children.Add(`$wpfSlider); [void]`$wpfPanel.Children.Add(`$wpfToggle); [void]`$wpfPanel.Children.Add(`$wpfRadio); `$wpfShown.Content = `$wpfPanel
 `$wpfShown.Show()
 `$formClosed = New-Object ApVerify.Views.EditorForm; `$formClosed.ShowInTaskbar = `$false; `$formClosed.StartPosition = 'Manual'; `$formClosed.Left = 700; `$formClosed.Top = 620; `$formClosed.Width = 120; `$formClosed.Height = 60; `$formClosed.Show(); `$formClosed.Close()
 `$wpfClosed = New-Object System.Windows.Window; `$wpfClosed.Width = 120; `$wpfClosed.Height = 60; `$wpfClosed.Left = 700; `$wpfClosed.Top = 620; `$wpfClosed.ShowInTaskbar = `$false; `$wpfClosed.ShowActivated = `$false; `$wpfClosed.Show(); `$wpfClosed.Close()
@@ -1418,8 +1437,8 @@ $u.Controls.Add($box); $u.Controls.Add($long); $u.Controls.Add($toast)
         Check 'click --hover moves the pointer there without clicking' ([Math]::Abs($at.X - ($ex + 15)) -le 1 -and [Math]::Abs($at.Y - ($ey + 2)) -le 1 -and -not (Test-Path $clickFile)) "pointer at $($at.X),$($at.Y), asked for $($ex + 15),$($ey + 2)"
         $cr = AP -t local click $ex $ey --screen; Start-Sleep -Milliseconds 200
         Check 'click names the window that got the click' ($cr.Out -match "clicked at screen $ex,$ey on `"AP Verify Window`" \(powershell\.exe pid $($form.Id)\)") $cr.Out
-        [void](AP -t local key ctrl+a); [void](AP -t local type 'typed 한글 a\nb'); Start-Sleep -Milliseconds 300
-        Check 'click + type put the text in the field, backslashes untouched' ((AP -t local ui get '#inputBox' --window 'AP Verify Window').Out -match '=typed 한글 a\\nb') (AP -t local ui get '#inputBox' --window 'AP Verify Window').Out
+        [void](AP -t local key ctrl+a --no-watch); [void](AP -t local type 'typed 한글 a\nb' --no-watch); Start-Sleep -Milliseconds 300
+        Check 'click + type put the text in the field, backslashes untouched, --no-watch not typed' ((AP -t local ui get '#inputBox' --window 'AP Verify Window').Out -match '=typed 한글 a\\nb @') (AP -t local ui get '#inputBox' --window 'AP Verify Window').Out
         [void](AP -t local key tab); [void](AP -t local key space); Start-Sleep -Milliseconds 500
         Check 'key presses reached the app (button pressed with the keyboard)' ((Test-Path $clickFile) -and ((Get-Content $clickFile -Raw -Encoding UTF8) -eq 'clicked:typed 한글 a\nb')) "file: $(if (Test-Path $clickFile) { Get-Content $clickFile -Raw -Encoding UTF8 })"
     } else { Check 'ui: edit field position' $false $edit }
@@ -1436,6 +1455,10 @@ $u.Controls.Add($box); $u.Controls.Add($long); $u.Controls.Add($toast)
         [void](AP -t local focus 'ApWpf'); Start-Sleep -Milliseconds 400
         $r = AP -t local ui click '#wpfToggle' --window 'ApWpf'; Start-Sleep -Milliseconds 500
         Check 'ui click on a button that can only be toggled uses the mouse, so the app''s click handler runs' ($r.Code -eq 0 -and $r.Out -match 'with the mouse \(a button that can only be toggled' -and (Get-Content $toggleFile -Raw -ErrorAction SilentlyContinue) -eq 'toggle-clicked') "$($r.Code) $($r.Out) / $(if (Test-Path $toggleFile) { Get-Content $toggleFile -Raw })"
+        # A WPF RadioButton's own action (select) sets it without its Click handler or Command: the mouse clicks it.
+        Remove-Item $radioFile -ErrorAction SilentlyContinue
+        $r = AP -t local ui click '#wpfRadio' --window 'ApWpf'; Start-Sleep -Milliseconds 500
+        Check 'ui click on a radio button uses the mouse, so the app''s click handler runs' ($r.Code -eq 0 -and $r.Out -match 'with the mouse \(a radio button' -and (Get-Content $radioFile -Raw -ErrorAction SilentlyContinue) -eq 'radio-clicked') "$($r.Code) $($r.Out) / $(if (Test-Path $radioFile) { Get-Content $radioFile -Raw })"
         [void](AP -t local focus 'AP Verify Window'); Start-Sleep -Milliseconds 300
         Remove-Item $clickFile, $touchFile -ErrorAction SilentlyContinue
         $r = AP -t local touch tap "@$px,$py" --window 'AP Verify Window'; Start-Sleep -Milliseconds 600
@@ -1758,8 +1781,21 @@ $u.Controls.Add($box); $u.Controls.Add($long); $u.Controls.Add($toast)
                 $r = AP -t verify exec '@(Get-ChildItem -Filter script-*.*).Count'
                 Check 'the script files exec -f ran from are gone from the workspace afterwards' ($r.Out.Trim() -eq '0') $r.Out
 
+                # A UTF-8 script without a byte-order mark: Windows PowerShell 5.1 would read its Korean text as ANSI.
+                $noBom = Join-Path $work 'nobom.ps1'
+                [IO.File]::WriteAllText($noBom, "if ('한글' -eq ([string][char]0xD55C + [char]0xAE00)) { 'apverify read right' } else { 'apverify read wrong' }", (New-Object System.Text.UTF8Encoding $false))   # ASCII out: the console code page cannot change it
+                $r = AP -t verify push $noBom 'nobom.ps1'
+                $head = (AP -t verify exec '([IO.File]::ReadAllBytes((Resolve-Path nobom.ps1))[0..2]) -join ","').Out.Trim()
+                $ran = (AP -t verify exec 'powershell -NoProfile -ExecutionPolicy Bypass -File .\nobom.ps1').Out
+                Check 'push: a UTF-8 .ps1 with non-ASCII text and no byte-order mark gets one, and the answer says so; Windows PowerShell then runs it right' ($r.Out -match 'added a UTF-8 byte-order mark to nobom\.ps1' -and $head -eq '239,187,191' -and $ran -match 'apverify read right') "$($r.Out) / $head / $ran"
+
                 # A script piped in: no file, and quotes and non-ASCII text arrive as written.
                 $r = APIn "param([string]`$Who = 'x')`n`$path = `"C:\No Such Dir 4K`"`nWrite-Output `"piped `${Who}: `$path 한글`"" -t verify exec -f - -Who 'two words'
+                if ($PSVersionTable.PSEdition -eq 'Desktop') {
+                    $q1 = APIn "Write-Output 'http://x.test/a?b=1'" -t verify exec -f -
+                    $q2 = APIn "Write-Output 'C:\???\x'" -t verify exec -f -
+                    Check 'exec -f - from Windows PowerShell 5.1: a single ? (a URL) is not warned about, a run of ? next to text is' ($q1.Out -notmatch 'could not send' -and $q2.Out -match "looks like characters it could not send") "$($q1.Out)`n$($q2.Out)"
+                }
                 Check 'exec -f -: the script comes from stdin, its quotes, its arguments and its Korean text intact' ($r.Code -eq 0 -and $r.Out -match '(?m)^piped two words: C:\\No Such Dir 4K 한글$') "$($r.Code) $($r.Out)"
                 # A command given as several words, one with a space in it: joined, its quotes would be gone.
                 $r = AP -t verify exec Write-Output 'apverify two words'
@@ -2076,7 +2112,7 @@ Start-Sleep 60
                 if ($r.Code -eq 0 -and $r.Out -match 'tracing what fails \(\.NET exceptions\)') {
                     Start-Sleep 4   # several throws, and ETW delivers events up to a second or two late
                     $r = AP trace stop
-                    Check 'trace --exceptions --stacks: the exception and the top frames of where it was first thrown, named from the live process' ($r.Out -match "(?m)^EXCEPTION THROWN\s+\d+\s+powershell\.exe\s+\.NET throw\s+System\.IO\.FileNotFoundException: " -and $r.Out -match '(?m)^where each was first thrown' -and $r.Out -match '(?m)^\s+at System\.IO\.(__Error|FileStream|File)\.' -and $r.Out -match "pid $($thrower.Id) was paused for \d+ ms") $r.Out
+                    Check 'trace --exceptions --stacks: the exception and the top frames of where it was first thrown, named from the live process' ($r.Out -match "(?m)^EXCEPTION THROWN\s+\d+\s+powershell\.exe\s+\.NET throw\s+System\.IO\.FileNotFoundException: " -and $r.Out -match '(?m)^where each was first thrown' -and $r.Out -match '(?m)^\s+at System\.IO\.(__Error|FileStream|File)\.' -and $r.Out -match "pid $($thrower.Id) was paused for \d+ ms" -and $r.Out -match "(?m)^first \.NET exception seen: powershell\.exe \($($thrower.Id)\) thrown \S+ after the start") $r.Out
                 } else {
                     Check 'trace start --exceptions --stacks: refused only when .NET exceptions cannot be traced at all' ($r.Code -eq 2) "$($r.Code) $($r.Out)"
                 }

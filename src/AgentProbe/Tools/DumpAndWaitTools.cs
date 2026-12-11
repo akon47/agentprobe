@@ -103,7 +103,9 @@ internal static class WaitTool
                                        of that name started meanwhile (an app that restarts itself after an
                                        update) does not keep the wait going; the answer names it, and says when
                                        each ended and with what exit code
-              --restart <name>         they have ended AND a new one of that name runs (the end of an update)
+              --restart <name>         they have ended AND a new one of the same program (file name) runs: the
+                                       end of an update. Its setup program (MyApp_Setup.exe) does not count; a
+                                       new one from another folder counts, and the answer names the folder
               --start <name>           a process with that name is running
               --window <title>         a visible window whose title contains the text exists
               --no-window <title>      no such window (dialog closed)
@@ -233,11 +235,20 @@ internal static class WaitTool
 
         void ExitOf(string name, bool restart)
         {
-            var first = ProcessTools.Find(ProcessSnapshot.Take(), name).Where(p => p.Pid != Environment.ProcessId).ToList();
+            var atStart = ProcessSnapshot.Take();
+            var running = atStart.Select(p => (p.Pid, p.CreateTime)).ToHashSet(); // what ran when the wait began: never "new"
+            var first = ProcessTools.Find(atStart, name).Where(p => p.Pid != Environment.ProcessId).ToList();
             var handles = first.ToDictionary(p => (p.Pid, p.CreateTime), p => OpenSame(p));
             owned.AddRange(handles.Values.Where(h => h != 0));
             var ended = new Dictionary<(int, long), (DateTime at, bool exact, string code)>();
-            var later = new Dictionary<(int, long), (ProcessEntry p, bool running)>();
+            var later = new Dictionary<(int, long), (ProcessEntry p, bool running, string? path)>();
+
+            // A new process counts only when it is the same program as one that ran: the same file name, not just a
+            // name that contains the text (an app's setup program, MyApp_Setup.exe, is not MyApp.exe starting again).
+            var bare = name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? name[..^4] : name;
+            var programs = first.Select(p => p.Name).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            if (!int.TryParse(name, out _)) programs.Add(bare + ".exe"); // the program named, also when only its setup ran at the start
+            var firstPaths = handles.Values.Where(h => h != 0).Select(Win32.GetProcessImagePath).OfType<string>().Distinct(StringComparer.OrdinalIgnoreCase).ToList();
             var label = restart ? $"restart of {name}" : $"exit of {name}";
             checks.Add((label, () =>
             {
@@ -251,9 +262,10 @@ internal static class WaitTool
                     ended[(p.Pid, p.CreateTime)] = (at ?? DateTime.UtcNow, at != null, h != 0 && Win32.GetExitCodeProcess(h, out var code) && code != Win32.STILL_ACTIVE ? ProcessDetails.ExitCodeName(code) : "");
                 }
 
-                var matching = ProcessTools.Find(now, name).Where(p => p.Pid != Environment.ProcessId).ToList();
-                foreach (var key in later.Keys.ToList()) later[key] = (later[key].p, matching.Any(x => (x.Pid, x.CreateTime) == key));
-                foreach (var p in matching.Where(p => !first.Any(f => f.Pid == p.Pid && f.CreateTime == p.CreateTime))) later[(p.Pid, p.CreateTime)] = (p, true);
+                var matching = now.Where(p => p.Pid != Environment.ProcessId && programs.Contains(p.Name)).ToList();
+                foreach (var key in later.Keys.ToList()) later[key] = (later[key].p, matching.Any(x => (x.Pid, x.CreateTime) == key), later[key].path);
+                foreach (var p in matching.Where(p => !running.Contains((p.Pid, p.CreateTime)) && !later.ContainsKey((p.Pid, p.CreateTime))))
+                    later[(p.Pid, p.CreateTime)] = (p, true, PathOf(p));
                 var allEnded = ended.Count == first.Count;
                 return restart ? allEnded && later.Values.Any(x => x.running) : allEnded;
             }));
@@ -269,8 +281,13 @@ internal static class WaitTool
                         : $"{p.Name} pid {p.Pid} is still running");
                 }
 
-                foreach (var (p, running) in later.Values)
-                    parts.Add($"{(restart ? "then" : "meanwhile")} a new {p.Name} pid {p.Pid} started{(p.StartTimeUtc is { } st ? $" at {At(st)}" : "")}{(running ? "" : " and ended again")}");
+                foreach (var (p, running, path) in later.Values)
+                {
+                    var elsewhere = path != null && firstPaths.Count > 0 && !firstPaths.Contains(path, StringComparer.OrdinalIgnoreCase)
+                        ? $" from {path} (the one that ran at the start ran from {firstPaths[0]})" : "";
+                    parts.Add($"{(restart ? "then" : "meanwhile")} a new {p.Name} pid {p.Pid} started{(p.StartTimeUtc is { } st ? $" at {At(st)}" : "")}{elsewhere}{(running ? "" : " and ended again")}");
+                }
+
                 return string.Join("; ", parts);
             };
         }
@@ -370,6 +387,21 @@ internal static class WaitTool
             }
 
             await Task.Delay(300, ctx.Ct);
+        }
+    }
+
+    /// <summary>The program file a process runs from, or null when it cannot be opened.</summary>
+    private static string? PathOf(ProcessEntry p)
+    {
+        var h = OpenSame(p);
+        if (h == 0) return null;
+        try
+        {
+            return Win32.GetProcessImagePath(h);
+        }
+        finally
+        {
+            Win32.CloseHandle(h);
         }
     }
 

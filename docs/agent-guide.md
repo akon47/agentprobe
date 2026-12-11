@@ -49,7 +49,7 @@ This is the short guide. Topics to read when you need them are listed at the end
 | Why does it work on my PC but not there? | `compare <target> local` (add `--dir <app folder>`) |
 | Why does the app not start? | `triage <app>` (where it is installed), `start --exe <path>` or `start --lnk <shortcut>` (the exit code, named), `deps <exe>`, `deps <exe> --run` (.NET host), then `stat <exe>`, `crashes`, `events` |
 | Is it running? How big? | `ps <name>`, `proc <name>` |
-| Did it restart after its own update? | `wait --restart <name> --timeout 5m` (says when the old one ended, with its exit code, and the new pid) |
+| Did it restart after its own update? | `wait --restart <name> --timeout 5m` (the same program only, not its setup; says when the old one ended, with its exit code, and the new pid) |
 | What is using the CPU? The GPU? Which thread? | `top` (`--gpu`), `threads <pid>` (`--grep <name>`, `--by-name`) |
 | Is it frozen? Where is it stuck? | `windows` (NOT RESPONDING), `stacks <pid>` (what each thread waits for and who holds it; `! DEADLOCK`; .NET frames), then `dump <pid>` |
 | Which function and line of MY code is that? | `stacks <pid> --symbols <your build output folder>` (names from the PDBs on this PC; nothing is pushed) |
@@ -111,8 +111,10 @@ agentprobe kill app
 - Start a GUI app with `start --exe`, not as a command. stdin is closed: pass `-Force`/`-Confirm:$false`/`/quiet`.
 - The default folder is the session workspace: `agentprobe push .\bin\Release build` puts a folder there. It is
   deleted at `end`. One file pushed to a name without an extension goes into a folder of that name
-  (`push .\pub\Probe.exe probe` gives `probe\Probe.exe`); the answer says where it went. Rights are those of
-  whoever started agentprobe on the target; you cannot elevate remotely.
+  (`push .\pub\Probe.exe probe` gives `probe\Probe.exe`); the answer says where it went. A pushed `.ps1` that is
+  UTF-8 with non-ASCII text and no byte-order mark gets one (Windows PowerShell 5.1 reads it wrongly without), and
+  the answer says so. Rights are those of whoever started agentprobe on the target; you cannot elevate remotely.
+- Lengths of time are written 30s, 10m, 2h, 6h30m or 7d.
 
 ## A test as one command
 
@@ -189,14 +191,16 @@ is seen, so a toast of that program that is gone again within the look is still 
 leaves the look out (a quick series of keys).
 
 `ui click` uses the control's own action where there is one and the mouse otherwise; a button that can only be
-toggled (a WPF ToggleButton) is clicked with the mouse, because toggling it would flip its state without running the
-app's click handler, and `--mouse` forces the mouse for any control. `ui set` reads the value back: it fails when
+toggled (a WPF ToggleButton) and a radio button are clicked with the mouse, because their own action would set them
+without running the app's click handler or command (a setting that looks chosen and is not saved), and `--mouse`
+forces the mouse for any control. `ui set` reads the value back: it fails when
 the control kept its old value, and for a combo box it writes into the edit field inside.
 
 Fall back to `screenshot` then `click <x> <y>` (coordinates of that image; `--hover` only moves the pointer, for
 tooltips and hover states). The `@x,y` that `ui --pos` prints are SCREEN coordinates, not screenshot pixels: pass
 them as `click @x,y`, never as two plain numbers after a scaled screenshot (a point outside the desktop is refused).
-`type <text>` types literally (use `key enter` / `key tab` for those keys), `key ctrl+s`, `focus <title>` when a
+`type <text>` types literally, apart from `--no-watch` (`type -- <text>` types even that; use `key enter` /
+`key tab` for those keys), `key ctrl+s`, `focus <title>` when a
 control has no name. Prefer `windows` and `wait --window` over screenshots when you only need to know that
 something appeared.
 
@@ -295,7 +299,9 @@ agentprobe wait --idle MyApp --below 25                              # "finished
   `logs` gives them as the messages a person would read.
 - `wait --exit <name>` waits for the processes of that name that run when the wait begins; one that starts
   meanwhile (an app that restarts itself after an update) is named in the answer, not waited for.
-  `wait --restart <name>` waits for both: the old ones ended and a new one running.
+  `wait --restart <name>` waits for both: the old ones ended and a new one of the same program running (a file of
+  the same name: the app's setup program, MyApp_Setup.exe, is not it; one from another folder is, and the answer
+  says which folder).
 - An app that a script launches with `exec` keeps writing into that command's output for as long as it runs. `exec`
   stops listening when the script itself has ended and says so; start the app with `start --exe` to get its output
   apart (`logs <job>`).
@@ -471,6 +477,9 @@ a matter of routine, so a line there is not a bug by itself; look for the one th
 With `--stacks` the report gives the top frames of the first throw of each: the stack is recorded by Windows and by
 the .NET runtime when the exception is thrown, and named when you ask for the report, by reading the live process
 (paused for the time the answer gives). A process that has ended by then can no longer have its frames named.
+Trace events come about a second after they happen, and a .NET runtime takes the trace a moment after `trace start`:
+for the processes named in `trace start`, the report says when the first exception of each was thrown. An exception
+you caused before that time may not have been seen: cause it again.
 
 The hang line added to an answer is Windows' own verdict (the window has not taken a message for 5 seconds), told
 once per window. A UI thread that waits inside a .NET `lock` still pumps messages and is never called hung: `stacks`
