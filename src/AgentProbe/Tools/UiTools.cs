@@ -123,7 +123,9 @@ internal static partial class UiTools
             type <text> [--no-watch]
             type [--no-watch] -- <text>   everything after -- is typed, words like --no-watch, -t or -o too
               Types exactly what you give it (backslashes included), apart from --no-watch, which leaves out the
-              look at what changed, and agentprobe's own -t/-o/--full before a --. For Enter or Tab use: key enter / key tab
+              look at what changed, and agentprobe's own -t/-o/--full before a --. A word by which other commands
+              pick a window or a point (--window, --pid, --raise, --screen...) is refused before anything is typed:
+              type has no window of its own, `focus` one first. For Enter or Tab use: key enter / key tab
             """, TypeAsync),
         new("key", "Desktop", "Press a key or shortcut",
             "key <combo> [more combos...] [--no-watch]     e.g. key ctrl+s   key alt+f4   key win+r   key enter   key ctrl+shift+esc", KeyAsync),
@@ -165,15 +167,20 @@ internal static partial class UiTools
     /// title its class or part of it, as `windows` prints it in [brackets] (the brackets and a cut-off "…" may come along).
     /// </summary>
     /// <param name="skipOwn">Leave agentprobe's own windows out.</param>
-    internal static WindowInfo? FindWindow(string spec, bool skipOwn = false)
+    internal static WindowInfo? FindWindow(string spec, bool skipOwn = false) => FindWindow(spec, skipOwn, out _);
+
+    /// <param name="choice">When several windows have that title: which was taken and which others there are, for the answer.</param>
+    internal static WindowInfo? FindWindow(string spec, bool skipOwn, out string? choice)
     {
+        choice = null;
         var all = EnumerateWindows();
         if (spec.StartsWith("0x", StringComparison.OrdinalIgnoreCase) && long.TryParse(spec[2..], System.Globalization.NumberStyles.HexNumber, null, out var h))
             return all.FirstOrDefault(w => w.Hwnd == (nint)h);
         if (skipOwn) all = all.Where(w => w.Pid != Environment.ProcessId).ToList();
         var visible = all.Where(w => w.Visible && w.Title.Length > 0).ToList();
-        var titled = visible.FirstOrDefault(w => w.Title.Equals(spec, StringComparison.OrdinalIgnoreCase)) ?? visible.FirstOrDefault(w => w.Title.Contains(spec, StringComparison.OrdinalIgnoreCase));
-        if (titled != null) return titled;
+        var exact = visible.Where(w => w.Title.Equals(spec, StringComparison.OrdinalIgnoreCase)).ToList();
+        var titled = exact.Count > 0 ? exact : visible.Where(w => w.Title.Contains(spec, StringComparison.OrdinalIgnoreCase)).ToList();
+        if (titled.Count > 0) return Pick(titled, spec, out choice);
 
         // A handle as a decimal number: PowerShell turns an unquoted 0x403A6 into 263078 before agentprobe sees it.
         if (long.TryParse(spec, System.Globalization.NumberStyles.None, null, out var asNumber) && all.FirstOrDefault(w => w.Hwnd == (nint)asNumber) is { } byNumber)
@@ -186,7 +193,45 @@ internal static partial class UiTools
         if (cls.Length < 3) return null;
         var foreground = Win32.GetForegroundWindow();
         var untitled = all.Where(w => w.Title.Length == 0 && (Shown(w, foreground) || IsPopup(w))).ToList();
-        return untitled.FirstOrDefault(w => w.Class.Equals(cls, StringComparison.OrdinalIgnoreCase)) ?? untitled.FirstOrDefault(w => w.Class.Contains(cls, StringComparison.OrdinalIgnoreCase));
+        var byClass = untitled.Where(w => w.Class.Equals(cls, StringComparison.OrdinalIgnoreCase)).ToList();
+        if (byClass.Count == 0) byClass = untitled.Where(w => w.Class.Contains(cls, StringComparison.OrdinalIgnoreCase)).ToList();
+        return byClass.Count > 0 ? Pick(byClass, spec, out choice) : null;
+    }
+
+    /// <summary>
+    /// Of several windows that a name fits, the one a person means: the one in front, then one of the program in
+    /// front, then one on the screen (not minimized, not hidden by Windows, not of a suspended program), then the
+    /// rest, each in the order they lie on the screen. The others are named, so a wrong pick shows.
+    /// </summary>
+    private static WindowInfo Pick(List<WindowInfo> found, string spec, out string? choice)
+    {
+        choice = null;
+        if (found.Count == 1) return found[0];
+        var foreground = Win32.GetForegroundWindow();
+        Win32.GetWindowThreadProcessId(foreground, out var frontPid);
+        var snapshot = ProcessSnapshot.Take(true);
+        var names = snapshot.GroupBy(p => p.Pid).ToDictionary(g => g.Key, g => g.First().Name);
+        var suspended = snapshot.Where(p => p.ThreadList is { Count: > 0 } list && list.All(x => x.State == 5 && x.WaitReason is 5 or 12)).Select(p => p.Pid).ToHashSet();
+        bool OnScreen(WindowInfo w) => !w.Minimized && !Cloaked(w.Hwnd) && !suspended.Contains(w.Pid) && !w.Hung;
+        string Where(WindowInfo w)
+        {
+            var states = new List<string>();
+            if (w.Hwnd == foreground) states.Add("in front");
+            else if (w.Pid == frontPid && OnScreen(w)) states.Add("of the program in front");
+            if (w.Minimized) states.Add("minimized");
+            if (Cloaked(w.Hwnd)) states.Add("not on the screen");
+            if (suspended.Contains(w.Pid)) states.Add("SUSPENDED");
+            if (w.Hung) states.Add("NOT RESPONDING");
+            return states.Count > 0 ? string.Join(", ", states) : "on the screen";
+        }
+
+        int Rank(WindowInfo w) => w.Hwnd == foreground ? 0 : w.Pid == frontPid && OnScreen(w) ? 1 : OnScreen(w) ? 2 : w.Minimized ? 3 : 4;
+        var ranked = found.Select((w, i) => (w, i)).OrderBy(x => Rank(x.w)).ThenBy(x => x.i).Select(x => x.w).ToList();
+        var taken = ranked[0];
+        string Name(WindowInfo w) => $"0x{(long)w.Hwnd:X} ({names.GetValueOrDefault(w.Pid, "?")} pid {w.Pid}, {Where(w)})";
+        choice = $"[{found.Count} windows match '{Format.Clip(spec, 40)}': took {Name(taken)}; also {string.Join(", ", ranked.Skip(1).Take(3).Select(Name))}" +
+                 $"{(found.Count > 4 ? $" and {found.Count - 4} more" : "")}. Give the handle (0x...) for another]";
+        return taken;
     }
 
     /// <summary>
@@ -239,7 +284,8 @@ internal static partial class UiTools
             // with exactly that title, else the first whose title contains it.
             var wanted = string.Join(' ', new[] { a.Get("hwnd") }.Concat(a.Positionals).Where(x => !string.IsNullOrEmpty(x)));
             if (wanted.Length == 0) return Task.FromResult(ctx.Fail("windows --hwnd: which window? Give its title or part of it."));
-            if (FindWindow(wanted) is not { } found) return Task.FromResult(ctx.Fail($"windows --hwnd: no visible window matches '{wanted}' (see `windows`)." + UntitledHint()));
+            if (FindWindow(wanted, false, out var choice) is not { } found) return Task.FromResult(ctx.Fail($"windows --hwnd: no visible window matches '{wanted}' (see `windows`)." + UntitledHint()));
+            if (choice != null) ctx.Err.WriteLine(choice); // stdout stays the handle alone, for a script
             ctx.Out.WriteLine("0x" + ((long)found.Hwnd).ToString("X"));
             return Task.FromResult(0);
         }
@@ -546,11 +592,13 @@ internal static partial class UiTools
             return false;
         }
 
-        if (FindWindow(spec) is not { } w)
+        if (FindWindow(spec, false, out var choice) is not { } w)
         {
             ctx.Fail($"{tool}: no window matches '{spec}' (see `windows`); nothing was done." + UntitledHint());
             return false;
         }
+
+        if (choice != null) ctx.Out.WriteLine(choice);
 
         if (IsOwnWindow(w.Hwnd))
         {
@@ -771,7 +819,10 @@ internal static partial class UiTools
         if (a.Get("control") is { } controlSpec)
         {
             // The control's own rectangle, in the window it is in: found as `ui click` finds it.
-            var probe = await Task.Run(() => UiaTools.Probe(windowSpec, controlSpec, Math.Max(1, a.GetInt("nth", 1))));
+            var nthControl = Math.Max(1, a.GetInt("nth", 1));
+            string? windowChoice = null;
+            var probe = await Task.Run(() => UiaTools.Probe(windowSpec, controlSpec, nthControl, out windowChoice));
+            if (windowChoice != null) ctx.Out.WriteLine(windowChoice);
             if (probe.status != 0) return ctx.Fail("screenshot --control: " + probe.text + (probe.status == 1 ? " (`ui --grep` shows what is there)." : ""));
             if (probe.offscreen) return ctx.Fail($"screenshot --control: {probe.text} is not visible on screen (scrolled away, or on a page that is not shown): there is nothing to take a picture of.");
             region = new RECT { Left = probe.rect.Left - 6, Top = probe.rect.Top - 6, Right = probe.rect.Right + 6, Bottom = probe.rect.Bottom + 6 };
@@ -789,8 +840,9 @@ internal static partial class UiTools
 
         if (windowSpec is { } spec)
         {
-            var w = FindWindow(spec);
+            var w = FindWindow(spec, false, out var choice);
             if (w == null) return ctx.Fail($"screenshot: no window matches '{spec}' (see `windows`)." + UntitledHint());
+            if (choice != null) ctx.Out.WriteLine(choice);
             var raise = a.Flag("raise");
             if (raise && a.Has("thumb")) return ctx.Fail("screenshot: --raise is not for the dashboard's preview, which only looks.");
             if (raise)
@@ -1533,6 +1585,16 @@ internal static partial class UiTools
         ? "the person at the target paused remote commands."
         : IsOwnWindow(Win32.GetAncestor(Win32.GetForegroundWindow(), 2)) ? "agentprobe's own window on the target came to the front." : null;
 
+    /// <summary>
+    /// Options by which other commands say where input goes or what it acts on. Ones an ordinary command line also
+    /// has (--force, --all, --name) are left out: `type git push --force` into a console is text.
+    /// </summary>
+    private static readonly HashSet<string> TargetOptions = new(StringComparer.OrdinalIgnoreCase) { "window", "raise", "screen", "hwnd", "pid", "in", "nth", "mouse", "button", "hover", "double" };
+
+    /// <summary>"--window" or "--pid=3": an option by which another command of agentprobe picks a window, a point or a process.</summary>
+    private static bool OtherOption(string word) =>
+        word.Length > 2 && word.StartsWith("--", StringComparison.Ordinal) && char.IsAsciiLetter(word[2]) && TargetOptions.Contains(word[2..].Split('=', 2)[0]);
+
     private static async Task<int> TypeAsync(ToolContext ctx, string[] args)
     {
         // Literal text only: a path like C:\temp\new.txt must arrive as typed, not as "C:<Tab>emp<Enter>ew.txt".
@@ -1540,8 +1602,15 @@ internal static partial class UiTools
         // everything is text.
         var dashes = Array.IndexOf(args, "--");
         var before = dashes < 0 ? args : args[..dashes];
-        var noWatch = before.Contains("--no-watch");
-        string[] words = [.. before.Where(x => x != "--no-watch"), .. dashes < 0 ? [] : args[(dashes + 1)..]];
+        static bool IsNoWatch(string x) => x.Equals("--no-watch", StringComparison.OrdinalIgnoreCase);
+        var noWatch = before.Any(IsNoWatch);
+
+        // A word by which other commands pick a window or a point (--window, --pid) was meant as that, not as text:
+        // type has none of them, and typed into whatever window is in front it could press that program's shortcuts.
+        if (before.FirstOrDefault(x => !IsNoWatch(x) && OtherOption(x)) is { } option)
+            return ctx.Fail($"type: '{option}' is an option of other commands, not of type: nothing was typed. type sends its text to the window in front: `focus <title>` first. " +
+                            $"To type '{option}' as text, put the text after a lone --: type -- <text>");
+        string[] words = [.. before.Where(x => !IsNoWatch(x)), .. dashes < 0 ? [] : args[(dashes + 1)..]];
         var text = string.Join(' ', words);
         if (text.Length == 0) return ctx.Fail("type: no text.");
         if (KeyboardOnOwnWindow() is { } own) return ctx.Fail("type: " + own);
@@ -1665,8 +1734,9 @@ internal static partial class UiTools
     private static async Task<int> FocusAsync(ToolContext ctx, string[] args)
     {
         if (args.Length == 0) return ctx.Fail("focus: which window? (title or HWND from `windows`)");
-        var w = FindWindow(string.Join(' ', args));
+        var w = FindWindow(string.Join(' ', args), false, out var choice);
         if (w == null) return ctx.Fail($"focus: no window matches '{string.Join(' ', args)}' (see `windows`)." + UntitledHint());
+        if (choice != null) ctx.Out.WriteLine(choice);
         if (IsOwnWindow(w.Hwnd)) return ctx.Fail("focus: that is agentprobe's own window on the target; it is not brought to the front remotely.");
         await Task.Yield();
         ctx.Out.WriteLine(BringToFront(w.Hwnd) ? $"focused \"{Format.Clip(w.Title, 60)}\"" : $"asked Windows to focus \"{Format.Clip(w.Title, 60)}\" but it refused (elevated window?)");

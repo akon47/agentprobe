@@ -290,8 +290,13 @@ internal static unsafe partial class UiaTools
                   "or the window has more controls than can be read in that time (a smaller --depth, or the HWND of a part of it).");
     }
 
+    /// <summary>When several windows had the name: which was taken, for the answer (set by <see cref="RootFor"/> on this thread).</summary>
+    [ThreadStatic]
+    private static string? _windowChoice;
+
     private static nint RootFor(nint automation, string? window, out string title, out string error, out nint hwnd)
     {
+        _windowChoice = null;
         error = "";
         title = "";
         hwnd = 0;
@@ -311,7 +316,7 @@ internal static unsafe partial class UiaTools
         else
         {
             // By title, or for a window without one by its class (as `windows` shows it in brackets).
-            var match = UiTools.FindWindow(window, skipOwn: true);
+            var match = UiTools.FindWindow(window, true, out _windowChoice);
             if (match == null)
             {
                 error = $"ui: no window matches '{window}' (see `windows`)." + UiTools.UntitledHint();
@@ -571,11 +576,13 @@ internal static unsafe partial class UiaTools
         var nth = a.Has("nth") ? a.GetInt("nth", 0) : (int?)null;
         if (nth is < 1) return Task.FromResult(ctx.Fail("ui: --nth wants a number from 1."));
         if (a.Flag("diff") && (isAction || grep != null)) return Task.FromResult(ctx.Fail("ui --diff compares two listings of a window: it goes with `ui [window]`, not with --grep or an action (an action says what changed by itself)."));
+        string? picked = null; // several windows had that name: which one was taken
         var (code, text) = OnComThread(automation =>
         {
             _withClass = withClass;
             _withPos = withPos;
             var root = RootFor(automation, window, out var title, out var error, out var hwnd);
+            picked = _windowChoice;
             if (root == 0) return (2, error);
             var listingTitle = title.Length > 0 ? title : "\0" + $"0x{(long)hwnd:X} [{Format.Clip(UiTools.ClassOf(hwnd), 50)}]"; // a window without a title: by handle and class
             var nodes = Walk(automation, root, a.GetInt("depth", isAction || grep != null ? 40 : 12), walkLimit, a.Flag("all") || isAction || grep != null, out var deeper);
@@ -598,6 +605,7 @@ internal static unsafe partial class UiaTools
             }
         }, grep != null ? 60 : isAction ? 30 : 20);
 
+        if (picked != null) text = picked + "\n" + text;
         (code == 0 ? ctx.Out : ctx.Err).WriteLine(text.TrimEnd());
         return Task.FromResult(code);
     }

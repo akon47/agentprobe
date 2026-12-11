@@ -325,8 +325,9 @@ internal static class RecordTools
                 string what;
                 if (a.Get("window") is { } title)
                 {
-                    var w = UiTools.FindWindow(title);
+                    var w = UiTools.FindWindow(title, false, out var choice);
                     if (w == null) return ctx.Fail($"record: no window matches '{title}' (see `windows`)." + UiTools.UntitledHint());
+                    if (choice != null) ctx.Out.WriteLine(choice);
                     if (w.Minimized) return ctx.Fail($"record: \"{w.Title}\" is minimized: there is nothing to see. `focus` it first.");
                     (hwnd, area, what) = (w.Hwnd, w.Rect, $"window \"{Format.Clip(w.Title, 50)}\" (as it draws itself; a dialog it opens is a window of its own, listed when it comes and goes)");
                 }

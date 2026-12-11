@@ -516,7 +516,7 @@ Start-Sleep 600
 
             # The per-process counter also counts textures a process opened from another one: a process can show more
             # than its whole card holds. Such a figure is marked, and only such a one, against the adapter's own counter.
-            $cardUse = 0; foreach ($s in (Get-Counter '\GPU Adapter Memory(*)\Dedicated Usage' -ErrorAction SilentlyContinue).CounterSamples) { $cardUse = [Math]::Max($cardUse, $s.CookedValue) }
+            [double]$cardUse = 0; foreach ($s in (Get-Counter '\GPU Adapter Memory(*)\Dedicated Usage' -ErrorAction SilentlyContinue).CounterSamples) { $cardUse = [Math]::Max($cardUse, $s.CookedValue) }
             $gpuLine = ($r.Out -split "`n" | Where-Object { $_ -match '^\s+gpu\s' })
             if ($cardUse -gt 0 -and $most.Value -gt $cardUse * 1.2 + 128MB) {
                 Check 'proc: a process''s video memory above what its card holds is marked as counted with shared textures' ($gpuLine -match 'more than the whole card holds \(it uses \S+' -and $gpuLine -match 'not memory the process holds') $gpuLine
@@ -827,6 +827,8 @@ Start-Sleep 600
     Check 'key takes --no-watch (it is not refused as an unknown option)' ($r.Code -eq 2 -and $r.Out -match 'which key\?' -and $r.Out -notmatch 'unknown option') "$($r.Code) $($r.Out)"
     $r = AP -t local type --no-watch
     Check 'type: --no-watch is not text (with nothing else, there is no text)' ($r.Code -eq 2 -and $r.Out -match 'no text') "$($r.Code) $($r.Out)"
+    $r = AP -t local type 'probe-text' --no-watch --window 'Notepad'
+    Check 'type with another command''s option (--window): refused before anything is typed' ($r.Code -eq 2 -and $r.Out -match "'--window' is an option of other commands, not of type: nothing was typed" -and $r.Out -match 'type -- <text>') "$($r.Code) $($r.Out)"
     $r = AP -t local wait --exit 1 --timeout 1h30m
     Check 'a length of time in several parts (1h30m) is taken' ($r.Code -eq 0) "$($r.Code) $($r.Out)"
     $r = AP -t local screenshot --region 0 0 40 30 --stats
@@ -1419,6 +1421,22 @@ $u.Controls.Add($box); $u.Controls.Add($long); $u.Controls.Add($toast)
     Check 'ui of a window that does not exist (any more): says it is gone, not "elevated?"' ($r.Code -ne 0 -and $r.Out -match 'that window is gone' -and $r.Out -notmatch 'elevated') $r.Out
     $r = AP -t local ui get Edit:1 --window ([Convert]::ToInt64($uHwnd.Substring(2), 16))
     Check 'a window handle given as a decimal number (what PowerShell makes of an unquoted 0x...) is found' ($r.Code -eq 0 -and $r.Out -match '=apverify-unnamed') $r.Out
+    $sameScript = Join-Path $work 'same.ps1'
+    @'
+param($State)
+Add-Type -AssemblyName System.Windows.Forms
+$f = New-Object Windows.Forms.Form; $f.Text = 'AP Same Title'; $f.Width = 300; $f.Height = 150; $f.StartPosition = 'Manual'; $f.Left = 900; $f.Top = 200
+if ($State -eq 'min') { $f.WindowState = 'Minimized' }
+[Windows.Forms.Application]::Run($f)
+'@ | Set-Content $sameScript -Encoding UTF8
+    $sameMin = Start-Process powershell -ArgumentList '-NoProfile', '-STA', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-File', "`"$sameScript`"", '-State', 'min' -PassThru
+    $sameOn = Start-Process powershell -ArgumentList '-NoProfile', '-STA', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-File', "`"$sameScript`"", '-State', 'on' -PassThru
+    $script:extra += $sameMin, $sameOn
+    $both = $false; 1..40 | ForEach-Object { if (-not $both) { Start-Sleep -Milliseconds 250; $both = @((AP -t local windows 'AP Same Title').Out -split "`n" | Where-Object { $_ -match 'AP Same Title' }).Count -ge 2 } }
+    $r = AP -t local ui 'AP Same Title'
+    Check 'ui with a title two windows have: the one on the screen is taken, and the answer names the other' ($both -and $r.Out -match "(?m)^\[2 windows match 'AP Same Title': took 0x[0-9A-F]+ \(powershell\.exe pid $($sameOn.Id), [^)]*\); also 0x[0-9A-F]+ \(powershell\.exe pid $($sameMin.Id), minimized\)") $r.Out
+    Stop-Process -Id $sameMin.Id, $sameOn.Id -Force -ErrorAction SilentlyContinue
+
     $r = AP -t local triage $untitled.Id
     Check 'triage <app>: the windows it shows, with what they say, and a finding when it shows only a small one' ($r.Out -match "(?m)^window\s+$uHwnd \[WindowsForms10\.Window[^\]]*\] $uSize" -and $r.Out -match '(?m)^\s+Edit =apverify-unnamed\s*$' -and $r.Out -match '(?m)^\s+Button "Toast"' -and $r.Out -match "shows only a $uSize window \($uHwnd, above\)") $r.Out
     Stop-Process -Id $untitled.Id -Force -ErrorAction SilentlyContinue
@@ -2088,7 +2106,7 @@ Start-Sleep 60
                     # same on every PC (a row is cut at a fixed width, so a text with the work folder's path in it is not).
                     $r = AP trace --status thrown --max 60
                     if ($started -match 'tracing what fails \([^)]*\.NET exceptions') {
-                        Check 'trace: a .NET exception the program caught itself, with its type and message' ($r.Out -match "(?m)^EXCEPTION THROWN\s+\d+\s+powershell\.exe\s+\.NET throw\s+System\.Management\.Automation\.RuntimeException: apverify-swallowed-$tguid\s*$" -and $r.Out -match '(?m)^EXCEPTION THROWN\s+\d+\s+powershell\.exe\s+\.NET throw\s+System\.IO\.FileNotFoundException: ') $r.Out
+                        Check 'trace: a .NET exception the program caught itself, with its type and message' ($r.Out -match "(?m)^EXCEPTION THROWN\s+\d+(\s+\d+\+?)?\s+powershell\.exe\s+\.NET throw\s+System\.Management\.Automation\.RuntimeException: apverify-swallowed-$tguid\s*$" -and $r.Out -match '(?m)^EXCEPTION THROWN\s+\d+(\s+\d+\+?)?\s+powershell\.exe\s+\.NET throw\s+System\.IO\.FileNotFoundException: ') $r.Out
                         Check 'trace --status thrown: only the exceptions' ($r.Out -notmatch '(?m)^(DNS: NAME DOES NOT EXIST|CONNECTION REFUSED|NAME NOT FOUND)\s') $r.Out
                     } else {
                         Check 'trace: .NET exceptions that could not be traced are named as not traced' ($started -match '(?m)^NOT traced: .*\.NET exceptions') $started
@@ -2112,10 +2130,34 @@ Start-Sleep 60
                 if ($r.Code -eq 0 -and $r.Out -match 'tracing what fails \(\.NET exceptions\)') {
                     Start-Sleep 4   # several throws, and ETW delivers events up to a second or two late
                     $r = AP trace stop
-                    Check 'trace --exceptions --stacks: the exception and the top frames of where it was first thrown, named from the live process' ($r.Out -match "(?m)^EXCEPTION THROWN\s+\d+\s+powershell\.exe\s+\.NET throw\s+System\.IO\.FileNotFoundException: " -and $r.Out -match '(?m)^where each was first thrown' -and $r.Out -match '(?m)^\s+at System\.IO\.(__Error|FileStream|File)\.' -and $r.Out -match "pid $($thrower.Id) was paused for \d+ ms" -and $r.Out -match "(?m)^first \.NET exception seen: powershell\.exe \($($thrower.Id)\) thrown \S+ after the start") $r.Out
+                    Check 'trace --exceptions --stacks: the exception and the top frames of where it was first thrown, named from the live process' ($r.Out -match "(?m)^EXCEPTION THROWN\s+\d+(\s+\d+\+?)?\s+powershell\.exe\s+\.NET throw\s+System\.IO\.FileNotFoundException: " -and $r.Out -match '(?m)^where each was first thrown' -and $r.Out -match '(?m)^\s+at System\.IO\.(__Error|FileStream|File)\.' -and $r.Out -match "pid $($thrower.Id) was paused for \d+ ms" -and $r.Out -match "(?m)^first \.NET exception seen: powershell\.exe \($($thrower.Id)\) thrown \S+ after the start") $r.Out
                 } else {
                     Check 'trace start --exceptions --stacks: refused only when .NET exceptions cannot be traced at all' ($r.Code -eq 2) "$($r.Code) $($r.Out)"
                 }
+                # An async method throws its exception again at each await it passes: one failure, several throws.
+                $burstScript = Join-Path $work 'burst.ps1'
+                @"
+Add-Type -TypeDefinition 'using System; using System.Threading.Tasks; public static class ApBurst { static async Task A() { await Task.Yield(); throw new InvalidOperationException("apverify-burst"); } static async Task B() { await A(); } static async Task C() { await B(); } public static void Run() { try { C().GetAwaiter().GetResult(); } catch { } } }'
+Set-Content '$work\burst-ready.txt' 'ready'
+while (-not (Test-Path '$work\burst-go.txt')) { Start-Sleep -Milliseconds 100 }
+1..3 | ForEach-Object { [ApBurst]::Run(); Start-Sleep -Milliseconds 800 }
+Set-Content '$work\burst-done.txt' 'done'
+Start-Sleep 60
+"@ | Set-Content $burstScript -Encoding UTF8
+                $burster = Start-Process powershell -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$burstScript`"" -WindowStyle Hidden -PassThru
+                $script:extra += $burster
+                1..60 | ForEach-Object { if (-not (Test-Path "$work\burst-ready.txt")) { Start-Sleep -Milliseconds 250 } }
+                $r = AP trace start $burster.Id --exceptions
+                if ($r.Code -eq 0) {
+                    Set-Content "$work\burst-go.txt" 'go'
+                    1..40 | ForEach-Object { if (-not (Test-Path "$work\burst-done.txt")) { Start-Sleep -Milliseconds 250 } }
+                    Start-Sleep 2
+                    $r = AP trace stop
+                    $row = ($r.Out -split "`n" | Where-Object { $_ -match 'InvalidOperationException: apverify-burst' } | Select-Object -First 1)
+                    Check 'trace: the throws of one exception passed up through async methods are counted, and the bursts they came in' ($row -match '^EXCEPTION THROWN\s+(\d+)\s+(\d+)\s+powershell\.exe' -and [int]$Matches[1] -gt [int]$Matches[2] -and [int]$Matches[2] -eq 3 -and $r.Out -match '(?m)^BURSTS: ') $r.Out
+                }
+                Stop-Process -Id $burster.Id -Force -ErrorAction SilentlyContinue
+
                 $r = AP trace start $thrower.Id --files --stacks
                 Check 'trace --stacks without --exceptions: refused, it is about exceptions' ($r.Code -eq 2 -and $r.Out -match '--stacks is about \.NET exceptions') "$($r.Code) $($r.Out)"
                 Stop-Process -Id $thrower.Id -Force -ErrorAction SilentlyContinue

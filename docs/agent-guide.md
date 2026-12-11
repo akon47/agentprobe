@@ -163,7 +163,9 @@ its first line says so.
 A window is named by its title or part of it, or by its handle (`0x403A6`). Many dialogs, login and splash screens
 of WPF apps have no title: `windows` lists such a window by its class in brackets
 (`[HwndWrapper[MyApp;;5f1c…]]`), and `ui`, `screenshot --window` and `focus` find it by that class, pasted as it is
-or by part of it.
+or by part of it. When several windows fit the name (a dialog titled "Settings" and the Windows Settings app), the one
+in front is taken, else one of the program in front, else one on the screen, and the answer names the others: give
+the handle (0x...) for another.
 
 What `ui` leaves out, to keep it short:
 - positions. `ui --pos` adds each control's center as `@x,y` (screen coordinates); `ui get <name>` always has it,
@@ -200,8 +202,9 @@ Fall back to `screenshot` then `click <x> <y>` (coordinates of that image; `--ho
 tooltips and hover states). The `@x,y` that `ui --pos` prints are SCREEN coordinates, not screenshot pixels: pass
 them as `click @x,y`, never as two plain numbers after a scaled screenshot (a point outside the desktop is refused).
 `type <text>` types literally, apart from `--no-watch` (`type -- <text>` types even that; use `key enter` /
-`key tab` for those keys), `key ctrl+s`, `focus <title>` when a
-control has no name. Prefer `windows` and `wait --window` over screenshots when you only need to know that
+`key tab` for those keys). A word by which other commands pick a window (`--window`, `--pid`) is refused before
+anything is typed: `type` goes to the window in front. `key ctrl+s` presses keys; `focus <title>` brings the
+window forward when a control has no name to act on. Prefer `windows` and `wait --window` over screenshots when you only need to know that
 something appeared.
 
 A click goes to whatever window is in front at that point, which need not be the one you read the coordinates
@@ -479,7 +482,9 @@ the .NET runtime when the exception is thrown, and named when you ask for the re
 (paused for the time the answer gives). A process that has ended by then can no longer have its frames named.
 Trace events come about a second after they happen, and a .NET runtime takes the trace a moment after `trace start`:
 for the processes named in `trace start`, the report says when the first exception of each was thrown. An exception
-you caused before that time may not have been seen: cause it again.
+you caused before that time may not have been seen: cause it again. An async method throws an exception again at
+each await it passes on its way up, within milliseconds: the report counts the throws (N) and, when they came in
+fewer runs, the BURSTS (throws within 0.1 s of a burst's first count once), an estimate of the failures.
 
 The hang line added to an answer is Windows' own verdict (the window has not taken a message for 5 seconds), told
 once per window. A UI thread that waits inside a .NET `lock` still pumps messages and is never called hung: `stacks`

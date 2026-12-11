@@ -349,6 +349,7 @@ internal sealed unsafe partial class AccessTracer : IDisposable
             if (type.Length == 0) return;
             var what = message.Length > 0 ? $"{type}: {message}" : type;
             Count(pid, ".NET throw", what, 0xE0434352);
+            Burst(pid, what, EventTime(record));
             if (Stacks)
             {
                 // Every throw on a thread decides what the runtime's stack walk that follows it belongs to: a walk
@@ -468,6 +469,49 @@ internal sealed unsafe partial class AccessTracer : IDisposable
         }
 
         return null;
+    }
+
+    /// <summary>
+    /// When each exception was thrown (the event's own time), to count its throws in bursts at report time: an async
+    /// method throws the exception again at each await it passes on its way up, all within milliseconds, so one
+    /// failure can be a dozen throws. The event does not say whether it is the same object; the time tells. Events of
+    /// a real-time session do not come in time order, so the times are kept and sorted, not compared as they come.
+    /// </summary>
+    private readonly ConcurrentDictionary<(string process, string what), List<DateTime>> _throwTimes = new();
+
+    private const int MaxThrowTimes = 5000;
+    private static readonly TimeSpan BurstSpan = TimeSpan.FromMilliseconds(100);
+
+    private void Burst(int pid, string what, DateTime at)
+    {
+        if (_failures.Count > 50000) return; // as Count: enough to report
+        var process = _processes.TryGetValue(pid, out var p) ? p.name : pid.ToString();
+        var times = _throwTimes.GetOrAdd((process, what), _ => []);
+        lock (times)
+        {
+            if (times.Count < MaxThrowTimes) times.Add(at);
+        }
+    }
+
+    /// <summary>The bursts of one row: throws within 0.1 s of the first throw of a burst count once. Null when not known; "5000+" style when cut.</summary>
+    private string? Bursts(string process, string what, int count)
+    {
+        if (!_throwTimes.TryGetValue((process, what), out var list)) return null;
+        DateTime[] times;
+        lock (list) times = [.. list];
+        if (times.Length == 0) return null;
+        Array.Sort(times);
+        var bursts = 1;
+        var start = times[0];
+        foreach (var t in times.Skip(1))
+        {
+            if (t - start <= BurstSpan) continue;
+            bursts++;
+            start = t;
+        }
+
+        bursts = Math.Min(bursts, count); // the throws were counted a moment before: never more bursts than throws
+        return times.Length >= MaxThrowTimes ? $"{bursts}+" : bursts.ToString();
     }
 
     private void Count(int pid, string kind, string path, uint status)
@@ -727,9 +771,20 @@ internal sealed unsafe partial class AccessTracer : IDisposable
         static int Rank(uint s) => s is 0xC0000022 or 0xC0000043 or 0xC0000061 or 0xC000007F or 0xC00000A2 or 0xC0000054 or 0xC0000236 or 0xC00000B5 or 0xC000023C or 0xC000023D or 0xC000023F ? 0
             : s is 0xC0000034 or 0xC000003A or 0xC000000F or 9501 ? 2 : 1;
         var ordered = rows.OrderBy(f => Rank(f.status)).ThenBy(f => f.kind.StartsWith("reg", StringComparison.Ordinal)).ThenByDescending(f => f.count).ToList();
-        var t = new Table("RESULT", ">N", "PROCESS", "WHAT", "PATH");
-        foreach (var f in ordered.Take(max)) t.Add(StatusName(f.status), f.count, f.process, f.kind, Format.Clip(f.path, 150));
+        // Exceptions an async method threw again on its way up: their throws, and in how many bursts they came.
+        var shown = ordered.Take(max).ToList();
+        var bursts = shown.ToDictionary(f => f, f => f.status == 0xE0434352 ? Bursts(f.process, f.path, f.count) : null);
+        var anyRethrown = shown.Any(f => bursts[f] is { } b && int.TryParse(b.TrimEnd('+'), out var n) && n < f.count);
+        var t = anyRethrown ? new Table("RESULT", ">N", ">BURSTS", "PROCESS", "WHAT", "PATH") : new Table("RESULT", ">N", "PROCESS", "WHAT", "PATH");
+        foreach (var f in shown)
+        {
+            if (anyRethrown) t.Add(StatusName(f.status), f.count, bursts[f] ?? "", f.process, f.kind, Format.Clip(f.path, 150));
+            else t.Add(StatusName(f.status), f.count, f.process, f.kind, Format.Clip(f.path, 150));
+        }
+
         sb.Append(t.ToString());
+        if (anyRethrown)
+            sb.Append("BURSTS: throws of the same exception within 0.1 s of a burst's first count once. An async method throws an exception again at each await it passes on its way up, within milliseconds: then each burst is likely one failure thrown about N/BURSTS times. BURSTS is an estimate of the failures: ones less than 0.1 s apart count together, and one whose throws take longer than 0.1 s counts more than once.\n");
         if (ordered.Count > max) sb.Append($"… {ordered.Count - max} more places (--grep <text>, --status denied|notfound, or --max N)\n");
         if (Stacks) sb.Append(ThrowSites(ordered.Take(max).Where(f => f.status == 0xE0434352).Select(f => (f.process, f.path)).ToList()));
         sb.Append(lostNote);

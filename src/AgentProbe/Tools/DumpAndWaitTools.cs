@@ -152,6 +152,7 @@ internal static class WaitTool
         var timeout = a.GetDuration("timeout") ?? TimeSpan.FromSeconds(expect ? 5 : 60);
         var checks = new List<(string name, Func<bool> met)>();
         using var owned = new OwnedHandles(); // process handles opened to read exit codes; closed when this ends
+        string? windowChoice = null; // --in named a window several have: which was looked in (the last time)
         var notes = new Dictionary<string, Func<string>>(); // per condition: what is the case instead, for the answer when it is not met
         Func<string>? idleNote = null; // what --idle last measured, for the timeout message
 
@@ -177,7 +178,8 @@ internal static class WaitTool
             notes[name] = () => reads;
             checks.Add((name, () =>
             {
-                var probe = UiaTools.Probe(a.Get("in"), control);
+                var probe = UiaTools.Probe(a.Get("in"), control, 1, out var picked);
+                if (picked != null) windowChoice = picked;
                 if (probe.status != 0)
                 {
                     reads = probe.status == 1 ? probe.text : "the window could not be looked in: " + probe.text;
@@ -202,7 +204,8 @@ internal static class WaitTool
             notes[name] = () => reads;
             checks.Add((name, () =>
             {
-                var probe = UiaTools.Probe(a.Get("in"), absent);
+                var probe = UiaTools.Probe(a.Get("in"), absent, 1, out var picked);
+                if (picked != null) windowChoice = picked;
                 if (probe.status == 1 || (probe.status == 0 && probe.offscreen)) return true;
                 if (probe.status == 0)
                 {
@@ -374,6 +377,7 @@ internal static class WaitTool
                 ctx.Out.WriteLine(expect
                     ? $"ok: {Met()}{(sw.Elapsed.TotalSeconds >= 1 ? $" (after {Format.Duration(sw.Elapsed)})" : "")}"
                     : $"ok after {Format.Duration(sw.Elapsed)}: {Met()}");
+                if (windowChoice != null) ctx.Out.WriteLine(windowChoice);
                 return 0;
             }
 
@@ -383,6 +387,7 @@ internal static class WaitTool
                 ctx.Out.WriteLine(expect
                     ? $"FAILED after {Format.Duration(timeout)}: {Missing(pending)}{note}"
                     : $"timed out after {Format.Duration(timeout)}; still waiting for: {Missing(pending)}{note}");
+                if (windowChoice != null) ctx.Out.WriteLine(windowChoice);
                 return expect ? 1 : 124;
             }
 

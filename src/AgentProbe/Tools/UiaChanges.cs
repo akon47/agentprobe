@@ -463,8 +463,12 @@ internal static unsafe partial class UiaTools
     /// One control, looked up by name or #id as the actions do it. Status 0: found, with its line (no position)
     /// and where it is; 1: the window has no such control; 2: the window was not found or could not be read.
     /// </summary>
-    public static (int status, string text, RECT rect, nint hwnd, bool offscreen) Probe(string? window, string spec, int nth = 1)
+    public static (int status, string text, RECT rect, nint hwnd, bool offscreen) Probe(string? window, string spec, int nth = 1) => Probe(window, spec, nth, out _);
+
+    /// <param name="choice">When several windows had that name: which was taken, for the answer.</param>
+    public static (int status, string text, RECT rect, nint hwnd, bool offscreen) Probe(string? window, string spec, int nth, out string? choice)
     {
+        string? picked = null;
         RECT rect = default;
         nint found = 0;
         var off = false;
@@ -472,6 +476,7 @@ internal static unsafe partial class UiaTools
         {
             (_withClass, _withPos) = (false, false);
             var root = RootFor(automation, window, out var title, out var error, out var hwnd);
+            picked = _windowChoice;
             if (root == 0) return (2, error);
             var nodes = Walk(automation, root, 40, 4000, true, out _);
             try
@@ -489,6 +494,7 @@ internal static unsafe partial class UiaTools
                 foreach (var n in nodes) Release(n.Element);
             }
         }, 15);
+        choice = picked;
         return (code == 0 ? 0 : code == 1 && text.StartsWith("no control", StringComparison.Ordinal) ? 1 : 2, text, rect, found, off);
     }
 }
