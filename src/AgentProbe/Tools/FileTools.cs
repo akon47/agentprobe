@@ -37,7 +37,7 @@ internal static partial class FileTools
             """, LsAsync) { Quiet = true },
         new("read", "Files", "Read a text file, or just the part you need",
             """
-            read <file> [--tail N] [--head N] [--lines 100-180] [--grep REGEX] [--between 12:02 12:05] [--new] [--no-fold]
+            read <file> [--tail N] [--head N] [--lines 100-180] [--grep REGEX] [--between 12:02 12:05 | --since 12:02] [--new] [--no-fold]
               --new    only complete lines appended since the last `read --new` of this file (first call: last 40 lines).
                        Ideal for following a log between test steps without re-reading it.
               --grep   matching lines with line numbers; the WHOLE file is searched whatever its size.
@@ -47,6 +47,8 @@ internal static partial class FileTools
                        starts within its first 48 characters ("1:05:03 PM" is read as 13:05:03); a line without one
                        (a stack trace) belongs to the line before it. It is the time of day only: in a log of several
                        days, every day's span is shown. Combines with --grep and --lines, not with --new.
+              --since  the log lines from a time of day on (--since 12:02 or 12:02:30), by the same rule as
+                       --between; --since 10m counts back from the target's clock (less than a day).
               Log lines (ones that start with a time of day) that come four or more in a row and differ only in
               their numbers (the same error every second) are printed as the first one and a line that says how
               many followed and gives the last; --no-fold prints them all. Other lines are never folded.
@@ -156,6 +158,40 @@ internal static partial class FileTools
                 return Task.FromResult(ctx.Fail("read: --between wants two times of day: --between 12:02 12:05   (HH:MM or HH:MM:SS)"));
             (betweenFrom, betweenTo) = (t0, t1);
             if (a.Flag("new")) return Task.FromResult(ctx.Fail("read: --between goes through the whole file and does not combine with --new (which reads only what was appended)."));
+        }
+
+        // --since 07:40[:10]: the lines from that time of day on. --since 10m: from that long ago by the target's clock.
+        var sinceNote = "";
+        if (a.Get("since") is { } sinceText)
+        {
+            if (between) return Task.FromResult(ctx.Fail("read: --since and --between both say where to start: give one of them."));
+            if (a.Flag("new")) return Task.FromResult(ctx.Fail("read: --since goes through the whole file and does not combine with --new (which reads only what was appended)."));
+            if (TimeOfDay(sinceText) is { } from)
+            {
+                // A time of day only: the lines of every day from that time on (a log line has no date).
+                (betweenFrom, betweenTo) = (from, TimeSpan.FromDays(1));
+                if (from > DateTime.Now.TimeOfDay + TimeSpan.FromMinutes(1))
+                    sinceNote = $"--since {sinceText} is later than the target's clock ({DateTime.Now:HH:mm:ss}): these are lines of an earlier day, and the ones after midnight are not among them. --since 30m counts back from now";
+            }
+            else if (ArgParser.ParseDuration(sinceText) is { } ago && !sinceText.Contains(':'))
+            {
+                if (ago >= TimeSpan.FromDays(1) || ago <= TimeSpan.Zero)
+                    return Task.FromResult(ctx.Fail($"read: --since {sinceText}: a log line has only a time of day to go by, so --since reaches back less than a day (use --lines, --tail or --between for more)."));
+                var now = DateTime.Now.TimeOfDay;
+                var back = now - ago;
+
+                // Up to now (and a minute): later times of day are an earlier day's lines in a log of several days.
+                var until = now + TimeSpan.FromMinutes(1);
+                if (until >= TimeSpan.FromDays(1)) until -= TimeSpan.FromDays(1);
+                (betweenFrom, betweenTo) = back >= TimeSpan.Zero ? (back, until) : (back + TimeSpan.FromDays(1), until); // across midnight: from yesterday's evening to now
+                sinceNote = $"--since {sinceText}: lines from {betweenFrom:hh\\:mm\\:ss} up to now by the target's clock (a log written in another time zone, UTC for one, is off by that much)";
+            }
+            else
+            {
+                return Task.FromResult(ctx.Fail($"read: --since wants a time of day (07:40 or 07:40:10) or a length of time back from now (10m, 2h); '{sinceText}' is neither. Nothing was read."));
+            }
+
+            between = true;
         }
 
         if (a.Positionals.Count == 0) return Task.FromResult(ctx.Fail("read: which file?"));
@@ -289,8 +325,10 @@ internal static partial class FileTools
             var where = hasRange ? $"of lines {rangeFrom}-{rangeTo}" : "of this file";
             note = timed == 0
                 ? $"[no line {where} has a time of day (HH:MM or HH:MM:SS) within its first 48 characters: --between has nothing to go by]"
-                : $"[no {(grep != null ? "matching " : "")}line from {Clock(betweenFrom)} up to {Clock(betweenTo)}; the {timed} lines {where} that have a time run from {Clock(firstTime!.Value)} to {Clock(lastTime!.Value)}]";
+                : $"[no {(grep != null ? "matching " : "")}line from {Clock(betweenFrom)}{(betweenTo >= TimeSpan.FromDays(1) ? " on" : $" up to {Clock(betweenTo)}")}; the {timed} lines {where} that have a time run from {Clock(firstTime!.Value)} to {Clock(lastTime!.Value)}]";
         }
+
+        if (sinceNote.Length > 0 && shown.Count > 0) note = note.Length > 0 ? note + " [" + sinceNote + "]" : "[" + sinceNote + "]";
 
         var sb = new StringBuilder();
         var printed = shown.Select(l => (numbered ? $"{l.no}: {l.text}" : l.text, l.text)).ToList();

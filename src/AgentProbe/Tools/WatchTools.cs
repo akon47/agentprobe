@@ -98,6 +98,12 @@ internal sealed class Watcher : IDisposable
         public long LastCpu;
         public ProcessEntry Latest = null!;
         public readonly Series Private = new(), Handles = new(), Threads = new(), Gdi = new(), User = new(), Cpu = new(), GpuMemory = new(), Gpu = new();
+
+        /// <summary>The video memory of the whole card the process uses (all processes), and the process's own on that card.</summary>
+        public readonly Series CardMemory = new(), OnCard = new();
+        public string? Luid;
+        public long Dedicated; // the process's dedicated video memory at the last sample
+        public long CardDedicated; // the card's dedicated memory in use at the last sample
         public long FirstPrivate, FirstHandles;
         public bool Focus;
 
@@ -176,11 +182,13 @@ internal sealed class Watcher : IDisposable
             // Video memory and GPU engines of the watched processes (once per sample; nothing when the PC has no GPU counters).
             Dictionary<int, (long dedicated, long shared)> video = [];
             Dictionary<int, (double percent, string engine)> engines = [];
+            Dictionary<string, (long dedicated, long shared)> cards = [];
             if (_gpu != null && _focus.Count > 0)
             {
                 _gpu.Collect();
                 video = _gpu.Memory();
                 engines = _gpu.Engines();
+                cards = _gpu.Adapters();
             }
 
             _samples++;
@@ -234,7 +242,20 @@ internal sealed class Watcher : IDisposable
                     }
 
                     // A process that has never touched the GPU has no counter instance: it gets no gpu numbers at all.
-                    if (video.TryGetValue(p.Pid, out var v) || tr.GpuMemory.Points.Count > 0) tr.GpuMemory.Add(t, v.dedicated + v.shared);
+                    if (video.TryGetValue(p.Pid, out var v) || tr.GpuMemory.Points.Count > 0)
+                    {
+                        tr.GpuMemory.Add(t, v.dedicated + v.shared);
+                        tr.Dedicated = v.dedicated;
+                        tr.Luid = _gpu?.LuidOf(p.Pid) ?? tr.Luid;
+                        if (tr.Luid != null && cards.TryGetValue(tr.Luid, out var card) && _gpu != null)
+                        {
+                            var own = _gpu.OnCard(p.Pid);
+                            tr.CardMemory.Add(t, card.dedicated + card.shared);
+                            tr.OnCard.Add(t, own.dedicated + own.shared);
+                            tr.CardDedicated = card.dedicated;
+                        }
+                    }
+
                     if (!first && (engines.TryGetValue(p.Pid, out var e) || tr.Gpu.Points.Count > 0 || tr.GpuMemory.Points.Count > 0)) tr.Gpu.Add(t, e.percent);
                 }
 
@@ -357,6 +378,36 @@ internal sealed class Watcher : IDisposable
         return text + ")";
     }
 
+    private static Dictionary<string, (string name, long vram)>? _cardsKnown;
+
+    /// <summary>
+    /// A process's video memory, checked against the card: Windows' per-process counter also counts textures the
+    /// process opened that another process made (a shared surface opened every frame), so it can grow far beyond what
+    /// the card holds while nothing leaks. When it is above the whole card's use, or grew much more than the card's
+    /// use did, the leak verdict is taken from the card's own figure instead, and the answer says so.
+    /// </summary>
+    private static string GpuMemoryText(Tracked tr)
+    {
+        var own = Growth("gpu memory", tr.GpuMemory, v => Format.Bytes((long)v), 4 << 20);
+        if (own.Length == 0 || tr.CardMemory.Points.Count < 2 || tr.OnCard.Points.Count < 2) return own;
+
+        // Compared on the one card: what the process counts there against what that card holds in all.
+        var grew = tr.OnCard.Last - tr.OnCard.First;
+        var cardGrew = tr.CardMemory.Last - tr.CardMemory.First;
+        _cardsKnown ??= DisplayInfo.GraphicsAdapters();
+        var known = tr.Luid != null && _cardsKnown.TryGetValue(tr.Luid, out var c) ? c : default;
+        var full = known.vram > 0 && tr.CardDedicated >= known.vram * 0.9; // a full card cannot show growth in its own figure
+        var above = tr.OnCard.Last > tr.CardMemory.Last + (64L << 20);
+        var outgrew = !full && grew > 64L << 20 && cardGrew < grew / 4;
+        if (!above && !outgrew) return own;
+        var vram = known.vram > 0 ? $", VRAM {Format.Bytes(known.vram)}" : "";
+        var trend = grew > 0 && tr.GpuMemory.Points.Count >= 8 && tr.GpuMemory.Seconds > 0 ? $" ({Format.SignedBytes((long)tr.GpuMemory.Trend().perMinute)}/min)" : "";
+        return $"gpu memory {Range(tr.GpuMemory, v => Format.Bytes((long)v))}{trend} ! " +
+               (above ? "more than the whole card holds" : "grew far more than the card's use did") +
+               ": the per-process counter also counts textures the process opened that another process made, not memory it holds; no leak verdict from it.  " +
+               Growth("card (all processes)", tr.CardMemory, v => Format.Bytes((long)v), 4 << 20) + vram;
+    }
+
     /// <param name="allEvents">List every event, also the starts and exits of unrelated processes that earlier reports left out.</param>
     public string Report(bool final, bool allEvents)
     {
@@ -378,7 +429,7 @@ internal sealed class Watcher : IDisposable
                     Growth("user", tr.User, v => v.ToString("0"), 20),
                     Growth("threads", tr.Threads, v => v.ToString("0"), 5),
                     tr.Cpu.Points.Count > 0 ? $"cpu avg {Format.Pct(tr.Cpu.Avg)}% max {Format.Pct(tr.Cpu.Max)}% of a core" : "",
-                    Growth("gpu memory", tr.GpuMemory, v => Format.Bytes((long)v), 4 << 20),
+                    GpuMemoryText(tr),
                     tr.Gpu.Points.Count > 0 && tr.Gpu.Max >= 0.1 ? $"gpu avg {Format.Pct(tr.Gpu.Avg)}% max {Format.Pct(tr.Gpu.Max)}% (busiest engine)" : "",
                 };
                 sb.Append($"{tr.Name}({tr.Pid}){state}  {string.Join("  ", parts.Where(p => p.Length > 0))}\n");
@@ -489,8 +540,9 @@ internal static class WatchTools
         switch (sub)
         {
             case "start":
+                var interval = a.GetDuration("interval") ?? TimeSpan.FromSeconds(2); // before the running watch is ended: a bad value changes nothing
                 watcher?.Dispose();
-                var interval = a.GetDuration("interval") ?? TimeSpan.FromSeconds(2);
+                ctx.Runtime.Watcher = null;
                 if (interval < TimeSpan.FromMilliseconds(250)) interval = TimeSpan.FromMilliseconds(250);
                 watcher = new Watcher(a.Positionals.Skip(1).ToList(), interval);
                 ctx.Runtime.Watcher = watcher;

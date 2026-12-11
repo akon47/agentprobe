@@ -67,7 +67,7 @@ internal static partial class InspectTools
         var matches = ProcessTools.Find(ProcessSnapshot.Take(true), a.Positionals[0]);
         if (matches.Count == 0) return Task.FromResult(ctx.Fail($"stacks: no process matches '{a.Positionals[0]}'."));
         var p = matches.OrderByDescending(m => m.PrivateBytes).First();
-        if (matches.Count > 1) ctx.Err.WriteLine($"[{matches.Count} processes match; using the largest, pid {p.Pid}]");
+        if (matches.Count > 1) ctx.Out.WriteLine($"[{matches.Count} processes match; using the largest, pid {p.Pid}]");
         if (p.Pid == Environment.ProcessId) return Task.FromResult(ctx.Fail("stacks: cannot walk agentprobe's own threads."));
 
         var process = Win32.OpenProcess(Win32.PROCESS_QUERY_INFORMATION | Win32.PROCESS_VM_READ, false, p.Pid);
@@ -554,7 +554,7 @@ internal static partial class InspectTools
         var matches = ProcessTools.Find(ProcessSnapshot.Take(), a.Positionals[0]);
         if (matches.Count == 0) return ctx.Fail($"vmmap: no process matches '{a.Positionals[0]}'.");
         var p = matches.OrderByDescending(m => m.PrivateBytes).First();
-        if (matches.Count > 1) ctx.Err.WriteLine($"[{matches.Count} processes match; using the largest, pid {p.Pid}]");
+        if (matches.Count > 1) ctx.Out.WriteLine($"[{matches.Count} processes match; using the largest, pid {p.Pid}]");
 
         var process = Win32.OpenProcess(Win32.PROCESS_QUERY_INFORMATION | Win32.PROCESS_VM_READ, false, p.Pid);
         if (process == 0) return ctx.Fail(ProcessTools.WhyNotOpen("vmmap", p.Name, p.Pid));
@@ -625,7 +625,7 @@ internal static partial class InspectTools
         var matches = ProcessTools.Find(ProcessSnapshot.Take(), a.Positionals[0]);
         if (matches.Count == 0) return ctx.Fail($"vmmap: no process matches '{a.Positionals[0]}'.");
         var p = matches.OrderByDescending(m => m.PrivateBytes).First();
-        if (matches.Count > 1) ctx.Err.WriteLine($"[{matches.Count} processes match; searching the largest, pid {p.Pid}]");
+        if (matches.Count > 1) ctx.Out.WriteLine($"[{matches.Count} processes match; searching the largest, pid {p.Pid}]");
         if (p.Pid == Environment.ProcessId) return ctx.Fail("vmmap --strings: not agentprobe's own memory.");
         var process = Win32.OpenProcess(Win32.PROCESS_QUERY_INFORMATION | Win32.PROCESS_VM_READ, false, p.Pid);
         if (process == 0) return ctx.Fail(ProcessTools.WhyNotOpen("vmmap", p.Name, p.Pid));

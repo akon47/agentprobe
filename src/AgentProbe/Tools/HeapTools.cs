@@ -241,7 +241,7 @@ internal static class HeapTools
         var matches = ProcessTools.Find(ProcessSnapshot.Take(), a.Positionals[0]);
         if (matches.Count == 0) return ctx.Fail($"heap: no process matches '{a.Positionals[0]}'.");
         var p = matches.OrderByDescending(m => m.PrivateBytes).First();
-        if (matches.Count > 1) ctx.Err.WriteLine($"[{matches.Count} processes match; reading the largest, pid {p.Pid}]");
+        if (matches.Count > 1) ctx.Out.WriteLine($"[{matches.Count} processes match; reading the largest, pid {p.Pid}]");
 
         var h = Win32.OpenProcess(Win32.PROCESS_QUERY_INFORMATION | Win32.PROCESS_VM_READ, false, p.Pid);
         if (h == 0) return ctx.Fail(ProcessTools.WhyNotOpen("heap", p.Name, p.Pid));

@@ -67,6 +67,58 @@ function AP {
     return @{ Out = ($out + $err.Result).Replace("`r`n", "`n").TrimEnd("`n"); Code = $p.ExitCode }
 }
 
+# AP with stdout and stderr kept apart: @{ Out; Err; Code }.
+function APSplit {
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $Exe
+    $psi.Arguments = ($args | ForEach-Object { Quote "$_" }) -join ' '
+    $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+    $psi.WorkingDirectory = (Get-Location).Path
+    $psi.StandardOutputEncoding = [Text.Encoding]::UTF8; $psi.StandardErrorEncoding = [Text.Encoding]::UTF8
+    $p = [System.Diagnostics.Process]::Start($psi)
+    $err = $p.StandardError.ReadToEndAsync()
+    $out = $p.StandardOutput.ReadToEnd()
+    $p.WaitForExit()
+    return @{ Out = $out.Replace("`r`n", "`n").TrimEnd("`n"); Err = $err.Result.Replace("`r`n", "`n").TrimEnd("`n"); Code = $p.ExitCode }
+}
+
+# AP with text piped into its stdin (as UTF-8 bytes): APIn <text> <arguments...>. No declared parameters: a
+# declared one would take any argument that starts like its name (-t).
+function APIn {
+    $text = [string]$args[0]
+    $rest = @($args | Select-Object -Skip 1)
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $Exe
+    $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+    $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+    $psi.Arguments = ($rest | ForEach-Object { Quote "$_" }) -join ' '
+    $psi.WorkingDirectory = (Get-Location).Path
+    $psi.StandardOutputEncoding = [Text.Encoding]::UTF8; $psi.StandardErrorEncoding = [Text.Encoding]::UTF8
+    $p = [System.Diagnostics.Process]::Start($psi)
+    $bytes = (New-Object System.Text.UTF8Encoding $false).GetBytes($text)
+    $p.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length); $p.StandardInput.Close()
+    $err = $p.StandardError.ReadToEndAsync()
+    $out = $p.StandardOutput.ReadToEnd()
+    $p.WaitForExit()
+    return @{ Out = ($out + $err.Result).Replace("`r`n", "`n").TrimEnd("`n"); Code = $p.ExitCode }
+}
+
+# AP with a command line written out as it is (to give it what Windows PowerShell 5.1 gives a program).
+function APRaw([string]$arguments) {
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $Exe; $psi.Arguments = $arguments
+    $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+    $psi.WorkingDirectory = (Get-Location).Path
+    $psi.StandardOutputEncoding = [Text.Encoding]::UTF8; $psi.StandardErrorEncoding = [Text.Encoding]::UTF8
+    $p = [System.Diagnostics.Process]::Start($psi)
+    $err = $p.StandardError.ReadToEndAsync()
+    $out = $p.StandardOutput.ReadToEnd()
+    $p.WaitForExit()
+    return @{ Out = ($out + $err.Result).Replace("`r`n", "`n").TrimEnd("`n"); Code = $p.ExitCode }
+}
+
 function Near([double]$a, [double]$b, [double]$relative, [double]$absolute) { [Math]::Abs($a - $b) -le [Math]::Max($absolute, [Math]::Abs($b) * $relative) }
 
 Write-Host "agentprobe $((AP version).Out) - $Exe"
@@ -241,6 +293,10 @@ Set-Content "$Dir\crash-tid.txt" ([ApCrash]::Tid)
         Check 'dump --analyze: the thread is the one that raised it' ($r.Out -match "in thread $crashTid\b" -and $r.Out -match "\.NET frames of thread $crashTid\b") $r.Out
         Check 'dump --analyze: the .NET frames of that thread have the method that threw' ($r.Out -match '(?m)^\s+ApCrash\.PlaceOrder\(System\.String\)\s*$') $r.Out
         Check 'dump --analyze: the native frames go on past the one that raised it (into the .NET runtime)' ($r.Out -match '(?m)^\s+KERNELBASE!RaiseException\+0x[0-9A-F]+\s*\n\s+clr[!+]') $r.Out
+        # Which file of each DLL on that stack was loaded, and its version: what the dump recorded, compared with the file.
+        $kb = (Get-Item "$env:WINDIR\System32\KernelBase.dll").VersionInfo
+        $kbVersion = "$($kb.FileMajorPart).$($kb.FileMinorPart).$($kb.FileBuildPart).$($kb.FilePrivatePart)"
+        Check 'dump --analyze: the DLLs on the crashed stack with the path and version that was loaded' ($r.Out -match '(?m)^modules on that stack' -and $r.Out -match "(?mi)^\s+KERNELBASE\s+C:\\Windows\\System32\\KERNELBASE\.dll\s+$([regex]::Escape($kbVersion))\b") "KernelBase $kbVersion`n$($r.Out)"
         $r = AP -t local dump --analyze "$work\native.dmp"
         Check 'dump --analyze: a native exception by its code and its name, in the thread that raised it' ($r.Code -eq 0 -and $r.Out -match '0xC0000094 integer divide by zero' -and $r.Out -match "in thread $crashTid\b" -and $r.Out.Contains('KERNELBASE!RaiseException')) $r.Out
         $r = AP -t local dump --analyze "$work\managed-small.dmp"
@@ -457,6 +513,18 @@ Start-Sleep 600
         if ($most -and $most.Value -gt 0) {
             $r = AP -t local proc $most.Key
             Check 'proc: dedicated video memory is what the performance counter says' ($r.Out -match '(?m)^\s+gpu\s+dedicated (\S+)' -and (Near (Size $Matches[1]) $most.Value 0.1 (8MB))) "$(($r.Out -split "`n" | Where-Object { $_ -match '^\s+gpu' }))  counter: $([int]($most.Value / 1MB))M"
+
+            # The per-process counter also counts textures a process opened from another one: a process can show more
+            # than its whole card holds. Such a figure is marked, and only such a one, against the adapter's own counter.
+            $cardUse = 0; foreach ($s in (Get-Counter '\GPU Adapter Memory(*)\Dedicated Usage' -ErrorAction SilentlyContinue).CounterSamples) { $cardUse = [Math]::Max($cardUse, $s.CookedValue) }
+            $gpuLine = ($r.Out -split "`n" | Where-Object { $_ -match '^\s+gpu\s' })
+            if ($cardUse -gt 0 -and $most.Value -gt $cardUse * 1.2 + 128MB) {
+                Check 'proc: a process''s video memory above what its card holds is marked as counted with shared textures' ($gpuLine -match 'more than the whole card holds \(it uses \S+' -and $gpuLine -match 'not memory the process holds') $gpuLine
+            } elseif ($cardUse -gt 0 -and $most.Value -lt $cardUse * 0.8) {
+                Check 'proc: video memory within what the card holds is not marked' ($gpuLine -notmatch 'more than the whole card') $gpuLine
+            }
+            $t = AP -t local top --gpu --top 40
+            Check 'top --gpu: a line with what each card holds in all, when the adapter counters are there' ($cardUse -eq 0 -or $t.Out -match '(?m)^gpu .+: dedicated \S+( of \S+ VRAM)? in use, shared \S+ \(all processes\)') $t.Out
         }
     }
 
@@ -511,6 +579,20 @@ Start-Sleep 600
     $r = AP -t local wait --port $port --timeout 5s
     Check 'wait --port succeeds' ($r.Code -eq 0) $r.Out
     $listener.Stop()
+
+    # Does the PC reach its network: the gateway (ARP), the DNS servers (a query each), a well-known name, and what
+    # Windows concludes. The answer is compared with what Windows itself says about the same adapter.
+    $route = Get-NetIPConfiguration -ErrorAction SilentlyContinue | Where-Object { $_.IPv4DefaultGateway -and $_.NetAdapter.Status -eq 'Up' } | Select-Object -First 1
+    $r = AP -t local triage
+    $netLine = ($r.Out -split "`n" | Where-Object { $_ -match '^net\s' } | Select-Object -First 1)
+    if ($route) {
+        $gw = $route.IPv4DefaultGateway.NextHop
+        Check 'triage: a net line with the default gateway, whether it answers, the DNS lookup and what Windows concludes' ($netLine -match "gw $([regex]::Escape($gw)) (answers|does NOT answer|\(not checked)" -and $netLine -match 'www\.msftconnecttest\.com (resolves|not resolved)' -and $netLine -match 'Windows: ') $netLine
+        $sys = (AP -t local sys).Out
+        Check 'sys: each net line names the gateway, marked when it did not answer' ($sys -match "(?m)^net\s+.*gw $([regex]::Escape($gw))( \((no answer|not checked[^)]*)\))?( dns |\s*$)") $sys
+    } else {
+        Check 'triage: without a default gateway the net line says so' ($netLine -match 'no gateway|no network adapter') $netLine
+    }
 
     # ------------------------------------------------------------------ the PC as a whole
     Write-Host "`nthe PC as a whole (event logs, starts and ends, drivers, devices, sensors)"
@@ -716,6 +798,33 @@ Start-Sleep 600
     Check 'read --between --lines: a line range that starts on a line without a time still knows whose line it is' ($r.Out.Trim() -eq "3:    at Some.Frame()`n4: [12:03:30.250] middle") $r.Out
     $r = AP -t local read $file --between 12:00 13:00
     Check 'read --between on a file without times says so, not "no lines"' ($r.Out -match 'no line of this file has a time of day') $r.Out
+
+    # --since: from a time of day on (it used to be ignored without a word, and the whole file came back).
+    $r = AP -t local read $timed --since 12:04:59
+    $sinceLines = ($r.Out -split "`n" | Where-Object { $_ -match '^\d+: ' }) -join "`n"
+    $laterNote = $r.Out -match 'is later than the target''s clock'
+    Check 'read --since HH:MM:SS: the lines from that time on, with the lines that belong to them (and a note when that time is later than the clock)' ($sinceLines -eq "5: 2026-01-01 12:04:59 last`n6: 2026-01-01 12:05:00 after`n7: no time, after`n8: 1/1/2026 1:03:00 PM afternoon" -and $laterNote -eq ((Get-Date).TimeOfDay -lt [TimeSpan]'12:03:59')) $r.Out
+    $now = Get-Date
+    if ($now.TimeOfDay.TotalMinutes -gt 40) {
+        $recent = Join-Path $work 'recent.log'
+        @("$($now.AddMinutes(-30).ToString('HH:mm:ss')) old", "$($now.AddMinutes(-2).ToString('HH:mm:ss')) new") | Set-Content $recent -Encoding UTF8
+        $r = AP -t local read $recent --since 10m
+        Check 'read --since 10m: counts back from the clock' ($r.Out -match '(?m)^2: .* new\s*$' -and $r.Out -notmatch ' old' -and $r.Out -match "--since 10m: lines from") $r.Out
+    }
+    $r = AP -t local read $timed --since 7:4x
+    Check 'read --since that is neither a time nor a length of time: an error, nothing read' ($r.Code -eq 2 -and $r.Out -match "--since wants a time of day .* '7:4x' is neither") "$($r.Code) $($r.Out)"
+    $r = AP -t local read $timed --sinze 10m
+    Check 'an option a command does not take is refused (exit 2), not ignored' ($r.Code -eq 2 -and $r.Out -match "read: unknown option '--sinze'\. Nothing was run") "$($r.Code) $($r.Out)"
+    $r = AP -t local wait --exit 1 --timeout soon
+    Check 'a duration that is not one is refused (exit 2), not replaced by the default' ($r.Code -eq 2 -and $r.Out -match "--timeout wants a length of time .* 'soon' is not one") "$($r.Code) $($r.Out)"
+    $r = AP -t local ls $work --top many
+    Check 'a number that is not one is refused (exit 2)' ($r.Code -eq 2 -and $r.Out -match "--top wants a whole number; 'many'") "$($r.Code) $($r.Out)"
+    $r = AP -t local read $timed --grep -- --sinze
+    Check 'an unknown option after an option whose value is -- is still found and refused' ($r.Code -eq 2 -and $r.Out -match "unknown option '--sinze'" -and $r.Out -match '--option=value') "$($r.Code) $($r.Out)"
+    $r = AP -t local screenshot --scale '0,5' --stats
+    Check 'a decimal number written with a comma is refused, not taken as 1' ($r.Code -eq 2 -and $r.Out -match "--scale wants a number like 0\.5; '0,5'") "$($r.Code) $($r.Out)"
+    $r = AP -t local screenshot --region 0 0 40 30 --stats
+    Check 'screenshot --region as four words (PowerShell can split X,Y,W,H): the same as with commas' ($r.Code -eq 0 -and $r.Out -match 'the region 0,0 40x30') "$($r.Code) $($r.Out)"
 
     # What a shortcut starts, compared with what was written into it.
     $lnk = Join-Path $work 'ApVerify Shortcut.lnk'
@@ -978,6 +1087,25 @@ public static class CredPrompt {
     $w = AP -t local wait --exit $leak.Id --timeout 5s
     Check 'wait --exit succeeds after it ends' ($w.Code -eq 0) $w.Out
 
+    # ------------------------------------------------------------------ a program that ends and starts again
+    Write-Host "`nwaiting for a program to end, and to start again"
+    Copy-Item "$env:WINDIR\System32\PING.EXE" "$work\apwait.exe"
+    $first = Start-Process "$work\apwait.exe" -ArgumentList '-n', '4', '127.0.0.1' -WindowStyle Hidden -PassThru
+    $script:extra += $first
+    $restarter = Start-Process powershell -ArgumentList '-NoProfile', '-Command', "Wait-Process -Id $($first.Id); Start-Process '$work\apwait.exe' -ArgumentList '-n','40','127.0.0.1' -WindowStyle Hidden" -WindowStyle Hidden -PassThru
+    $script:extra += $restarter
+    $r = AP -t local wait --restart apwait --timeout 30s
+    Check 'wait --restart: the one that ran ended (when, with its exit code) and a new one of that name runs' ($r.Code -eq 0 -and $r.Out -match "apwait\.exe pid $($first.Id) ended at \d\d:\d\d:\d\d, exit 0\b" -and $r.Out -match 'then a new apwait\.exe pid \d+ started at \d\d:\d\d:\d\d') "$($r.Code) $($r.Out)"
+    $second = Get-Process apwait -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($second) {
+        $script:extra += $second
+        $swapper = Start-Process powershell -ArgumentList '-NoProfile', '-Command', "Start-Sleep 3; Stop-Process -Id $($second.Id) -Force; Start-Process '$work\apwait.exe' -ArgumentList '-n','40','127.0.0.1' -WindowStyle Hidden" -WindowStyle Hidden -PassThru
+        $script:extra += $swapper
+        $r = AP -t local wait --exit apwait --timeout 30s
+        Check 'wait --exit by name: ends when the ones that ran have ended, though a new one of that name started; the answer names it' ($r.Code -eq 0 -and $r.Out -match "apwait\.exe pid $($second.Id) ended at" -and $r.Out -match 'meanwhile a new apwait\.exe pid \d+ started') "$($r.Code) $($r.Out)"
+    } else { Check 'the restarted helper runs' $false '' }
+    Get-Process apwait -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+
     # ------------------------------------------------------------------ desktop
     Write-Host "`ndesktop and UI automation (a small test window appears)"
     $clickFile = Join-Path $work 'clicked.txt'
@@ -1206,7 +1334,7 @@ Add-Type -ReferencedAssemblies System.Windows.Forms, System.Drawing 'namespace A
     Check 'run: a line that is not a command means nothing is run' ($r.Code -eq 2 -and $r.Out -match "line 2: 'nosuchcommandzz' is not a command" -and $r.Out -match 'Nothing was run' -and -not (Test-Path $clickFile)) "$($r.Code) $($r.Out)"
     [void](AP -t local ui set '#inputBox' 'hello ui' --window 'AP Verify Window')
     $r = AP -t local ui click 'NoSuchControlZz' --window 'AP Verify Window'
-    Check 'ui: "no such control" names the window that was looked in' ($r.Code -ne 0 -and $r.Out -match "no control named 'NoSuchControlZz' in window `"AP Verify Window`"") $r.Out
+    Check 'ui: "no such control" names the window that was looked in' ($r.Code -ne 0 -and $r.Out -match "no control 'NoSuchControlZz' in window `"AP Verify Window`"") $r.Out
     $s = AP -t local ui set '#inputBox' 'read back' --window 'AP Verify Window'
     Check 'ui set says what the control holds afterwards' ($s.Code -eq 0 -and $s.Out -match 'now ="read back"') $s.Out
     [void](AP -t local ui set '#inputBox' 'hello ui' --window 'AP Verify Window')
@@ -1226,6 +1354,55 @@ Add-Type -ReferencedAssemblies System.Windows.Forms, System.Drawing 'namespace A
     Check 'ui click says which control reads differently afterwards, and what it read before' ($s.Out -match '(?m)^changed within \d' -and $s.Out -match '(?m)^\s+~ CheckBox "Check me" #checkBox \((un)?checked\)\s+\(was \((un)?checked\)\)\s*$') $s.Out
     $s = AP -t local ui click 'Check me' --window 'AP Verify Window' --no-watch
     Check 'ui click --no-watch leaves the look at the screen out' ($s.Code -eq 0 -and $s.Out -match 'CheckBox "Check me"' -and $s.Out -notmatch 'changed within|no change seen') $s.Out
+
+    # A window without a title (a WPF dialog, a login or splash screen often has none): listed by its class, found
+    # by it, its unnamed controls picked by kind and number or by position, and what it says read whole.
+    $untitledScript = Join-Path $work 'untitled.ps1'
+    @'
+Add-Type -AssemblyName System.Windows.Forms
+$u = New-Object Windows.Forms.Form; $u.Text = ''; $u.Width = 380; $u.Height = 260; $u.StartPosition = 'Manual'; $u.Left = 620; $u.Top = 300
+$box = New-Object Windows.Forms.TextBox; $box.Left = 20; $box.Top = 20; $box.Width = 200; $box.Text = 'apverify-unnamed'
+$long = New-Object Windows.Forms.Label; $long.Left = 20; $long.Top = 60; $long.Width = 340; $long.Height = 60
+$long.Text = 'The plugin version differs from the program. Installed: v1.0.0.12  Shipped with the program: v1.0.0.15 apverify-end'
+$toast = New-Object Windows.Forms.Button; $toast.Name = 'toastButton'; $toast.Text = 'Toast'; $toast.Left = 20; $toast.Top = 140; $toast.Width = 100
+$toast.Add_Click({
+    $t = New-Object Windows.Forms.Form; $t.Text = ''; $t.FormBorderStyle = 'None'; $t.ShowInTaskbar = $false; $t.StartPosition = 'Manual'; $t.Left = 640; $t.Top = 320; $t.Width = 260; $t.Height = 60
+    $l = New-Object Windows.Forms.Label; $l.Text = 'apverify toast text'; $l.Left = 10; $l.Top = 10; $l.Width = 240; $t.Controls.Add($l)
+    $timer = New-Object Windows.Forms.Timer; $timer.Interval = 400; $timer.Add_Tick({ $timer.Stop(); $t.Close() }.GetNewClosure()); $t.Show($u); $timer.Start()
+})
+$u.Controls.Add($box); $u.Controls.Add($long); $u.Controls.Add($toast)
+[Windows.Forms.Application]::Run($u)
+'@ | Set-Content $untitledScript -Encoding UTF8
+    $untitled = Start-Process powershell -ArgumentList '-NoProfile', '-STA', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-File', "`"$untitledScript`"" -PassThru
+    $script:extra += $untitled
+    $uLine = $null; 1..40 | ForEach-Object { if (-not $uLine) { Start-Sleep -Milliseconds 250; $uLine = ((AP -t local windows).Out -split "`n" | Where-Object { $_ -match "^0x[0-9A-F]+\s+$($untitled.Id)\s+powershell\.exe\s" } | Select-Object -First 1) } }
+    Check 'windows lists a window without a title, by its class in brackets' ($uLine -match '\[WindowsForms10\.Window\.[^\]]*\]\s*$') "$uLine"
+    $uHwnd = if ($uLine -match '^(0x[0-9A-F]+)\s') { $Matches[1] } else { '0x0' }
+    $uSize = if ($uLine -match '\s(\d+x\d+)\s') { $Matches[1] } else { '?' }   # in physical pixels: on a scaled display not 380x260
+    $r = AP -t local ui get Edit:1 --window $uHwnd
+    Check 'ui get Edit:1: a control with neither name nor id, by kind and number' ($r.Code -eq 0 -and $r.Out -match '^Edit \[[^\]]+\] =apverify-unnamed @\d+,\d+') "$($r.Code) $($r.Out)"
+    $editAt = if ($r.Out -match '@(\d+),(\d+)') { "@$($Matches[1]),$($Matches[2])" } else { '@0,0' }
+    $r = AP -t local ui get $editAt --window $uHwnd
+    Check 'ui get @x,y: the control at that point of the screen' ($r.Code -eq 0 -and $r.Out -match '^Edit \[[^\]]+\] =apverify-unnamed') "$editAt $($r.Code) $($r.Out)"
+    $r = AP -t local ui get Edit --window $uHwnd
+    Check 'ui get Edit (a kind, not a name): says how such a control is named instead' ($r.Code -ne 0 -and $r.Out -match "'Edit' is a kind of control, not a name" -and $r.Out -match 'Edit:1' -and $r.Out -notmatch 'it has no title') "$($r.Code) $($r.Out)"
+    $r = AP -t local ui $uHwnd
+    Check 'ui listing: a long text is cut, and the first line says so and names the window by handle and class' ($r.Out -match "^window $uHwnd \[WindowsForms10\.Window" -and $r.Out -match 'ui get <name>. gives it whole' -and $r.Out -match 'Text "The plugin version[^"]*…"' -and $r.Out -notmatch 'apverify-end') $r.Out
+    $r = AP -t local ui get 'The plugin version' --window $uHwnd
+    Check 'ui get: the whole text, not cut' ($r.Code -eq 0 -and $r.Out -match 'Shipped with the program: v1\.0\.0\.15 apverify-end"') $r.Out
+    $hint = (AP -t local ui 'No Such Window Zz').Out
+    $pasted = if ($hint -match "$uHwnd (\[[^\]]+\])") { $Matches[1] } else { '' }
+    $r = AP -t local ui get Edit:1 --window $pasted
+    Check 'a window without a title is found by its class as agentprobe printed it (brackets and … included)' ($pasted -match '…\]$' -and $r.Code -eq 0 -and $r.Out -match '=apverify-unnamed') "pasted '$pasted'`n$hint`n$($r.Out)"
+    $r = AP -t local ui click Toast --window $uHwnd
+    Check 'ui click: a window that opens and closes again within the look is still reported, with what it said' ($r.Code -eq 0 -and $r.Out -match '\+ popup \[[^\]]+\] \(powershell\.exe pid \d+\) opened, \d+x\d+, and closed again within this look; it said:' -and $r.Out -match '(?m)^\s+Text "apverify toast text"') $r.Out
+    $r = AP -t local ui '0x7FFFFFF0'
+    Check 'ui of a window that does not exist (any more): says it is gone, not "elevated?"' ($r.Code -ne 0 -and $r.Out -match 'that window is gone' -and $r.Out -notmatch 'elevated') $r.Out
+    $r = AP -t local ui get Edit:1 --window ([Convert]::ToInt64($uHwnd.Substring(2), 16))
+    Check 'a window handle given as a decimal number (what PowerShell makes of an unquoted 0x...) is found' ($r.Code -eq 0 -and $r.Out -match '=apverify-unnamed') $r.Out
+    $r = AP -t local triage $untitled.Id
+    Check 'triage <app>: the windows it shows, with what they say, and a finding when it shows only a small one' ($r.Out -match "(?m)^window\s+$uHwnd \[WindowsForms10\.Window[^\]]*\] $uSize" -and $r.Out -match '(?m)^\s+Edit =apverify-unnamed\s*$' -and $r.Out -match '(?m)^\s+Button "Toast"' -and $r.Out -match "shows only a $uSize window \($uHwnd, above\)") $r.Out
+    Stop-Process -Id $untitled.Id -Force -ErrorAction SilentlyContinue
 
     # raw input: focus, click by coordinates from the tree, select all, type, press the button with the keyboard
     if (-not $SkipInput) {
@@ -1581,6 +1758,25 @@ Add-Type -ReferencedAssemblies System.Windows.Forms, System.Drawing 'namespace A
                 $r = AP -t verify exec '@(Get-ChildItem -Filter script-*.*).Count'
                 Check 'the script files exec -f ran from are gone from the workspace afterwards' ($r.Out.Trim() -eq '0') $r.Out
 
+                # A script piped in: no file, and quotes and non-ASCII text arrive as written.
+                $r = APIn "param([string]`$Who = 'x')`n`$path = `"C:\No Such Dir 4K`"`nWrite-Output `"piped `${Who}: `$path 한글`"" -t verify exec -f - -Who 'two words'
+                Check 'exec -f -: the script comes from stdin, its quotes, its arguments and its Korean text intact' ($r.Code -eq 0 -and $r.Out -match '(?m)^piped two words: C:\\No Such Dir 4K 한글$') "$($r.Code) $($r.Out)"
+                # A command given as several words, one with a space in it: joined, its quotes would be gone.
+                $r = AP -t verify exec Write-Output 'apverify two words'
+                Check 'exec: a command of several words where one has a space in it is refused, not run without its quotes' ($r.Code -eq 2 -and $r.Out -match "'apverify two words' has a space in it" -and $r.Out -match 'Nothing was run' -and $r.Out -notmatch '(?m)^apverify$') "$($r.Code) $($r.Out)"
+                # What Windows PowerShell 5.1 hands a program for 'Get-ChildItem "C:\My Dir 4K"': the inner quotes unescaped.
+                $r = APRaw '-t verify exec "Write-Output "apverify quoted 4K""'
+                Check 'exec: double quotes that Windows took as quoting are found, and the command is refused, not run without them' ($r.Code -eq 2 -and $r.Out -match 'double quotes inside it' -and $r.Out -match 'Write-Output apverify quoted 4K' -and $r.Out -match 'Nothing was run' -and $r.Out -match 'exec -f -' -and $r.Out -notmatch '(?m)^apverify') "$($r.Code) $($r.Out)"
+
+                # A job that ends at once answers with what it wrote; PowerShell's CLIXML error stream becomes its message.
+                $r = AP -t verify start --name clix 'Write-Output apverify-first; Get-Item C:\apverify-no-such-path'
+                Check 'start: a job that ended at once comes with its last lines, the error as a message (not CLIXML)' ($r.Out -match 'already ended with exit 1\. What it wrote' -and $r.Out -match '(?m)^\s+apverify-first' -and $r.Out -match 'apverify-no-such-path' -and $r.Out -notmatch 'CLIXML|<Objs') $r.Out
+                $r = AP -t verify logs clix --all
+                Check 'logs: Windows PowerShell''s error stream comes as text, not CLIXML' ($r.Out -match 'apverify-no-such-path' -and $r.Out -notmatch 'CLIXML|<Objs|_x000D_') $r.Out
+                $jobScript = Join-Path $work 'job.ps1'; "param([string]`$Filter)`r`nWrite-Output `"filter=`$Filter`"" | Set-Content $jobScript -Encoding UTF8
+                $r = AP -t verify start --name scriptjob -f $jobScript -Filter 'A!~B&C "quoted"'
+                Check 'start -f: a script as a job, its argument with & and quotes intact' ($r.Out -match "(?m)^\s+filter=A!~B&C `"quoted`"") $r.Out
+
                 # A GUI app is tracked as a job only when it is started itself, not through a shell.
                 $gui = "$env:WINDIR\System32\winver.exe"   # a plain GUI program that every Windows has, server editions included
                 $r = AP -t verify start --name gui --exe $gui
@@ -1589,6 +1785,12 @@ Add-Type -ReferencedAssemblies System.Windows.Forms, System.Drawing 'namespace A
                 Check 'start --exe: the job is the app itself (its pid, still running)' ($guiProc -and $guiProc.ProcessName -eq 'winver' -and (AP -t verify jobs).Out -match "(?m)^\s*\d+\s+gui\s+$guiPid\s+running") "$($r.Out)`n$((AP -t verify jobs).Out)"
                 [void](AP -t verify kill gui); Start-Sleep 1
                 Check 'kill <job> closes an app started with --exe, and jobs shows its exit' (-not (Get-Process -Id $guiPid -ErrorAction SilentlyContinue) -and (AP -t verify jobs).Out -match "(?m)^\s*\d+\s+gui\s+$guiPid\s+exit ") (AP -t verify jobs).Out
+
+                # A value that is not one is refused before anything is started.
+                $before = @(Get-Process winver -ErrorAction SilentlyContinue).Count
+                $r = AP -t verify start --name bad --measure --timeout soon --exe $gui
+                Start-Sleep -Milliseconds 800
+                Check 'start --measure --timeout <not a time>: refused, and nothing was started' ($r.Code -eq 2 -and $r.Out -match "--timeout wants a length of time" -and @(Get-Process winver -ErrorAction SilentlyContinue).Count -eq $before) "$($r.Code) $($r.Out)"
 
                 # Swapping a running app for another start of it: the running one is closed by its window, not killed.
                 $r = AP -t verify start --name old --exe $gui
@@ -1864,6 +2066,24 @@ Start-Sleep 60
                 }
                 Stop-Process -Id $netHelper.Id -Force -ErrorAction SilentlyContinue
 
+                # Where an exception the app swallows was thrown: the top frames of its first throw.
+                $throwScript = Join-Path $work 'thrower.ps1'
+                "Set-Content '$work\thrower-ready.txt' 'ready'`r`nwhile (`$true) { try { [void][IO.File]::OpenRead('$work\apverify-thrown-$tguid.txt') } catch { }; Start-Sleep -Milliseconds 300 }" | Set-Content $throwScript -Encoding UTF8
+                $thrower = Start-Process powershell -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$throwScript`"" -WindowStyle Hidden -PassThru
+                $script:extra += $thrower
+                1..40 | ForEach-Object { if (-not (Test-Path "$work\thrower-ready.txt")) { Start-Sleep -Milliseconds 250 } }
+                $r = AP trace start $thrower.Id --exceptions --stacks
+                if ($r.Code -eq 0 -and $r.Out -match 'tracing what fails \(\.NET exceptions\)') {
+                    Start-Sleep 4   # several throws, and ETW delivers events up to a second or two late
+                    $r = AP trace stop
+                    Check 'trace --exceptions --stacks: the exception and the top frames of where it was first thrown, named from the live process' ($r.Out -match "(?m)^EXCEPTION THROWN\s+\d+\s+powershell\.exe\s+\.NET throw\s+System\.IO\.FileNotFoundException: " -and $r.Out -match '(?m)^where each was first thrown' -and $r.Out -match '(?m)^\s+at System\.IO\.(__Error|FileStream|File)\.' -and $r.Out -match "pid $($thrower.Id) was paused for \d+ ms") $r.Out
+                } else {
+                    Check 'trace start --exceptions --stacks: refused only when .NET exceptions cannot be traced at all' ($r.Code -eq 2) "$($r.Code) $($r.Out)"
+                }
+                $r = AP trace start $thrower.Id --files --stacks
+                Check 'trace --stacks without --exceptions: refused, it is about exceptions' ($r.Code -eq 2 -and $r.Out -match '--stacks is about \.NET exceptions') "$($r.Code) $($r.Out)"
+                Stop-Process -Id $thrower.Id -Force -ErrorAction SilentlyContinue
+
                 # ------------------------------------------------------------------ freeze and limit (put back at --off and at the end)
                 $victimScript = Join-Path $work 'victim.ps1'
                 @"
@@ -1931,8 +2151,9 @@ while (`$true) {
                 $r = AP -t verify follow $appLog --grep ERROR
                 Check 'follow: says which file and which lines' ($r.Code -eq 0 -and $r.Out -match 'following .*app\.log' -and $r.Out.Contains('/ERROR/')) "$($r.Code) $($r.Out)"
                 [IO.File]::AppendAllText($appLog, "INFO nothing`r`nERROR ap-$nguid failed`r`n")
-                $r = AP -t verify ps $helper.Id
-                Check 'follow: the next answer has the new matching line and how many lines the log gained' ($r.Code -eq 0 -and $r.Out -match '\[app\.log gained 2 lines since the last command, 1 matching /ERROR/' -and $r.Out.Contains("ERROR ap-$nguid failed") -and -not $r.Out.Contains('INFO nothing')) $r.Out
+                $r = APSplit -t verify ps $helper.Id
+                Check 'follow: the next answer has the new matching line and how many lines the log gained' ($r.Code -eq 0 -and $r.Out -match '\[app\.log gained 2 lines since the last command, 1 matching /ERROR/' -and $r.Out.Contains("ERROR ap-$nguid failed") -and -not $r.Out.Contains('INFO nothing')) "$($r.Out)`nstderr: $($r.Err)"
+                Check 'follow: what is added to an answer is on stdout, not stderr (Windows PowerShell 5.1 makes every stderr line an error)' ($r.Err -notmatch 'app\.log gained') "stderr: $($r.Err)"
                 $r = AP -t verify ps $helper.Id
                 Check 'follow: a line is told once' (-not $r.Out.Contains("ap-$nguid")) $r.Out
                 $r = AP -t verify follow --off

@@ -247,6 +247,7 @@ internal static class ClientSide
 
     private static async Task<(int code, string text)> LooksLikeAsync(string? target, string[] args)
     {
+        args = ArgParser.JoinNumbers(args, "--region", 4);
         var a = ArgParser.Parse(args, "update", "raise");
         if (a.Get("looks-like") is not { Length: > 0 } baselineArg) return (2, "expect --looks-like: which baseline file? (a PNG on this PC)\n");
         var baseline = Path.GetFullPath(baselineArg);

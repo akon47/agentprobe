@@ -64,6 +64,19 @@ internal sealed class ArgParser
         return p;
     }
 
+    /// <summary>
+    /// <c>--region 160 160 440 375</c> as <c>--region 160,160,440,375</c>: PowerShell can pass an unquoted list
+    /// of numbers as separate words. Only when exactly that many whole numbers follow the option.
+    /// </summary>
+    public static string[] JoinNumbers(string[] args, string option, int count)
+    {
+        var i = Array.FindIndex(args, x => x.Equals(option, StringComparison.OrdinalIgnoreCase));
+        if (i < 0 || i + count >= args.Length) return args;
+        var values = args[(i + 1)..(i + 1 + count)];
+        if (!values.All(v => int.TryParse(v, out _))) return args;
+        return [.. args[..(i + 1)], string.Join(',', values), .. args[(i + 1 + count)..]];
+    }
+
     private static bool IsNumber(string s) => double.TryParse(s, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out _);
 
     public bool Has(string name) => _flags.Contains(name) || _options.ContainsKey(name);
@@ -80,17 +93,35 @@ internal sealed class ArgParser
     /// <summary>Every value of an option that may be given more than once (<c>--env A=1 --env B=2</c>), in order.</summary>
     public IReadOnlyList<string> GetAll(string name) => _all.TryGetValue(name, out var v) ? v : [];
 
-    public int GetInt(string name, int fallback, string? alt = null)
-        => int.TryParse(Get(name, alt), out var v) ? v : fallback;
-
+    /// <summary>A decimal number option; a value that is not one (0,5 for 0.5) is refused rather than replaced by the default.</summary>
     public double GetDouble(string name, double fallback)
-        => double.TryParse(Get(name), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var v) ? v : fallback;
+    {
+        var v = Get(name);
+        if (v == null) return fallback;
+        return double.TryParse(v, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var d) && double.IsFinite(d)
+            ? d
+            : throw new UsageException($"--{name} wants a number like 0.5; '{v}' is not one. Nothing was done.");
+    }
 
-    /// <summary>Parses durations like <c>90</c>, <c>30s</c>, <c>10m</c>, <c>2h</c>, <c>7d</c>.</summary>
+    /// <summary>
+    /// Parses durations like <c>90</c>, <c>30s</c>, <c>10m</c>, <c>2h</c>, <c>7d</c>. Null when the option is not given;
+    /// a value that is not a duration is refused (<see cref="UsageException"/>) rather than replaced by a default.
+    /// </summary>
     public TimeSpan? GetDuration(string name)
     {
         var v = Get(name);
-        return v == null ? null : ParseDuration(v);
+        if (v == null) return null;
+        return ParseDuration(v) ?? throw new UsageException($"--{name} wants a length of time like 30s, 10m, 2h or 7d; '{v}' is not one. Nothing was done.");
+    }
+
+    /// <summary>A number option; a value that is not a number is refused rather than replaced by the default.</summary>
+    public int GetInt(string name, int fallback, string? alt = null)
+    {
+        var v = Get(name, alt);
+        if (v == null) return fallback;
+        return int.TryParse(v, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var n)
+            ? n
+            : throw new UsageException($"--{(_options.ContainsKey(name) ? name : alt)} wants a whole number; '{v}' is not one. Nothing was done.");
     }
 
     public static TimeSpan? ParseDuration(string v)
@@ -111,3 +142,6 @@ internal sealed class ArgParser
         };
     }
 }
+
+/// <summary>An option with a value it cannot have: the command is refused with this message (exit 2) and nothing is done.</summary>
+internal sealed class UsageException(string message) : Exception(message);

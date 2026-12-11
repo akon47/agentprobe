@@ -16,7 +16,7 @@ namespace AgentProbe.Tools;
 /// </summary>
 internal static unsafe partial class CrashNotes
 {
-    public static void Report(TargetRuntime runtime, TextWriter err)
+    public static void Report(TargetRuntime runtime, TextWriter notes)
     {
         try
         {
@@ -30,7 +30,7 @@ internal static unsafe partial class CrashNotes
             foreach (var e in events)
             {
                 if (EventTools.CrashLine(e) is { } line)
-                    err.WriteLine($"[Windows logged this on the target since the last command: {Util.Format.Time(e.TimeUtc)} {line}. `crashes` has the details]");
+                    notes.WriteLine($"[Windows logged this on the target since the last command: {Util.Format.Time(e.TimeUtc)} {line}. `crashes` has the details]");
             }
         }
         catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException or System.Xml.XmlException or InvalidOperationException)

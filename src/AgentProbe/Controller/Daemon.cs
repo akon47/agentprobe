@@ -287,9 +287,7 @@ internal sealed partial class Daemon
             record.Machine = conn.Machine;
             record.User = conn.Info.GetValueOrDefault("user", "?");
             record.Address = conn.Address.ToString();
-            record.OtherAddresses = conn.Info.GetValueOrDefault("addrs", "").Split(' ', StringSplitOptions.RemoveEmptyEntries)
-                .Select(a => IPAddress.TryParse(a, out var ip) && ip.AddressFamily == AddressFamily.InterNetwork ? ip.ToString() : "")
-                .Where(a => a.Length > 0 && a != record.Address).Distinct().Take(6).ToList();
+            record.OtherAddresses = OtherAddressesOf(conn, record.Address);
             record.Os = conn.Info.GetValueOrDefault("os", "?");
             record.Version = conn.Info.GetValueOrDefault("ver", "?");
             record.Admin = conn.IsAdmin;
@@ -640,6 +638,23 @@ internal sealed partial class Daemon
 
             case "run" or "push":
             {
+                // What reboot --wait reads here after the reboot is read before it: a bad value must refuse the reboot,
+                // not come up once the PC is already restarting (MCP sends it here without the command line's check).
+                if (req.Tool == "reboot")
+                {
+                    try
+                    {
+                        var check = ArgParser.Parse(req.Args ?? [], "wait", "force");
+                        _ = check.GetDuration("timeout");
+                        _ = check.GetInt("delay", 5);
+                    }
+                    catch (UsageException ex)
+                    {
+                        await Err("reboot: " + ex.Message);
+                        return 2;
+                    }
+                }
+
                 // Ending or rebooting a PC is never done on a remembered target: with several connected it needs a name.
                 var targets = Resolve(req.Target, out var error, out var notice, ko, inUseCounts: req.Tool is not ("end" or "reboot" or "selfupdate"));
                 if (targets.Count == 0)
@@ -652,7 +667,7 @@ internal sealed partial class Daemon
                 if (!string.IsNullOrEmpty(req.Target) && targets.Any(t => t.RecordKey != _implicitKey)) _implicitKey = "";
                 if (req.Tool == "end" && targets.Any(t => t.RecordKey == _implicitKey)) _implicitKey = "";
 
-                if (notice.Length > 0) await Err(notice);
+                if (notice.Length > 0) await Err(notice); // which PC it went to: on stderr, so that output saved to a file (history --as-steps) stays clean
 
                 if (targets.Count == 1)
                 {
@@ -718,7 +733,9 @@ internal sealed partial class Daemon
             t.Add(r.Name, r.Machine == r.Name ? "=" : r.Machine, r.User, r.Address, (r.Admin ? "admin" : "user") + (r.ReadOnly ? ", read-only" : ""), state, connected, r.Os, Format.Clip(last, 50));
         }
 
-        // A PC with several adapters is often known by another address than the one it connects from.
+        // A PC with several adapters is often known by another address than the one it connects from. What it
+        // reports now: a target sends its addresses again when they change.
+        foreach (var r in records.Where(r => r.Online)) r.OtherAddresses = OtherAddressesOf(r.Connection!, r.Address);
         var others = records.Where(r => r.Online && r.OtherAddresses.Count > 0).Select(r => $"{r.Name} {string.Join(", ", r.OtherAddresses)}").ToList();
         var also = others.Count == 0 ? "" : (ko
             ? "ADDRESS는 각 PC가 접속해 온 주소입니다. 그 PC가 알려 온 다른 주소: "
@@ -1081,6 +1098,12 @@ internal sealed partial class Daemon
     }
 
     /// <summary>IPv4 addresses of this PC per adapter, so a person can pick the one the target's network can reach.</summary>
+    /// <summary>The IPv4 addresses a target reports having, other than the one it connects from.</summary>
+    private static List<string> OtherAddressesOf(TargetConnection conn, string connectedFrom) =>
+        conn.Info.GetValueOrDefault("addrs", "").Split(' ', StringSplitOptions.RemoveEmptyEntries)
+            .Select(a => IPAddress.TryParse(a, out var ip) && ip.AddressFamily == AddressFamily.InterNetwork ? ip.ToString() : "")
+            .Where(a => a.Length > 0 && a != connectedFrom).Distinct().Take(6).ToList();
+
     private static List<string> LocalAddresses()
     {
         var list = new List<string>();

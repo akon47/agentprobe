@@ -44,11 +44,12 @@ This is the short guide. Topics to read when you need them are listed at the end
 
 | Question | Command |
 |---|---|
-| What is wrong right now? | `triage [app]` |
+| What is wrong right now? | `triage [app]` (with the app: its windows and what they say; always: does the PC reach its gateway, DNS and the internet) |
 | What machine is this (OS build, runtimes, locale, GPU driver)? | `sys` |
 | Why does it work on my PC but not there? | `compare <target> local` (add `--dir <app folder>`) |
 | Why does the app not start? | `triage <app>` (where it is installed), `start --exe <path>` or `start --lnk <shortcut>` (the exit code, named), `deps <exe>`, `deps <exe> --run` (.NET host), then `stat <exe>`, `crashes`, `events` |
 | Is it running? How big? | `ps <name>`, `proc <name>` |
+| Did it restart after its own update? | `wait --restart <name> --timeout 5m` (says when the old one ended, with its exit code, and the new pid) |
 | What is using the CPU? The GPU? Which thread? | `top` (`--gpu`), `threads <pid>` (`--grep <name>`, `--by-name`) |
 | Is it frozen? Where is it stuck? | `windows` (NOT RESPONDING), `stacks <pid>` (what each thread waits for and who holds it; `! DEADLOCK`; .NET frames), then `dump <pid>` |
 | Which function and line of MY code is that? | `stacks <pid> --symbols <your build output folder>` (names from the PDBs on this PC; nothing is pushed) |
@@ -56,7 +57,7 @@ This is the short guide. Topics to read when you need them are listed at the end
 | Is a driver leaking kernel memory? | `mem --pool --interval 60s` (the tag that grows, and the driver file it is in) |
 | .NET app: how many objects of a type are alive, and what holds them? | `heap <name> --windows`, `heap <name> --live --type "A,B"`, `heap <name> --why <Type>`, `heap <name> --show <Type> --fields a,b` |
 | Which file or registry access fails? | `trace start <name>` ... reproduce ... `trace` (needs an elevated target) |
-| Nothing happens and nothing is logged (an exception the app swallows)? | `trace start <name> --exceptions` ... reproduce ... `trace` (every .NET exception thrown, caught or not) |
+| Nothing happens and nothing is logged (an exception the app swallows)? | `trace start <name> --exceptions --stacks` ... reproduce ... `trace` (every .NET exception thrown, caught or not, and the method that threw it) |
 | Did it crash? Why? | `crashes`, then `crashes --why [app]` (reads the dump: the exception, its thread and stack, the .NET exception); `events --level error`, `watch` (exit codes), `crashdumps on` before reproducing |
 | Did the PC itself crash, reset or lose power ("a blue screen sometimes")? | `crashes --system`, `boots`, `events --around unexpected --all-logs` (see `guide system`) |
 | Which driver, which device? Is the card there, at what PCIe link? Too hot? | `drivers`, `devices --grep <VEN_xxxx\|name> --long`, `sensors`; what WAS plugged in: `devices --history --grep <name>` |
@@ -99,7 +100,14 @@ agentprobe kill app
 ```
 
 - agentprobe's own options go BEFORE the command (`exec --timeout 5m '<command>'`). Quote the command with single
-  quotes; when it needs both kinds of quotes, save it as a file and send it with `exec -f`.
+  quotes. When it holds double quotes too, pipe it in as a script: `@'<newline>...<newline>'@ | agentprobe exec -f -`
+  (`start -f -` for a job). Windows PowerShell 5.1 drops double quotes inside a single-quoted argument; agentprobe
+  sees that and refuses the command (exit 2) instead of running it without them.
+- An option a command does not take is refused (exit 2), never ignored, and so is a value that is not a number or a
+  length of time where one is wanted: `agentprobe help <command>` lists the options.
+- Notes agentprobe adds to an answer (a crash, a followed log, a window that hangs, a system dialog) come on stdout,
+  in [brackets] after the output; stderr carries errors and warnings. Windows PowerShell 5.1 turns each stderr line into an error record
+  (`agentprobe.exe : ...`, `NativeCommandError`): the text after `agentprobe.exe :` is the message.
 - Start a GUI app with `start --exe`, not as a command. stdin is closed: pass `-Force`/`-Confirm:$false`/`/quiet`.
 - The default folder is the session workspace: `agentprobe push .\bin\Release build` puts a folder there. It is
   deleted at `end`. One file pushed to a name without an extension goes into a folder of that name
@@ -145,7 +153,15 @@ Prefer names over pixels. `ui "<window title>"` lists the controls; `ui click "S
 `(checked)`/`(unchecked)`, `(expanded)`/`(collapsed)`, and `(maximized)`/`(minimized)`/`(normal)` on the window's
 line, which also has the window's position and size; a list says `(scroll v=52.8%)`, a slider `=0.739 (0..1)`.
 `ui --grep` searches the whole tree. When several controls have the same name the first is taken and the answer says
-so: `--nth 2` picks.
+so: `--nth 2` picks. A control with neither name nor id is named by its kind and number (`Edit:1` is the first edit
+field `ui` lists, `Button:2` the second button) or by where it is (`ui get '@512,294'`, the innermost control at
+that point). `ui get` gives a control's name and value as long as they are; a listing cuts long ones with `…` and
+its first line says so.
+
+A window is named by its title or part of it, or by its handle (`0x403A6`). Many dialogs, login and splash screens
+of WPF apps have no title: `windows` lists such a window by its class in brackets
+(`[HwndWrapper[MyApp;;5f1c…]]`), and `ui`, `screenshot --window` and `focus` find it by that class, pasted as it is
+or by part of it.
 
 What `ui` leaves out, to keep it short:
 - positions. `ui --pos` adds each control's center as `@x,y` (screen coordinates); `ui get <name>` always has it,
@@ -167,8 +183,9 @@ changed within 0.6s:
   ~ window "MyApp" (MyApp.exe pid 4120) is now disabled: it takes no input, usually because a dialog that belongs to it is open
 ```
 
-`~` reads differently (with what it read before), `+` appeared, `-` went. `no change seen within 0.5s` is an answer
-too: the click did nothing visible in that time. What happens later is for `wait --ui` / `expect`; `--no-watch`
+`~` reads differently (with what it read before), `+` appeared, `-` went. A window that opens is read as soon as it
+is seen, so a toast of that program that is gone again within the look is still reported with what it said
+("opened, and closed again within this look"). `no change seen within 0.5s` is an answer too: the click did nothing visible in that time. What happens later is for `wait --ui` / `expect`; `--no-watch`
 leaves the look out (a quick series of keys).
 
 `ui click` uses the control's own action where there is one and the mouse otherwise; a button that can only be
@@ -244,8 +261,15 @@ agentprobe wait --idle MyApp --below 25                              # "finished
 - agentprobe's own options go BEFORE the command (`exec --full '<command>'`, `exec --timeout 5m '<command>'`):
   after it they would be sent to the target as part of the command, so that form is refused.
 - Quote the command with single quotes so your local shell leaves `$` and `|` alone. When the command itself
-  needs both kinds of quotes, or holds C# for `Add-Type`, do not fight the quoting: save it as a file and send
-  it with `exec -f` (nested quotes on one line arrive broken).
+  needs both kinds of quotes, or holds C# for `Add-Type`, do not fight the quoting: send it as a script, from a
+  file (`exec -f run.ps1`) or piped in (`@'<newline>...<newline>'@ | agentprobe exec -f -`). `start -f` does the
+  same for a background job (`start --name tests -f .\run-tests.ps1 -Filter 'A&B'`).
+- Windows PowerShell 5.1 passes a single-quoted argument that contains double quotes to a program without them
+  (`'Get-ChildItem "C:\My App"'` arrives as `Get-ChildItem C:\My App`; PowerShell 7.3 and later do not do this).
+  agentprobe sees it in its own command line and refuses the command (exit 2, nothing run) instead of sending it
+  without them. Piping a script in Windows PowerShell 5.1 sends `$OutputEncoding`, which is ASCII there: a script
+  with Korean or other non-ASCII text arrives with `?` in their place. Set
+  `$OutputEncoding = [Text.UTF8Encoding]::new($false)` first, or save the script as UTF-8 and use `-f <file>`.
 - Save a script you send with `-f` as UTF-8. On the target it is stored with a byte-order mark, so Windows PowerShell
   reads Korean or other non-ASCII text in it correctly (run directly from a BOM-less file it would not).
 - Start a GUI app with `start --exe`, not as a command: a shell does not wait for a windowed program, so that job
@@ -266,6 +290,12 @@ agentprobe wait --idle MyApp --below 25                              # "finished
 - A test window that a script opens from a process started hidden (`Start-Process -WindowStyle Hidden`) stays
   hidden: Windows applies "hidden" to the first window that process shows. Start the helper with `start --exe`, or
   call `Show()` on the window a second time.
+- A job that ends within moments of `start` answers with the last lines it wrote (a script that does not parse
+  says why right there). Windows PowerShell writes its error records as CLIXML when its output is redirected:
+  `logs` gives them as the messages a person would read.
+- `wait --exit <name>` waits for the processes of that name that run when the wait begins; one that starts
+  meanwhile (an app that restarts itself after an update) is named in the answer, not waited for.
+  `wait --restart <name>` waits for both: the old ones ended and a new one running.
 - An app that a script launches with `exec` keeps writing into that command's output for as long as it runs. `exec`
   stops listening when the script itself has ended and says so; start the app with `start --exe` to get its output
   apart (`logs <job>`).
@@ -400,7 +430,11 @@ more). `orphaned` runs finished after the connection dropped; `agentprobe result
 <!-- topic: trust | how far to trust an answer: what each tool measures, estimates or cannot see -->
 ## How far to trust an answer
 
-Counters (`ps`, `mem`, `handles`) are what Windows reports. `watch` calls a leak only after two minutes of steady
+Counters (`ps`, `mem`, `handles`) are what Windows reports. A process's GPU memory (`proc`, `top --gpu`, `watch`) is
+Windows' per-process counter, which also counts textures the process opened that another process made: an app that
+opens a shared texture every frame, or the desktop composer, can show many times what the whole card holds while
+nothing leaks. `top --gpu` gives what each card really holds (all processes) and marks a process above that with
+`!`; `proc` says so in its gpu line; `watch` then takes its leak verdict from the card's own figure, and says why. `watch` calls a leak only after two minutes of steady
 growth and says "too early" before that. With named processes its event list holds those processes, what they
 started, any other process that ended with a crash code and any hang; starts and exits of unrelated processes are
 counted, and `watch --all-events` lists them. A crash shows by the exit code, which can only be read for processes
@@ -422,8 +456,9 @@ the app for the moment its snapshot is taken (the "snapshot taken in N ms" of th
 one call (`--type "A,B"`) rather than one call each. `heap --show` prints fields, not WPF dependency properties, and
 enums as numbers. `threads` shows a thread's name only when the app set one that Windows knows (.NET Core and later,
 native code); .NET Framework names stay empty. `read --between` goes by the time of day at the start of each line
-and knows nothing about dates. `stacks` names internal functions as module+offset unless a PDB is present, and
-cannot walk managed/JIT frames. `stacks --symbols <folder>` names the app's own frames from the PDBs on the
+and knows nothing about dates; so does `read --since 07:40` (from that time of day on), and `read --since 10m` counts
+back from the target's clock (a log written in UTC is then off by the time zone). `stacks` names internal functions
+as module+offset unless a PDB is present, and cannot walk managed/JIT frames. `stacks --symbols <folder>` names the app's own frames from the PDBs on the
 developer PC, and only from a file that is the very build the target runs (same link time stamp and size): for
 another build it names nothing and its last line says so. `trace` says so if events were dropped.
 
@@ -433,6 +468,9 @@ the .NET exception, its inner exceptions and stack come from the runtime's own d
 no heap: then the answer says that the exception object could not be read, and `crashdumps on --full` gets a full
 one for the next crash. `trace --exceptions` lists exceptions as they are THROWN: most apps throw and catch some as
 a matter of routine, so a line there is not a bug by itself; look for the one that belongs to what you just did.
+With `--stacks` the report gives the top frames of the first throw of each: the stack is recorded by Windows and by
+the .NET runtime when the exception is thrown, and named when you ask for the report, by reading the live process
+(paused for the time the answer gives). A process that has ended by then can no longer have its frames named.
 
 The hang line added to an answer is Windows' own verdict (the window has not taken a message for 5 seconds), told
 once per window. A UI thread that waits inside a .NET `lock` still pumps messages and is never called hung: `stacks`
@@ -474,7 +512,8 @@ than run there. `list` shows when each PC connected.
 `-t <name>` picks one, `-t a,b` or `-t "LAB-*"` or `-t all` runs on many at once: identical results are printed once
 with the list of targets that produced them. `agentprobe name -t LAB-PC07 gpu-rig` gives a target a short name.
 `agentprobe list --all` also shows targets that went offline, with their last command. ADDRESS is the address
-the PC connects from; a PC with several network adapters is listed with its other addresses below the table.
+the PC connects from; a PC with several network adapters is listed with its other addresses below the table, as it
+reports them now (a target sends them again when they change).
 STATE is about commands (`busy(1) 42m` = one has been running that long, `idle 12s` = the last one ended then, or the PC connected then and has run none,
 `paused` = the person there paused remote commands); CONNECTED is when the PC connected.
 `-t local` runs a tool on the developer PC itself (not the ones that keep state between calls: `watch`, `start`,

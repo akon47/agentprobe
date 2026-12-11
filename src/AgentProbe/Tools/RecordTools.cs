@@ -313,7 +313,7 @@ internal static class RecordTools
 
     private static async Task<int> RecordAsync(ToolContext ctx, string[] args)
     {
-        var a = ArgParser.Parse(args);
+        var a = ArgParser.Parse(ArgParser.JoinNumbers(args, "--region", 4));
         var verb = a.Positionals.Count > 0 ? a.Positionals[0].ToLowerInvariant() : "report";
         var recorder = ctx.Runtime.Recorder;
         switch (verb)
@@ -326,7 +326,7 @@ internal static class RecordTools
                 if (a.Get("window") is { } title)
                 {
                     var w = UiTools.FindWindow(title);
-                    if (w == null) return ctx.Fail($"record: no window matches '{title}' (see `windows`).");
+                    if (w == null) return ctx.Fail($"record: no window matches '{title}' (see `windows`)." + UiTools.UntitledHint());
                     if (w.Minimized) return ctx.Fail($"record: \"{w.Title}\" is minimized: there is nothing to see. `focus` it first.");
                     (hwnd, area, what) = (w.Hwnd, w.Rect, $"window \"{Format.Clip(w.Title, 50)}\" (as it draws itself; a dialog it opens is a window of its own, listed when it comes and goes)");
                 }
@@ -334,7 +334,7 @@ internal static class RecordTools
                 {
                     var n = regionText.Split([',', ' ', 'x'], StringSplitOptions.RemoveEmptyEntries);
                     if (n.Length != 4 || !int.TryParse(n[0], out var rx) || !int.TryParse(n[1], out var ry) || !int.TryParse(n[2], out var rw) || !int.TryParse(n[3], out var rh) || rw <= 0 || rh <= 0)
-                        return ctx.Fail("record: --region wants X,Y,W,H in screen coordinates, for example --region 160,160,440,375.");
+                        return ctx.Fail("record: --region wants X,Y,W,H in screen coordinates, for example --region 160,160,440,375 (four whole numbers; in PowerShell quote them: --region '160,160,440,375').");
                     (area, what) = (new RECT { Left = rx, Top = ry, Right = rx + rw, Bottom = ry + rh }, $"the region {rx},{ry} {rw}x{rh}");
                 }
                 else

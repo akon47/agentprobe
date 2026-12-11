@@ -11,8 +11,10 @@ namespace AgentProbe.Native;
 internal sealed unsafe partial class GpuCounters : IDisposable
 {
     private nint _query;
-    private nint _engine, _dedicated, _shared;
+    private nint _engine, _dedicated, _shared, _adapterDedicated, _adapterShared;
     private int _collects;
+    private readonly Dictionary<int, string> _luids = []; // the adapter each process uses most (by its dedicated memory)
+    private readonly Dictionary<int, (long dedicated, long shared)> _onCard = []; // what it holds on that adapter
 
     private GpuCounters()
     {
@@ -39,9 +41,58 @@ internal sealed unsafe partial class GpuCounters : IDisposable
             return null;
         }
 
+        // The adapters' own totals: what the card really holds, for all processes together.
+        PdhAddEnglishCounterW(g._query, @"\GPU Adapter Memory(*)\Dedicated Usage", 0, out g._adapterDedicated);
+        PdhAddEnglishCounterW(g._query, @"\GPU Adapter Memory(*)\Shared Usage", 0, out g._adapterShared);
         g.Collect();
         return g;
     }
+
+    /// <summary>The adapter (its LUID, as <see cref="Adapters"/> keys it) a process used most at the last <see cref="Memory"/>, or null.</summary>
+    public string? LuidOf(int pid) => _luids.GetValueOrDefault(pid);
+
+    /// <summary>
+    /// Per adapter: the video memory in use, dedicated and shared, by all processes together. This is memory the card
+    /// really holds; a process's own counter also counts resources it opened that another process made (a shared
+    /// texture), so the processes' figures can add up to many times this.
+    /// </summary>
+    public Dictionary<string, (long dedicated, long shared)> Adapters()
+    {
+        var result = new Dictionary<string, (long dedicated, long shared)>(StringComparer.OrdinalIgnoreCase);
+        if (_adapterDedicated == 0) return result;
+        foreach (var (name, value) in Values(_adapterDedicated, 0x400))
+            if (AdapterLuid(name) is { } luid) result[luid] = (result.GetValueOrDefault(luid).dedicated + (long)value, result.GetValueOrDefault(luid).shared);
+        if (_adapterShared != 0)
+        {
+            foreach (var (name, value) in Values(_adapterShared, 0x400))
+                if (AdapterLuid(name) is { } luid) result[luid] = (result.GetValueOrDefault(luid).dedicated, result.GetValueOrDefault(luid).shared + (long)value);
+        }
+
+        return result;
+    }
+
+    /// <summary>
+    /// When a process's dedicated video memory on one card (<see cref="OnCard"/>) is more than that whole card holds
+    /// right now, the counter is counting shared resources, not memory: the text that says so, else null.
+    /// </summary>
+    public static string? Inflated(long processDedicated, string? luid, Dictionary<string, (long dedicated, long shared)> adapters, Dictionary<string, (string name, long vram)> cards)
+    {
+        if (luid == null || !adapters.TryGetValue(luid, out var card) || processDedicated <= card.dedicated + (64L << 20)) return null;
+        var vram = cards.TryGetValue(luid, out var c) && c.vram > 0 ? $" of its {Util.Format.Bytes(c.vram)}" : "";
+        return $"more than the whole card holds (it uses {Util.Format.Bytes(card.dedicated)}{vram}, for all processes): the per-process counter also counts textures the process opened that another process made, which it does not take again; it is not memory the process holds";
+    }
+
+    private static string? AdapterLuid(string instance)
+    {
+        var m = AdapterName().Match(instance);
+        return m.Success ? m.Groups[1].Value : null;
+    }
+
+    [GeneratedRegex(@"^luid_(0x[0-9A-Fa-f]+_0x[0-9A-Fa-f]+)_phys_\d+$")]
+    private static partial Regex AdapterName();
+
+    [GeneratedRegex(@"^pid_(\d+)_luid_(0x[0-9A-Fa-f]+_0x[0-9A-Fa-f]+)_")]
+    private static partial Regex ProcessName();
 
     /// <summary>Takes a sample. Utilization is the share of time between two samples, so it needs two.</summary>
     public void Collect()
@@ -78,18 +129,42 @@ internal sealed unsafe partial class GpuCounters : IDisposable
     public Dictionary<int, (long dedicated, long shared)> Memory()
     {
         var result = new Dictionary<int, (long dedicated, long shared)>();
+        var perCard = new Dictionary<(int pid, string luid), (long dedicated, long shared)>();
+        _luids.Clear();
+        _onCard.Clear();
         foreach (var (name, value) in Values(_dedicated, 0x400))
         {
             if (Pid(name) is { } pid) result[pid] = (result.GetValueOrDefault(pid).dedicated + (long)value, result.GetValueOrDefault(pid).shared);
+            if (ProcessName().Match(name) is { Success: true } m && int.TryParse(m.Groups[1].Value, out var p))
+            {
+                var key = (p, m.Groups[2].Value.ToLowerInvariant());
+                perCard[key] = (perCard.GetValueOrDefault(key).dedicated + (long)value, perCard.GetValueOrDefault(key).shared);
+            }
         }
 
         foreach (var (name, value) in Values(_shared, 0x400))
         {
             if (Pid(name) is { } pid) result[pid] = (result.GetValueOrDefault(pid).dedicated, result.GetValueOrDefault(pid).shared + (long)value);
+            if (ProcessName().Match(name) is { Success: true } m && int.TryParse(m.Groups[1].Value, out var p))
+            {
+                var key = (p, m.Groups[2].Value.ToLowerInvariant());
+                perCard[key] = (perCard.GetValueOrDefault(key).dedicated, perCard.GetValueOrDefault(key).shared + (long)value);
+            }
+        }
+
+        // Each process's main card (where it holds the most dedicated memory), and what it holds on that card alone.
+        foreach (var g in perCard.GroupBy(x => x.Key.pid))
+        {
+            var main = g.OrderByDescending(x => x.Value.dedicated).ThenByDescending(x => x.Value.shared).First();
+            _luids[g.Key] = main.Key.luid;
+            _onCard[g.Key] = main.Value;
         }
 
         return result;
     }
+
+    /// <summary>What a process holds on its main card alone (<see cref="LuidOf"/>), at the last <see cref="Memory"/>.</summary>
+    public (long dedicated, long shared) OnCard(int pid) => _onCard.GetValueOrDefault(pid);
 
     private static int? Pid(string instance) => instance.StartsWith("pid_", StringComparison.Ordinal) && int.TryParse(instance.AsSpan(4, Math.Max(0, instance.IndexOf('_', 4) - 4)), out var pid) ? pid : null;
 

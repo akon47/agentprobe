@@ -260,6 +260,7 @@ internal sealed class Job
 
     public void Append(string text)
     {
+        if (text.Length == 0) return;
         lock (_buffer)
         {
             _buffer.Append(text);
@@ -286,6 +287,15 @@ internal sealed class Job
             var text = _buffer.ToString((int)(from - _dropped), (int)(total - from));
             return lost > 0 ? $"[{lost} characters of earlier output were dropped: the job writes more than the {MaxBuffer / (1024 * 1024)} MB buffer keeps]\n" + text : text;
         }
+    }
+
+    /// <summary>The last lines of what the job wrote, and how many lines it wrote in all; `logs` still returns them as new.</summary>
+    public (List<string> lines, int total) Tail(int count)
+    {
+        string text;
+        lock (_buffer) text = _buffer.ToString();
+        var all = text.Replace("\r\n", "\n").Split('\n').Select(l => l.TrimEnd()).Where(l => l.Length > 0).ToList();
+        return (all.TakeLast(count).ToList(), all.Count);
     }
 }
 
@@ -380,9 +390,12 @@ internal sealed class JobManager(TargetRuntime runtime)
         var job = new Job { Id = Interlocked.Increment(ref _nextId), Command = command, Name = name, Process = p, Pid = p.Id };
         lock (_jobs) _jobs.Add(job);
 
+        // Windows PowerShell writes its error stream as CLIXML when stderr is redirected: the job keeps the
+        // messages, as a person would read them, not the XML.
+        var errors = new ClixmlStream();
         var pumps = Task.WhenAll(
             Shell.PumpAsync(p.StandardOutput.BaseStream, job.Append),
-            Shell.PumpAsync(p.StandardError.BaseStream, job.Append));
+            Shell.PumpAsync(p.StandardError.BaseStream, text => job.Append(errors.Feed(text))).ContinueWith(_ => job.Append(errors.Flush()), TaskScheduler.Default));
         _ = Task.Run(async () =>
         {
             await p.WaitForExitAsync();
@@ -427,7 +440,9 @@ internal static class ExecTools
                                             to the script (its param block works): exec -f t.ps1 -Port 8080 -Fast
                                             Put --shell/--cwd/--timeout before -f; write -- before script arguments
                                             that look like those: exec --timeout 5m -f t.ps1 -- --timeout 3
-            exec - [args]                   read the script from stdin
+            exec -f - [args]                read the script from stdin (exec - is the same):
+                                            @'<newline>...script...<newline>'@ | agentprobe exec -f -
+                                            no file, and no quoting to get wrong
               Output is UTF-8, stdin is closed (prompts fail fast), the exit code is the remote exit code.
               Default folder is the session workspace (where relative `push` paths land).
               Runs as the logged-on user in their desktop session, so GUI apps you launch are visible.
@@ -442,9 +457,13 @@ internal static class ExecTools
         new("start", "Run", "Start a long-running command in the background",
             """
             start [--name NAME] [--shell ..] [--cwd DIR] [--env NAME=VALUE]... <command>
+            start [--name NAME] [--shell ..] [--cwd DIR] [--env NAME=VALUE]... -f <script> [args]   (-f - : from stdin)
             start [--name NAME] [--cwd DIR] [--env NAME=VALUE]... [--replace IMAGE] [--dismiss-firewall] [--measure] --exe <path> [arguments for the program]
             start [--name NAME] [--cwd DIR] [--env NAME=VALUE]... [--replace IMAGE] [--dismiss-firewall] [--measure] --lnk <shortcut.lnk> [more arguments]
               Returns a job id. The job keeps running if the connection drops. Read it with `logs`, stop it with `kill`.
+              -f sends a local script and runs it as the job, as `exec -f` does: the way to send a command with
+              quotes in it. A job that ends at once answers with the last lines it wrote. Windows PowerShell's
+              error records come out of `logs` as their messages, not as CLIXML.
               --exe starts the program itself, with no shell in between: use it for an app with a window. The job
               is then that app (its pid, its exit code with crash codes and .NET host errors named, `kill <job>`
               closes it, `wait --job` waits for it), and it starts in its own folder unless --cwd says otherwise.
@@ -530,11 +549,11 @@ internal static class ExecTools
             var errorText = PsErrors.ToPlainText(stderr.ToString());
             if (!a.Flag("no-fold")) errorText = PsErrors.FoldRepeats(errorText);
             if (errorText.Length > 0) ctx.Err.Write(new Squeezer().Apply(errorText));
-            if (notes.Length > 0) ctx.Err.Write(notes.ToString()); // after the error text: PowerShell's error format would swallow it
+            if (notes.Length > 0) ctx.Out.Write(notes.ToString()); // a note about the output, not an error of the command
 
             // A crash exit code reads better with its meaning next to it.
             if (Native.ProcessDetails.IsFailureCode((uint)code)) ctx.Err.WriteLine($"[exit code {Native.ProcessDetails.ExitCodeName((uint)code)}]");
-            SystemPrompts.Warn(ctx.Err);
+            SystemPrompts.Warn(ctx.Out);
             return code;
         }
         catch (System.ComponentModel.Win32Exception ex)
@@ -630,6 +649,7 @@ internal static class ExecTools
             return ctx.Fail("start: --replace and --dismiss-firewall go with --exe or --lnk (a program that is started itself).");
         if (a.Has("replace") && string.IsNullOrWhiteSpace(a.Get("replace"))) return ctx.Fail("start: --replace needs the image name of the program to close first (MyApp.exe).");
         if (a.Has("replace-wait") && a.GetDuration("replace-wait") == null) return ctx.Fail($"start: --replace-wait wants a time like 15s, got '{a.Get("replace-wait")}'.");
+        var measureFor = a.GetDuration("timeout") ?? TimeSpan.FromSeconds(60); // read before anything is started: a bad value refuses the whole command
 
         // Only once the program to start is known to be there: a mistyped path must not leave the app closed.
         async Task<string?> ReplaceFirstAsync()
@@ -705,19 +725,29 @@ internal static class ExecTools
                 ctx.Out.WriteLine($"  a new prompt of PickerHost.exe (the Windows Firewall question) within 60s, while the job runs, is closed like its Cancel (127.0.0.1 keeps working, other PCs cannot connect): `logs {job.Id}` says when");
             }
 
-            if (a.Flag("measure") && direct) await MeasureStartAsync(ctx, job, a.GetDuration("timeout") ?? TimeSpan.FromSeconds(60));
+            if (a.Flag("measure") && direct) await MeasureStartAsync(ctx, job, measureFor);
             else await Task.WhenAny(job.Process.WaitForExitAsync(ctx.Ct), Task.Delay(direct ? 1500 : 2500, ctx.Ct));
             if (job.Process.HasExited)
             {
+                // What it wrote is the first clue (a script that failed to parse says why): its last lines come with
+                // the answer. They are in once the job's output has been read to its end (the job's own exit code is
+                // set then); an app the shell launched may keep that output open, so this waits a moment at most.
+                for (var i = 0; i < 20 && job.ExitCode == null; i++) await Task.Delay(100, ctx.Ct);
+                var (last, total) = job.Tail(8);
                 var code = Native.ProcessDetails.ExitCodeName((uint)job.Process.ExitCode);
-                ctx.Err.WriteLine(direct
-                    ? $"[job {job.Id} already ended with exit {code}. `logs {job.Id}` shows what it wrote" +
-                      (job.Process.ExitCode == 0 ? ".]" : "; if that explains nothing: `deps <exe>`, and `deps <exe> --run` for a .NET app.]")
-                    : $"[job {job.Id} already ended with exit {code}. If it launched an app with a window, the app is NOT this job: " +
-                      "start it with `start --exe <path> [args]` to track the app itself.]");
+                var wrote = total == 0 ? (job.ExitCode == null ? " It has written nothing so far." : " It wrote nothing.")
+                    : $" What it wrote{(total > last.Count ? $" (the last {last.Count} of {total} lines; `logs {job.Id} --all` has them all)" : "")}:";
+                ctx.Out.WriteLine(direct
+                    ? $"[job {job.Id} already ended with exit {code}.{wrote}" + (total > 0 ? "" : job.Process.ExitCode == 0 ? "]" : " If nothing explains it: `deps <exe>`, and `deps <exe> --run` for a .NET app.]")
+                    : $"[job {job.Id} already ended with exit {code}.{wrote}" + (total > 0 ? "" : " If it launched an app with a window, the app is NOT this job: start it with `start --exe <path> [args]` to track the app itself.]"));
+                foreach (var line in last) ctx.Out.WriteLine("  " + Format.Clip(line, 300));
+                if (total > 0)
+                    ctx.Out.WriteLine(direct
+                        ? job.Process.ExitCode == 0 ? "]" : "  If that explains nothing: `deps <exe>`, and `deps <exe> --run` for a .NET app.]"
+                        : "  If it launched an app with a window, the app is NOT this job: start it with `start --exe <path> [args]` to track the app itself.]");
             }
 
-            SystemPrompts.Warn(ctx.Err);
+            SystemPrompts.Warn(ctx.Out);
             return 0;
         }
         catch (Exception ex) when (ex is ArgumentException or System.ComponentModel.Win32Exception or IOException or UnauthorizedAccessException)
@@ -1006,6 +1036,90 @@ internal static class PsErrors
         }
 
         return sb.ToString();
+    }
+}
+
+/// <summary>
+/// The error stream of a job as it comes, turned from Windows PowerShell's CLIXML ("#&lt; CLIXML" and one
+/// &lt;Objs&gt; block per record) into the messages a person would read. Text that is not CLIXML passes as it is.
+/// </summary>
+internal sealed class ClixmlStream
+{
+    private readonly StringBuilder _held = new();
+    private bool _xml;
+
+    public string Feed(string text)
+    {
+        lock (_held)
+        {
+            _held.Append(text);
+            var s = _held.ToString();
+            var output = new StringBuilder();
+            var marker = s.IndexOf("#< CLIXML", StringComparison.Ordinal);
+            if (!_xml && marker < 0)
+            {
+                // Plain text, but a marker may be arriving in pieces: hold back a last line that could be its start.
+                var cut = s.LastIndexOf('\n') + 1;
+                var tail = s[cut..];
+                if (tail.Length > 0 && "#< CLIXML".StartsWith(tail, StringComparison.Ordinal))
+                {
+                    _held.Clear().Append(tail);
+                    return s[..cut];
+                }
+
+                _held.Clear();
+                return s;
+            }
+
+            if (marker >= 0)
+            {
+                output.Append(s, 0, marker);
+                var lineEnd = s.IndexOf('\n', marker);
+                s = lineEnd < 0 ? "" : s[(lineEnd + 1)..];
+                _xml = true;
+            }
+
+            while (true)
+            {
+                var start = s.IndexOf("<Objs", StringComparison.Ordinal);
+                var end = start < 0 ? -1 : s.IndexOf("</Objs>", start, StringComparison.Ordinal);
+                if (end < 0) break;
+                output.Append(s, 0, start);
+                var block = s[start..(end + 7)];
+                var plain = PsErrors.ToPlainText("#< CLIXML\n" + block);
+                if (plain.Trim().Length > 0) output.Append(plain.TrimEnd('\n')).Append('\n');
+                s = s[(end + 7)..].TrimStart('\r', '\n');
+            }
+
+            // Whole lines that are not part of a block are passed on now; a block that is still arriving is kept, and
+            // one that never ends would grow without bound, so past 1 MB it is passed on as it is.
+            var open = s.IndexOf("<Objs", StringComparison.Ordinal);
+            var lines = (open < 0 ? s : s[..open]).LastIndexOf('\n') + 1;
+            if (lines > 0)
+            {
+                output.Append(s, 0, lines);
+                s = s[lines..];
+            }
+
+            if (s.Length > 1 << 20)
+            {
+                output.Append(s);
+                s = "";
+            }
+
+            _held.Clear().Append(s);
+            return output.ToString();
+        }
+    }
+
+    public string Flush()
+    {
+        lock (_held)
+        {
+            var rest = _held.ToString();
+            _held.Clear();
+            return rest;
+        }
     }
 }
 

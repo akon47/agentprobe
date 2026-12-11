@@ -11,6 +11,10 @@ internal readonly record struct Reply(Msg? Message, byte[]? Data, bool Eof);
 /// <summary>A connected target PC as the daemon sees it: identity, facts from its hello, and in-flight requests.</summary>
 internal sealed class TargetConnection(SecureChannel channel, IPAddress address, Dictionary<string, string> info)
 {
+    // Keys a heartbeat may set are made here, before the frame pump runs: later it only replaces values, and adding a
+    // key to the dictionary while `list` reads it on another thread could break it.
+    private readonly bool _keysMade = info.TryAdd("addrs", "") | true;
+
     /// <summary>A request whose client stopped reading is failed once this many replies are waiting for it.</summary>
     private const int MaxQueuedReplies = 20000;
 
@@ -122,6 +126,10 @@ internal sealed class TargetConnection(SecureChannel channel, IPAddress address,
                     // nothing a target sends is trusted to be harmless text.
                     foreach (var key in new[] { "cpu", "mem", "paused" })
                         if (stat.TryGetValue(key, out var value) && int.TryParse(value, out var n) && n is >= 0 and <= 100) Info[key] = n.ToString();
+
+                    // Its addresses, when they changed since the hello: IPv4 addresses only, as the hello's are taken.
+                    if (stat.TryGetValue("addrs", out var addrs) && addrs != null)
+                        Info["addrs"] = string.Join(' ', addrs.Split(' ', StringSplitOptions.RemoveEmptyEntries).Where(a => IPAddress.TryParse(a, out var ip) && ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork).Take(6));
                     continue;
                 }
 

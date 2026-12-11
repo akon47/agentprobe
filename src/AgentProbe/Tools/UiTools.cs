@@ -29,7 +29,11 @@ internal static partial class UiTools
             """
             windows [filter] [--all] [--class]
             windows --hwnd <TITLE>           only the handle of that window (0x...), for a script that needs one
-              Visible titled windows by default (--all includes hidden/untitled). "NOT RESPONDING" marks a hung UI thread.
+              The windows on the screen: titled ones, and ones without a title that are shown all the same (the
+              window in front, or a top-level window of 32x32 or more on the screen: a WPF dialog, a login or
+              splash screen), named [by their class]. --all includes hidden ones and helper windows. A filter
+              matches the title, the process name, and the class of a window without a title.
+              "NOT RESPONDING" marks a hung UI thread.
               "popup" marks an open menu or drop-down (untitled, shown as [its class]): the cheap way to ask "is the
               menu up?". "console" marks a console window, whose title is often an exe path that matches the app's
               name. --class adds each window's class.
@@ -100,6 +104,7 @@ internal static partial class UiTools
             touch hold <x> <y> [--for 1200ms] ...        press and hold (the touch way to open a context menu)
             touch drag <x1> <y1> <x2> <y2> [--duration 400ms] [--screen] [--window TITLE [--raise]]
             touch tap @<x>,<y> ...                       screen coordinates, exactly as `ui` prints them
+            touch ... --no-watch                         without the look at what changed afterwards
               Real touch input (pointer messages, as from a touch screen), for bugs that a mouse click does not
               show: an app that ignores touch, touch-only gestures, press and hold. It works on a PC without a
               touch screen too. Coordinates are those of `click`: pixels of your latest screenshot, or @x,y /
@@ -111,10 +116,10 @@ internal static partial class UiTools
               does for a touch anyway (except for the first one after logon: without this, that tap reached a
               button and did not press it). An app can see that as the mouse arriving there a moment earlier.
             """, TouchAsync),
-        new("drag", "Desktop", "Drag from one position to another", "drag <x1> <y1> <x2> <y2> [--screen]", DragAsync),
-        new("scroll", "Desktop", "Turn the mouse wheel", "scroll <notches> [x y]     positive = up, negative = down", ScrollAsync),
+        new("drag", "Desktop", "Drag from one position to another", "drag <x1> <y1> <x2> <y2> [--screen] [--no-watch]", DragAsync),
+        new("scroll", "Desktop", "Turn the mouse wheel", "scroll <notches> [x y] [--screen] [--no-watch]     positive = up, negative = down", ScrollAsync),
         new("type", "Desktop", "Type text into the focused window",
-            "type <text>     Types exactly what you give it (backslashes included). For Enter or Tab use: key enter / key tab", TypeAsync),
+            "type <text>     Types exactly what you give it (backslashes included, words that look like options too). For Enter or Tab use: key enter / key tab", TypeAsync),
         new("key", "Desktop", "Press a key or shortcut",
             "key <combo> [more combos...]     e.g. key ctrl+s   key alt+f4   key win+r   key enter   key ctrl+shift+esc", KeyAsync),
         new("focus", "Desktop", "Bring a window to the foreground", "focus <TITLE|HWND>", FocusAsync),
@@ -150,14 +155,74 @@ internal static partial class UiTools
         return 1;
     }
 
-    internal static WindowInfo? FindWindow(string spec)
+    /// <summary>
+    /// A window by what `windows` shows of it: its handle (0x...), its title or part of it, and for a window without a
+    /// title its class or part of it, as `windows` prints it in [brackets] (the brackets and a cut-off "…" may come along).
+    /// </summary>
+    /// <param name="skipOwn">Leave agentprobe's own windows out.</param>
+    internal static WindowInfo? FindWindow(string spec, bool skipOwn = false)
     {
         var all = EnumerateWindows();
         if (spec.StartsWith("0x", StringComparison.OrdinalIgnoreCase) && long.TryParse(spec[2..], System.Globalization.NumberStyles.HexNumber, null, out var h))
             return all.FirstOrDefault(w => w.Hwnd == (nint)h);
+        if (skipOwn) all = all.Where(w => w.Pid != Environment.ProcessId).ToList();
         var visible = all.Where(w => w.Visible && w.Title.Length > 0).ToList();
-        return visible.FirstOrDefault(w => w.Title.Equals(spec, StringComparison.OrdinalIgnoreCase))
-               ?? visible.FirstOrDefault(w => w.Title.Contains(spec, StringComparison.OrdinalIgnoreCase));
+        var titled = visible.FirstOrDefault(w => w.Title.Equals(spec, StringComparison.OrdinalIgnoreCase)) ?? visible.FirstOrDefault(w => w.Title.Contains(spec, StringComparison.OrdinalIgnoreCase));
+        if (titled != null) return titled;
+
+        // A handle as a decimal number: PowerShell turns an unquoted 0x403A6 into 263078 before agentprobe sees it.
+        if (long.TryParse(spec, System.Globalization.NumberStyles.None, null, out var asNumber) && all.FirstOrDefault(w => w.Hwnd == (nint)asNumber) is { } byNumber)
+            return byNumber;
+
+        // A window without a title, by its class: "[HwndWrapper[MyApp;;5f1c…]]" pasted from `windows` finds it.
+        var cls = spec.Trim();
+        if (cls.StartsWith('[') && cls.EndsWith(']')) cls = cls[1..^1];
+        cls = cls.TrimEnd('…').TrimEnd();
+        if (cls.Length < 3) return null;
+        var foreground = Win32.GetForegroundWindow();
+        var untitled = all.Where(w => w.Title.Length == 0 && (Shown(w, foreground) || IsPopup(w))).ToList();
+        return untitled.FirstOrDefault(w => w.Class.Equals(cls, StringComparison.OrdinalIgnoreCase)) ?? untitled.FirstOrDefault(w => w.Class.Contains(cls, StringComparison.OrdinalIgnoreCase));
+    }
+
+    /// <summary>
+    /// A window without a title that is still one the app shows: the window in front, or a visible top-level window
+    /// of some size on the screen (a WPF dialog, a login or splash screen often has no title). Not the taskbar or
+    /// the desktop, not a window that lets clicks through (an overlay), and not one that is not on the screen at all.
+    /// Open menus and drop-downs are <see cref="IsPopup"/>.
+    /// </summary>
+    internal static bool Shown(WindowInfo w, nint foreground)
+    {
+        if (!w.Visible || w.Minimized || w.Title.Length > 0 || w.Pid == Environment.ProcessId) return false;
+        if (w.Class is "Progman" or "WorkerW" or "Shell_TrayWnd" or "Shell_SecondaryTrayWnd" or "PseudoConsoleWindow") return false;
+        if (w.Hwnd == foreground) return w.Rect.Width > 1;
+        if (w.Rect.Width < 32 || w.Rect.Height < 32 || Win32.GetWindow(w.Hwnd, 4) != 0) return false; // GW_OWNER: an owned one is a popup or a helper
+        if ((Win32.GetWindowLongPtrW(w.Hwnd, -20) & 0x20) != 0) return false; // GWL_EXSTYLE has WS_EX_TRANSPARENT: clicks go through it
+        var (vx, vy, vw, vh) = (Win32.GetSystemMetrics(76), Win32.GetSystemMetrics(77), Win32.GetSystemMetrics(78), Win32.GetSystemMetrics(79));
+        if (w.Rect.Right <= vx || w.Rect.Bottom <= vy || w.Rect.Left >= vx + vw || w.Rect.Top >= vy + vh) return false;
+        return !Cloaked(w.Hwnd);
+    }
+
+    /// <summary>A window's class name.</summary>
+    internal static unsafe string ClassOf(nint hwnd)
+    {
+        var buf = stackalloc char[256];
+        return new string(buf, 0, Math.Max(0, Win32.GetClassName(hwnd, buf, 256)));
+    }
+
+    /// <summary>A window as `windows` names it: its title, or [its class] when it has none.</summary>
+    internal static string Label(WindowInfo w, int max = 90) => Format.Clip(w.Title.Length > 0 ? w.Title : $"[{w.Class}]", max);
+
+    /// <summary>For an answer that found no window: the windows without a title that are shown, which are named by class or handle.</summary>
+    internal static string UntitledHint(Dictionary<int, string>? names = null)
+    {
+        var foreground = Win32.GetForegroundWindow();
+        var all = EnumerateWindows().Where(w => Shown(w, foreground)).ToList();
+        var untitled = all.Take(4).ToList();
+        if (untitled.Count == 0) return "";
+        names ??= ProcessSnapshot.Take().GroupBy(p => p.Pid).ToDictionary(g => g.Key, g => g.First().Name);
+        return " Windows without a title are named by their class or handle: " +
+               string.Join(", ", untitled.Select(w => $"0x{(long)w.Hwnd:X} [{Format.Clip(w.Class, 40)}] ({names.GetValueOrDefault(w.Pid, "?")}{(w.Hwnd == foreground ? ", in front" : "")})")) +
+               (all.Count > untitled.Count ? $" and {all.Count - untitled.Count} more (`windows` lists them)." : ".");
     }
 
     private static Task<int> WindowsAsync(ToolContext ctx, string[] args)
@@ -169,7 +234,7 @@ internal static partial class UiTools
             // with exactly that title, else the first whose title contains it.
             var wanted = string.Join(' ', new[] { a.Get("hwnd") }.Concat(a.Positionals).Where(x => !string.IsNullOrEmpty(x)));
             if (wanted.Length == 0) return Task.FromResult(ctx.Fail("windows --hwnd: which window? Give its title or part of it."));
-            if (FindWindow(wanted) is not { } found) return Task.FromResult(ctx.Fail($"windows --hwnd: no visible window matches '{wanted}' (see `windows`)."));
+            if (FindWindow(wanted) is not { } found) return Task.FromResult(ctx.Fail($"windows --hwnd: no visible window matches '{wanted}' (see `windows`)." + UntitledHint()));
             ctx.Out.WriteLine("0x" + ((long)found.Hwnd).ToString("X"));
             return Task.FromResult(0);
         }
@@ -210,9 +275,11 @@ internal static partial class UiTools
             if (w.Pid == Environment.ProcessId) continue; // our own "remote control active" banner
             if (promptPids.Contains(w.Pid) && !a.Flag("all")) continue; // shown above as one line
             var popup = IsPopup(w);
-            if (!a.Flag("all") && !popup && (!w.Visible || w.Title.Length == 0 || (w.Rect.Width <= 1 && !w.Minimized))) continue;
+            var untitled = w.Title.Length == 0 && Shown(w, foreground); // a dialog, login or splash screen without a title
+            if (!a.Flag("all") && !popup && !untitled && (!w.Visible || w.Title.Length == 0 || (w.Rect.Width <= 1 && !w.Minimized))) continue;
             var process = names.GetValueOrDefault(w.Pid, "?");
-            if (a.Positionals.Count > 0 && !w.Title.Contains(a.Positionals[0], StringComparison.OrdinalIgnoreCase) && !process.Contains(a.Positionals[0], StringComparison.OrdinalIgnoreCase)) continue;
+            if (a.Positionals.Count > 0 && !w.Title.Contains(a.Positionals[0], StringComparison.OrdinalIgnoreCase) && !process.Contains(a.Positionals[0], StringComparison.OrdinalIgnoreCase)
+                && !(w.Title.Length == 0 && w.Class.Contains(a.Positionals[0], StringComparison.OrdinalIgnoreCase))) continue;
             var state = w.Hung ? "NOT RESPONDING" : !w.Visible ? "hidden" : w.Minimized ? "minimized" : popup ? "popup" : w.Hwnd == foreground ? "foreground" : "";
             if (suspended.Contains(w.Pid))
             {
@@ -239,7 +306,7 @@ internal static partial class UiTools
                 anyFullScreen = true;
             }
 
-            if (w.Visible && !w.Minimized && !w.Disabled && !w.Hung && !popup && w.Title.Length > 0 && w.Rect.Width > 1
+            if (w.Visible && !w.Minimized && !w.Disabled && !w.Hung && !popup && (w.Title.Length > 0 || untitled) && w.Rect.Width > 1
                 && w.Class is not ("Progman" or "WorkerW") && !Cloaked(w.Hwnd) // the desktop is behind everything by nature; a cloaked window is not on the screen
                 && CoveredBy(w, 3, [w.Hwnd, .. OwnedBy(windows, w.Hwnd).Select(x => x.Hwnd)]).share >= 0.5)
             {
@@ -476,7 +543,7 @@ internal static partial class UiTools
 
         if (FindWindow(spec) is not { } w)
         {
-            ctx.Fail($"{tool}: no window matches '{spec}' (see `windows`); nothing was done.");
+            ctx.Fail($"{tool}: no window matches '{spec}' (see `windows`); nothing was done." + UntitledHint());
             return false;
         }
 
@@ -686,7 +753,7 @@ internal static partial class UiTools
 
     private static async Task<int> ScreenshotAsync(ToolContext ctx, string[] args)
     {
-        var a = ArgParser.Parse(args, "raise", "diff", "stats", "text");
+        var a = ArgParser.Parse(ArgParser.JoinNumbers(args, "--region", 4), "raise", "diff", "stats", "text");
         if (a.Flag("text") && (a.Flag("diff") || a.Flag("stats") || a.Has("thumb"))) return ctx.Fail("screenshot: --text reads the whole picture; it does not go with --diff, --stats or --thumb.");
         var monitors = Monitors();
         RECT area;
@@ -710,7 +777,7 @@ internal static partial class UiTools
         {
             var n = regionText.Split([',', ' ', 'x'], StringSplitOptions.RemoveEmptyEntries);
             if (n.Length != 4 || !int.TryParse(n[0], out var rx) || !int.TryParse(n[1], out var ry) || !int.TryParse(n[2], out var rw) || !int.TryParse(n[3], out var rh) || rw <= 0 || rh <= 0)
-                return ctx.Fail("screenshot: --region wants X,Y,W,H in screen coordinates, for example --region 160,160,440,375.");
+                return ctx.Fail("screenshot: --region wants X,Y,W,H in screen coordinates, for example --region 160,160,440,375 (four whole numbers; in PowerShell quote them: --region '160,160,440,375').");
             region = new RECT { Left = rx, Top = ry, Right = rx + rw, Bottom = ry + rh };
             regionName = $"the region {rx},{ry} {rw}x{rh}";
         }
@@ -718,7 +785,7 @@ internal static partial class UiTools
         if (windowSpec is { } spec)
         {
             var w = FindWindow(spec);
-            if (w == null) return ctx.Fail($"screenshot: no window matches '{spec}' (see `windows`).");
+            if (w == null) return ctx.Fail($"screenshot: no window matches '{spec}' (see `windows`)." + UntitledHint());
             var raise = a.Flag("raise");
             if (raise && a.Has("thumb")) return ctx.Fail("screenshot: --raise is not for the dashboard's preview, which only looks.");
             if (raise)
@@ -1144,7 +1211,7 @@ internal static partial class UiTools
         ctx.Out.WriteLine($"clicked at screen {x},{y} on {onWhat}");
         await ReportAsync(ctx, watch);
         if (blocked != null) ctx.Out.WriteLine(blocked);
-        SystemPrompts.Warn(ctx.Err);
+        SystemPrompts.Warn(ctx.Out);
         return 0;
     }
 
@@ -1373,7 +1440,7 @@ internal static partial class UiTools
         });
         await ReportAsync(ctx, watch);
         if (blocked != null) ctx.Out.WriteLine(blocked.Replace("The click did nothing there", "The touch did nothing there"));
-        SystemPrompts.Warn(ctx.Err);
+        SystemPrompts.Warn(ctx.Out);
         return 0;
     }
 
@@ -1588,7 +1655,7 @@ internal static partial class UiTools
     {
         if (args.Length == 0) return ctx.Fail("focus: which window? (title or HWND from `windows`)");
         var w = FindWindow(string.Join(' ', args));
-        if (w == null) return ctx.Fail($"focus: no window matches '{string.Join(' ', args)}'.");
+        if (w == null) return ctx.Fail($"focus: no window matches '{string.Join(' ', args)}' (see `windows`)." + UntitledHint());
         if (IsOwnWindow(w.Hwnd)) return ctx.Fail("focus: that is agentprobe's own window on the target; it is not brought to the front remotely.");
         await Task.Yield();
         ctx.Out.WriteLine(BringToFront(w.Hwnd) ? $"focused \"{Format.Clip(w.Title, 60)}\"" : $"asked Windows to focus \"{Format.Clip(w.Title, 60)}\" but it refused (elevated window?)");

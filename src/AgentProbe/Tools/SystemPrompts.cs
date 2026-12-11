@@ -86,7 +86,7 @@ internal static partial class SystemPrompts
     }
 
     /// <summary>One line per waiting prompt, for a command's error stream; nothing when there is none.</summary>
-    public static void Warn(TextWriter err)
+    public static void Warn(TextWriter output)
     {
         try
         {
@@ -94,7 +94,7 @@ internal static partial class SystemPrompts
             var names = ProcessSnapshot.Take().ToDictionary(p => p.Pid, p => p.Name);
             var prompts = Find(windows, names);
             foreach (var p in prompts)
-                err.WriteLine($"[a system dialog is waiting on the target's screen: {p.Describe()}. The person there has to answer it; `windows` shows it. " +
+                output.WriteLine($"[a system dialog is waiting on the target's screen: {p.Describe()}. The person there has to answer it; `windows` shows it. " +
                               (p.Process.Equals("PickerHost.exe", StringComparison.OrdinalIgnoreCase) ? $"If it is the firewall's question, `firewall dismiss {p.Pid}` closes it as its Cancel would. " : "") + $"{Effect}]");
 
             // A fact rather than a possibility: which windows take no input at this moment.
@@ -104,11 +104,11 @@ internal static partial class SystemPrompts
                 var disabled = windows.Where(w => w.Visible && w.Disabled && !w.Minimized && w.Title.Length > 0 && w.Rect.Width > 1 && !promptPids.Contains(w.Pid))
                     .Select(w => $"\"{Format.Clip(w.Title, 50)}\" ({names.GetValueOrDefault(w.Pid, "?")} pid {w.Pid})").ToList();
                 if (disabled.Count > 0)
-                    err.WriteLine($"[disabled right now, i.e. taking no mouse or keyboard input: {string.Join(", ", disabled.Take(4))}{(disabled.Count > 4 ? $" and {disabled.Count - 4} more (`windows` lists them)" : "")}]");
+                    output.WriteLine($"[disabled right now, i.e. taking no mouse or keyboard input: {string.Join(", ", disabled.Take(4))}{(disabled.Count > 4 ? $" and {disabled.Count - 4} more (`windows` lists them)" : "")}]");
             }
 
             if (SecureDesktopShowing())
-                err.WriteLine("[the target shows its secure desktop (a UAC prompt, the lock screen or Ctrl+Alt+Del): the normal desktop cannot be seen or clicked until the person there answers.]");
+                output.WriteLine("[the target shows its secure desktop (a UAC prompt, the lock screen or Ctrl+Alt+Del): the normal desktop cannot be seen or clicked until the person there answers.]");
         }
         catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception)
         {

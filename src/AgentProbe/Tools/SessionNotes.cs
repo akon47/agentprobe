@@ -131,11 +131,11 @@ internal static class SessionNotes
 
     /// <summary>After a command: what the followed logs gained, and windows that stopped responding.</summary>
     /// <param name="hangsShown">The command itself was about windows or stacks: a hang is remembered as said, not said again.</param>
-    public static void Report(TargetRuntime runtime, TextWriter err, bool hangsShown = false)
+    public static void Report(TargetRuntime runtime, TextWriter notes, bool hangsShown = false)
     {
         try
         {
-            Logs(runtime, err);
+            Logs(runtime, notes);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or RegexMatchTimeoutException)
         {
@@ -144,7 +144,7 @@ internal static class SessionNotes
 
         try
         {
-            Hangs(runtime, hangsShown ? TextWriter.Null : err);
+            Hangs(runtime, hangsShown ? TextWriter.Null : notes);
         }
         catch (Exception ex) when (ex is InvalidOperationException or IOException)
         {
@@ -152,7 +152,7 @@ internal static class SessionNotes
         }
     }
 
-    private static void Logs(TargetRuntime runtime, TextWriter err)
+    private static void Logs(TargetRuntime runtime, TextWriter notes)
     {
         List<Followed> followed;
         lock (runtime.Followed) followed = [.. runtime.Followed];
@@ -187,14 +187,14 @@ internal static class SessionNotes
                 // The same line over and over (differing in its numbers) is one line with a count.
                 var folded = LineFold.Text(string.Join('\n', matches)).Split('\n', StringSplitOptions.RemoveEmptyEntries);
                 var shown = folded.Length <= 4 ? folded : [.. folded.Take(3), $"… {folded.Length - 4} more …", folded[^1]];
-                err.WriteLine($"[{Path.GetFileName(file)} gained {lines} line{(lines == 1 ? "" : "s")} since the last command, {matches.Count} matching /{Format.Clip(f.PatternText, 40)}/" +
+                notes.WriteLine($"[{Path.GetFileName(file)} gained {lines} line{(lines == 1 ? "" : "s")} since the last command, {matches.Count} matching /{Format.Clip(f.PatternText, 40)}/" +
                               (known && cursor > length ? " (the file was started anew)" : "") + $". `read \"{file}\" --tail {Math.Min(lines, 200)}` has them all]");
-                foreach (var line in shown) err.WriteLine("  " + Format.Clip(line, 300));
+                foreach (var line in shown) notes.WriteLine("  " + Format.Clip(line, 300));
             }
         }
     }
 
-    private static void Hangs(TargetRuntime runtime, TextWriter err)
+    private static void Hangs(TargetRuntime runtime, TextWriter notes)
     {
         // A process this session froze does not answer because it was told not to run: that is not news.
         HashSet<int> frozen;
@@ -210,8 +210,8 @@ internal static class SessionNotes
         {
             var w = group.First();
             var name = ProcessSnapshot.Take().FirstOrDefault(p => p.Pid == w.Pid)?.Name ?? "?";
-            var why = err == TextWriter.Null ? "" : InspectTools.WhyBlocked(runtime, w.Pid, (int)Win32.GetWindowThreadProcessId(w.Hwnd, out _));
-            err.WriteLine($"[{name} (pid {w.Pid}) window \"{Format.Clip(w.Title, 50)}\" is NOT RESPONDING. {why} `stacks {w.Pid}` has every thread]");
+            var why = notes == TextWriter.Null ? "" : InspectTools.WhyBlocked(runtime, w.Pid, (int)Win32.GetWindowThreadProcessId(w.Hwnd, out _));
+            notes.WriteLine($"[{name} (pid {w.Pid}) window \"{Format.Clip(w.Title, 50)}\" is NOT RESPONDING. {why} `stacks {w.Pid}` has every thread]");
         }
     }
 }

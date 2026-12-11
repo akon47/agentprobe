@@ -44,14 +44,24 @@ internal sealed unsafe partial class AccessTracer : IDisposable
     /// </summary>
     private readonly ConcurrentDictionary<int, string> _names = new();
 
-    public AccessTracer(List<string> filter, bool files, bool registry, bool network, bool exceptions)
+    public AccessTracer(List<string> filter, bool files, bool registry, bool network, bool exceptions, bool stacks = false)
     {
         _filter = filter;
         Files = files;
         Registry = registry;
         Network = network;
         Exceptions = exceptions;
+        Stacks = exceptions && stacks;
     }
+
+    /// <summary>--stacks: where each kind of .NET exception was first thrown (the addresses of its stack, named at report time).</summary>
+    public bool Stacks { get; }
+
+    /// <summary>The stack of the first throw of each (process, exception text), as instruction pointers, top first.</summary>
+    private readonly ConcurrentDictionary<(string process, string what), (int pid, ulong[] stack, bool fromRuntime, DateTime at)> _throwStacks = new();
+
+    /// <summary>A thread's last ExceptionThrown, waiting for the runtime's own stack walk (ClrStackWalk) that follows it.</summary>
+    private readonly ConcurrentDictionary<int, (string process, string what, int pid)> _awaitingWalk = new();
 
     /// <summary>.NET exceptions as they are thrown, also the ones the app catches and says nothing about.</summary>
     public bool Exceptions { get; }
@@ -122,9 +132,11 @@ internal sealed unsafe partial class AccessTracer : IDisposable
 
             if (Exceptions)
             {
-                // ExceptionThrown (80) only: keyword Exception. The runtime of every .NET process answers.
+                // ExceptionThrown (80) only: keyword Exception. The runtime of every .NET process answers. With
+                // --stacks also the stack: Windows records it with the event, and the runtime walks it itself
+                // (ClrStackWalk, 82, keyword Stack), which reaches through .NET code where Windows' walk may stop.
                 var clr = ClrProvider;
-                Enabled(".NET exceptions", EnableOnly(_session, &clr, [80], 0x8000));
+                Enabled(".NET exceptions", Stacks ? EnableOnly(_session, &clr, [80, 82], 0x8000 | 0x40000000, stackTrace: true) : EnableOnly(_session, &clr, [80], 0x8000));
             }
 
             if ((!Files || Refused.ContainsKey("files")) && (!Registry || Refused.ContainsKey("registry")) &&
@@ -189,7 +201,8 @@ internal sealed unsafe partial class AccessTracer : IDisposable
         .Where(x => x != null && !Refused.ContainsKey(x!)));
 
     /// <summary>Enables a provider for the given event ids only (EVENT_FILTER_TYPE_EVENT_ID, Windows 8.1 and later).</summary>
-    private static uint EnableOnly(ulong session, Guid* provider, ushort[] ids, ulong keywords = 0)
+    /// <param name="stackTrace">Also have Windows record the stack of the thread with each event (EVENT_ENABLE_PROPERTY_STACK_TRACE).</param>
+    private static uint EnableOnly(ulong session, Guid* provider, ushort[] ids, ulong keywords = 0, bool stackTrace = false)
     {
         var filterSize = 4 + (2 * ids.Length);
         var filter = stackalloc byte[filterSize];          // EVENT_FILTER_EVENT_ID: FilterIn, reserved, count, ids
@@ -204,6 +217,7 @@ internal sealed unsafe partial class AccessTracer : IDisposable
         var parameters = stackalloc byte[48];              // ENABLE_TRACE_PARAMETERS
         new Span<byte>(parameters, 48).Clear();
         *(uint*)parameters = 2;                            // ENABLE_TRACE_PARAMETERS_VERSION_2
+        if (stackTrace) *(uint*)(parameters + 4) = 0x4;    // EnableProperty: EVENT_ENABLE_PROPERTY_STACK_TRACE
         *(ulong*)(parameters + 32) = (ulong)descriptor;    // EnableFilterDesc
         *(uint*)(parameters + 40) = 1;                     // FilterDescCount
         return EnableTraceEx2(session, provider, 1, 5, keywords, 0, 0, (nint)parameters);
@@ -301,11 +315,43 @@ internal sealed unsafe partial class AccessTracer : IDisposable
 
         if (!isFile && provider.SequenceEqual(MemoryMarshal.AsBytes(new ReadOnlySpan<Guid>(in ClrProvider))))
         {
+            var thread = *(int*)(record + 8);
+            if (id == 82)
+            {
+                // The runtime's own walk of the stack of the event just before it on this thread (the same process).
+                if (!_awaitingWalk.TryRemove(thread, out var waiting) || waiting.pid != pid || userLength < 8) return;
+                var frames = (int)Math.Min(*(uint*)(userData + 4), (uint)((userLength - 8) / 8));
+                if (frames <= 0) return;
+                var walked = new ulong[Math.Min(frames, 64)];
+                for (var i = 0; i < walked.Length; i++) walked[i] = *(ulong*)(userData + 8 + (8 * i));
+                _throwStacks.AddOrUpdate((waiting.process, waiting.what), (waiting.pid, walked, true, DateTime.UtcNow), (_, old) => old.fromRuntime ? old : (waiting.pid, walked, true, old.at));
+                Stat(".net exception stack from the runtime");
+                return;
+            }
+
             if (id != 80 || !Watched(pid)) return;
             var type = Text(record, "ExceptionType");
             var message = Text(record, "ExceptionMessage").ReplaceLineEndings(" ");
             Stat(".net exception thrown");
-            if (type.Length > 0) Count(pid, ".NET throw", message.Length > 0 ? $"{type}: {message}" : type, 0xE0434352);
+            if (type.Length == 0) return;
+            var what = message.Length > 0 ? $"{type}: {message}" : type;
+            Count(pid, ".NET throw", what, 0xE0434352);
+            if (Stacks)
+            {
+                // Every throw on a thread decides what the runtime's stack walk that follows it belongs to: a walk
+                // that does not come (a lost buffer) must not end up with the next exception on that thread.
+                var process = _processes.TryGetValue(pid, out var known) ? known.name : pid.ToString();
+                if (!_throwStacks.ContainsKey((process, what)))
+                {
+                    if (EventStack(record) is { Length: > 0 } stack) _throwStacks.TryAdd((process, what), (pid, stack, false, DateTime.UtcNow));
+                    _awaitingWalk[thread] = (process, what, pid);
+                }
+                else
+                {
+                    _awaitingWalk.TryRemove(thread, out _);
+                }
+            }
+
             return;
         }
 
@@ -382,6 +428,26 @@ internal sealed unsafe partial class AccessTracer : IDisposable
         }
 
         if (key.Length > 0) Count(pid, kind, RegistryPath(key), regStatus);
+    }
+
+    /// <summary>The stack Windows recorded with an event (EVENT_HEADER_EXT_TYPE_STACK_TRACE64), top first; null when there is none.</summary>
+    private static ulong[]? EventStack(byte* record)
+    {
+        var count = *(ushort*)(record + 84);
+        var items = *(byte**)(record + 88);
+        for (var i = 0; i < count && items != null; i++)
+        {
+            var item = items + (16 * i);
+            if (*(ushort*)(item + 2) != 6) continue; // EVENT_HEADER_EXT_TYPE_STACK_TRACE64: MatchId, then the addresses
+            var size = *(ushort*)(item + 6);
+            var data = *(byte**)(item + 8);
+            if (size < 16 || data == null) return null;
+            var stack = new ulong[Math.Min((size - 8) / 8, 64)];
+            for (var k = 0; k < stack.Length; k++) stack[k] = *(ulong*)(data + 8 + (8 * k));
+            return stack;
+        }
+
+        return null;
     }
 
     private void Count(int pid, string kind, string path, uint status)
@@ -631,8 +697,115 @@ internal sealed unsafe partial class AccessTracer : IDisposable
         foreach (var f in ordered.Take(max)) t.Add(StatusName(f.status), f.count, f.process, f.kind, Format.Clip(f.path, 150));
         sb.Append(t.ToString());
         if (ordered.Count > max) sb.Append($"… {ordered.Count - max} more places (--grep <text>, --status denied|notfound, or --max N)\n");
+        if (Stacks) sb.Append(ThrowSites(ordered.Take(max).Where(f => f.status == 0xE0434352).Select(f => (f.process, f.path)).ToList()));
         sb.Append(lostNote);
         return sb.ToString();
+    }
+
+    /// <summary>
+    /// `trace --stacks`: where each listed exception was first thrown, as the top frames of its stack, named by
+    /// reading the live process (its .NET methods through the runtime's own data, other code as module+offset). The
+    /// throwing machinery of Windows and the runtime is left off the top.
+    /// </summary>
+    private string ThrowSites(List<(string process, string what)> rows)
+    {
+        if (rows.Count == 0) return "";
+        const int most = 8;
+        var sb = new StringBuilder("where each was first thrown (top frames; the runtime's own throwing code left out):\n");
+        foreach (var group in rows.Take(most).GroupBy(r => _throwStacks.TryGetValue(r, out var s) ? s.pid : 0))
+        {
+            var pid = group.Key;
+            Dictionary<ulong, string>? names = null;
+            string? problem = null;
+            long pausedMs = 0;
+            if (pid != 0)
+            {
+                // The process must be the one that threw: a pid is reused once its process has ended.
+                var firstThrow = group.Where(r => _throwStacks.ContainsKey(r)).Min(r => _throwStacks[r].at);
+                var now = Native.ProcessSnapshot.Take().FirstOrDefault(p => p.Pid == pid);
+                if (now == null || now.StartTimeUtc is not { } started || started > firstThrow)
+                {
+                    problem = "the process has ended since: its frames can only be named while it runs";
+                }
+                else
+                {
+                    var addresses = group.SelectMany(r => _throwStacks.TryGetValue(r, out var t) ? t.stack : []).Distinct().ToList();
+                    names = NameFrames(pid, addresses, out problem, out pausedMs);
+                }
+            }
+
+            foreach (var (process, what) in group)
+            {
+                sb.Append("  ").Append(Format.Clip(what, 120)).Append('\n');
+                if (!_throwStacks.TryGetValue((process, what), out var found))
+                {
+                    sb.Append("     (no stack was recorded for it)\n");
+                    continue;
+                }
+
+                if (names == null)
+                {
+                    sb.Append("     (").Append(problem ?? "its frames could not be named").Append(")\n");
+                    continue;
+                }
+
+                var frames = found.stack.Select(a => names.GetValueOrDefault(a, $"0x{a:X}")).ToList();
+                var start = frames.FindIndex(f => !Machinery(f));
+                var shown = (start < 0 ? frames : frames.Skip(start)).Take(5).ToList();
+                foreach (var f in shown) sb.Append("     at ").Append(Format.Clip(f, 150)).Append('\n');
+                if (shown.Count == 0) sb.Append("     (only the runtime's own frames were recorded)\n");
+            }
+
+            if (names != null && pausedMs > 0) sb.Append($"  (pid {pid} was paused for {pausedMs} ms to name its frames)\n");
+        }
+
+        if (rows.Count > most) sb.Append($"  … {rows.Count - most} more exceptions listed above: their frames are not shown here (--grep or --max narrows the report to them)\n");
+        return sb.ToString();
+
+        // Windows' exception dispatch and the runtime's throwing code, above the frame that threw.
+        static bool Machinery(string frame) =>
+            frame.StartsWith("ntdll", StringComparison.OrdinalIgnoreCase) || frame.StartsWith("KERNELBASE", StringComparison.OrdinalIgnoreCase) ||
+            frame.StartsWith("kernel32", StringComparison.OrdinalIgnoreCase) || frame.StartsWith("coreclr", StringComparison.OrdinalIgnoreCase) ||
+            frame.StartsWith("clr!", StringComparison.OrdinalIgnoreCase) || frame.StartsWith("clr+", StringComparison.OrdinalIgnoreCase) ||
+            frame.StartsWith("clrjit", StringComparison.OrdinalIgnoreCase) || frame.StartsWith("mscorwks", StringComparison.OrdinalIgnoreCase) ||
+            frame.StartsWith("System.Runtime.EH.", StringComparison.Ordinal) || frame.StartsWith("Internal.Runtime.", StringComparison.Ordinal) ||
+            frame.StartsWith("System.Runtime.ExceptionServices.", StringComparison.Ordinal) || frame.StartsWith("0x", StringComparison.Ordinal);
+    }
+
+    /// <summary>Names instruction pointers of a live process: a .NET method by its signature, other code as module+offset.</summary>
+    private static Dictionary<ulong, string>? NameFrames(int pid, List<ulong> addresses, out string? problem, out long pausedMs)
+    {
+        problem = null;
+        pausedMs = 0;
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        try
+        {
+            using var target = Microsoft.Diagnostics.Runtime.DataTarget.AttachToProcess(pid, true); // paused while it is read
+            var modules = target.EnumerateModules().Select(m => (start: m.ImageBase, end: m.ImageBase + (ulong)m.ImageSize, name: Path.GetFileNameWithoutExtension(m.FileName ?? "?"))).ToList();
+            using var runtime = target.ClrVersions.FirstOrDefault()?.CreateRuntime();
+            var names = new Dictionary<ulong, string>();
+            foreach (var a in addresses)
+            {
+                if (runtime?.GetMethodByInstructionPointer(a) is { } method && (method.Signature ?? method.Name) is { Length: > 0 } signature)
+                {
+                    names[a] = signature;
+                    continue;
+                }
+
+                var m = modules.FirstOrDefault(x => a >= x.start && a < x.end);
+                names[a] = m.name != null ? $"{m.name}+0x{a - m.start:X}" : $"0x{a:X}";
+            }
+
+            pausedMs = sw.ElapsedMilliseconds;
+            return names;
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            problem = Native.ProcessSnapshot.Take().Any(p => p.Pid == pid)
+                ? $"its frames could not be named: {Format.Clip(ex.Message.ReplaceLineEndings(" "), 120)}"
+                : "the process has ended since: its frames can only be named while it runs";
+            return null;
+        }
     }
 
     [LibraryImport("advapi32.dll", StringMarshalling = StringMarshalling.Utf16)]
@@ -669,7 +842,7 @@ internal static class AccessTraceTools
     [
         new("trace", "Capture", "Which file, registry, DNS and connect attempts FAIL for a process (Process Monitor, summarized)",
             """
-            trace start [process names or pids ...] [--files] [--registry] [--network] [--exceptions]
+            trace start [process names or pids ...] [--files] [--registry] [--network] [--exceptions [--stacks]]
             trace [--grep TEXT] [--status denied|notfound|dns|refused|thrown] [--max 40]     report so far
             trace stop                                                                 final report and stop
               Start it, reproduce the problem, then read the report: every failed open/create/query grouped by result,
@@ -684,6 +857,10 @@ internal static class AccessTraceTools
               and how often, ALSO the ones the app catches and hides: the error behind "nothing happens" that no
               log and no crash shows. Many apps throw and catch a few as a matter of routine; look for the one
               that matches what you just did.
+              --stacks (with --exceptions) also records the stack of the first throw of each, and the report gives
+              its top frames under the table: the method that threw, without searching the code for it. They are
+              named by reading the live process (it is paused for a moment, the answer says how long), so they
+              must be asked for while it still runs.
               Without --files/--registry/--network/--exceptions all four are traced.
               Files and registry need agentprobe elevated on the target; Windows may allow the DNS and TCP part
               without. What Windows refused is named in every answer ("NOT traced: ..."): failures of those kinds
@@ -694,8 +871,9 @@ internal static class AccessTraceTools
 
     private static Task<int> TraceAsync(ToolContext ctx, string[] args)
     {
-        var a = ArgParser.Parse(args, "files", "registry", "network", "exceptions", "debug");
+        var a = ArgParser.Parse(args, "files", "registry", "network", "exceptions", "stacks", "debug");
         var sub = a.Positionals.Count > 0 ? a.Positionals[0].ToLowerInvariant() : "report";
+        var max = a.GetInt("max", 40); // before anything is stopped: a bad value refuses the whole command
         var tracer = ctx.Runtime.Tracer;
         switch (sub)
         {
@@ -703,7 +881,8 @@ internal static class AccessTraceTools
             {
                 tracer?.Dispose();
                 var everything = !a.Flag("files") && !a.Flag("registry") && !a.Flag("network") && !a.Flag("exceptions");
-                tracer = new AccessTracer(a.Positionals.Skip(1).ToList(), everything || a.Flag("files"), everything || a.Flag("registry"), everything || a.Flag("network"), everything || a.Flag("exceptions"));
+                if (a.Flag("stacks") && !(everything || a.Flag("exceptions"))) return Task.FromResult(ctx.Fail("trace: --stacks is about .NET exceptions: it goes with --exceptions (or with tracing everything)."));
+                tracer = new AccessTracer(a.Positionals.Skip(1).ToList(), everything || a.Flag("files"), everything || a.Flag("registry"), everything || a.Flag("network"), everything || a.Flag("exceptions"), a.Flag("stacks"));
                 var error = tracer.Start();
                 if (error != null)
                 {
@@ -721,7 +900,7 @@ internal static class AccessTraceTools
             case "stop":
                 if (tracer == null) return Task.FromResult(ctx.Fail("trace: not running."));
                 tracer.Dispose();
-                ctx.Out.Write(tracer.Report(a.Get("grep"), a.Get("status"), a.GetInt("max", 40), ctx.Err));
+                ctx.Out.Write(tracer.Report(a.Get("grep"), a.Get("status"), max, ctx.Err));
                 ctx.Out.WriteLine("trace stopped");
                 ctx.Runtime.Tracer = null;
                 return Task.FromResult(0);
@@ -734,7 +913,7 @@ internal static class AccessTraceTools
                     return Task.FromResult(0);
                 }
 
-                ctx.Out.Write(tracer.Report(a.Get("grep"), a.Get("status"), a.GetInt("max", 40), ctx.Err));
+                ctx.Out.Write(tracer.Report(a.Get("grep"), a.Get("status"), max, ctx.Err));
                 return Task.FromResult(0);
 
             default:

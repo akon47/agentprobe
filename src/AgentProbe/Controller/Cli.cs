@@ -10,21 +10,92 @@ using AgentProbe.Transport;
 namespace AgentProbe.Controller;
 
 /// <summary>The command line an AI agent (or a person) uses on the developer PC.</summary>
-internal static class Cli
+internal static partial class Cli
 {
     private static readonly string[] ExecLikeTools = ["exec", "start"];
     private static bool _otherRights;
+
+    /// <summary>The words of this process's own command line, with where Windows quoting was found in each (null when not known).</summary>
+    private static List<RawWord>? _rawWords;
 
     public static async Task<int> RunAsync(string[] argv)
     {
         Console.OutputEncoding = new UTF8Encoding(false);
         Console.Out.NewLine = "\n"; // one byte per line break is enough for an agent
         Console.Error.NewLine = "\n";
+        _rawWords = RawWords(argv);
         return await DispatchAsync(argv);
+    }
+
+    /// <summary>
+    /// Options a tool takes that its usage text does not list: ones only agentprobe itself sends (the dashboard's
+    /// preview), aliases, and switches for looking inside agentprobe. Everything else must be in the usage, or the
+    /// command is refused: an option a tool does not know would otherwise be ignored without a word.
+    /// </summary>
+    private static readonly Dictionary<string, string[]> UnlistedOptions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["screenshot"] = ["thumb"],      // the dashboard's preview
+        ["trace"] = ["debug"],           // trace's own counters
+        ["stacks"] = ["rva"],            // sent with --symbols
+        ["ls"] = ["recursive"],          // -r
+        ["ps"] = ["name"],               // the name as an option
+        ["deps"] = ["name"],             // the job name of --run
+        ["devices"] = ["max"],
+        ["drivers"] = ["third-party"],
+        ["reboot"] = ["force"],
+        ["selfupdate"] = ["force"],
+    };
+
+    /// <summary>The first option the tool does not take, or null. Not for exec and start, whose command may hold any word, nor type, which types every word.</summary>
+    internal static string? UnknownOption(Tool tool, IReadOnlyList<string> args)
+    {
+        if (ExecLikeTools.Contains(tool.Name) || tool.Name == "type") return null;
+
+        // expect takes the conditions of wait, and for --looks-like what screenshot takes.
+        var usage = tool.Usage + (tool.Name == "expect" ? ToolRegistry.Find("wait")?.Usage + ToolRegistry.Find("screenshot")?.Usage : "");
+        var known = new HashSet<string>(System.Text.RegularExpressions.Regex.Matches(usage, "--([a-z][a-z0-9-]*)").Select(m => m.Groups[1].Value), StringComparer.OrdinalIgnoreCase) { "help" };
+        if (UnlistedOptions.TryGetValue(tool.Name, out var more)) known.UnionWith(more);
+        var afterOption = false; // the word before was an option without =value: this word may be its value
+        foreach (var a in args)
+        {
+            // A lone -- ends the options, unless it is the value of the option before it (--grep --), as the parser reads it.
+            if (a == "--" && !afterOption) break;
+            var isOption = a.Length >= 3 && a.StartsWith("--", StringComparison.Ordinal) && char.IsAsciiLetter(a[2]);
+            afterOption = isOption && !a.Contains('=');
+            if (!isOption) continue;
+            var name = a[2..].Split('=', 2)[0];
+            if (!known.Contains(name)) return a;
+        }
+
+        return null;
     }
 
     /// <summary>One command line, already split into words. Also what each step of `run` goes through.</summary>
     public static async Task<int> DispatchAsync(string[] argv)
+    {
+        try
+        {
+            return await DispatchCoreAsync(argv);
+        }
+        catch (Util.UsageException ex)
+        {
+            // The command's name: the first word that is not a global option or its value (-t LAB-PC01 reboot ...).
+            var name = "agentprobe";
+            for (var i = 0; i < argv.Length; i++)
+            {
+                if (argv[i] is "-t" or "--target" or "-o" or "--out") i++;
+                else if (argv[i] != "--full")
+                {
+                    name = argv[i];
+                    break;
+                }
+            }
+
+            return Fail($"{name}: {ex.Message}");
+        }
+    }
+
+    private static async Task<int> DispatchCoreAsync(string[] argv)
     {
         var command = argv[0].ToLowerInvariant();
         var rest = argv[1..];
@@ -143,6 +214,11 @@ internal static class Cli
             return 0;
         }
 
+        // An option the tool does not take would be ignored without a word, and the answer would look like one to
+        // the question asked (`read --since 07:40` read the whole file). It is refused here instead.
+        if (UnknownOption(tool, args) is { } unknownOption)
+            return Fail($"{tool.Name}: unknown option '{unknownOption}'. Nothing was run. `agentprobe help {tool.Name}` lists what it takes. (A value that itself starts with -- is given as --option=value.)");
+
         // What happens on this PC (a baseline picture to compare with) rather than on the target.
         if (await ClientSide.TryRunAsync(target, tool, args, outPath) is { } here)
         {
@@ -253,7 +329,8 @@ internal static class Cli
             var a = args[i];
             if (a == "-")
             {
-                script = Console.In.ReadToEnd();
+                script = ReadStdin(tool);
+                if (script == null) return null;
                 wholeScript = true;
                 i++;
                 break;
@@ -268,13 +345,23 @@ internal static class Cli
 
             if (a is "-f" or "--file")
             {
+                if (i + 1 < args.Length && args[i + 1] == "-")
+                {
+                    // -f - : the script comes from stdin (a here-string piped in: no file, and no quoting to get wrong)
+                    i++;
+                    script = ReadStdin(tool);
+                    if (script == null) return null;
+                    wholeScript = true;
+                    continue;
+                }
+
                 if (++i >= args.Length || !File.Exists(args[i]))
                 {
                     Console.Error.WriteLine($"{tool}: script file not found: {(i < args.Length ? args[i] : "(missing)")}");
                     return null;
                 }
 
-                script = File.ReadAllText(args[i]);
+                script = DecodeScript(File.ReadAllBytes(args[i]), AnsiEncoding());
                 wholeScript = true;
                 continue;
             }
@@ -375,9 +462,225 @@ internal static class Cli
             return null;
         }
 
+        // Double quotes inside the command that Windows took as its own quoting are gone from it: the target would
+        // run something else than what was written ("C:\My App 4K" becomes three words). Not run, and said why.
+        var nonAscii = script.Any(c => c > 127) ? " It has non-ASCII text: in Windows PowerShell 5.1 set $OutputEncoding = [Text.UTF8Encoding]::new($false) before piping it, or it arrives with ? in its place." : "";
+        if (LostQuotes(args[i..]))
+        {
+            Console.Error.WriteLine($"{tool}: the command reached agentprobe with double quotes inside it that Windows took as quoting of the command line, so the target would get them removed:\n" +
+                                    $"  {Util.Format.Clip(script, 300)}\n" +
+                                    "Nothing was run. Windows PowerShell 5.1 passes a single-quoted argument with double quotes inside like this (PowerShell 7.3 and later do not). " +
+                                    $"Send the command as a script instead, where no quoting is lost: pipe it in (@'<newline>...<newline>'@ | agentprobe {tool} -f -) or save it and use `{tool} -f <file>`.{nonAscii}");
+            return null;
+        }
+
+        // Several words, one of them with a space in it ("C:\My App" given as a word of its own): joined into one
+        // command line that word's quotes are gone, and the target would get other words than were written.
+        if (args.Length - i > 1 && args[i..].FirstOrDefault(w => w.Any(char.IsWhiteSpace)) is { } spaced)
+        {
+            Console.Error.WriteLine($"{tool}: the command came as several words, and '{Util.Format.Clip(spaced, 60)}' has a space in it: joined into one command line it loses its quotes, so the target would get:\n" +
+                                    $"  {Util.Format.Clip(script, 300)}\n" +
+                                    $"Nothing was run. Give the whole command as ONE quoted word, with the quotes it needs inside: agentprobe {tool} 'Get-Item \"C:\\My App\"' " +
+                                    $"(from Windows PowerShell 5.1, which drops those inner quotes, pipe it in instead: @'<newline>...<newline>'@ | agentprobe {tool} -f -).{nonAscii}");
+            return null;
+        }
+
         options.Add("--script");
         options.Add(script);
         return [.. options];
+    }
+
+    /// <summary>One word of the command line as Windows split it, and whether double quotes in it did more than enclose the whole word.</summary>
+    private readonly record struct RawWord(string Value, bool InnerQuotes);
+
+    [System.Runtime.InteropServices.LibraryImport("kernel32.dll")]
+    private static partial nint GetCommandLineW();
+
+    /// <summary>
+    /// This process's command line split into words by Windows' rules (as CommandLineToArgvW does), noting for each
+    /// word whether quote characters inside it were taken as quoting. Null when the split does not give exactly
+    /// <paramref name="argv"/>: then nothing is concluded from it.
+    /// </summary>
+    private static unsafe List<RawWord>? RawWords(string[] argv)
+    {
+        string line;
+        try
+        {
+            var p = GetCommandLineW();
+            if (p == 0) return null;
+            line = new string((char*)p);
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException)
+        {
+            return null;
+        }
+
+        // The program's own name: up to the closing quote, or to the first space; no other rules apply to it.
+        var i = 0;
+        if (line.Length > 0 && line[0] == '"')
+        {
+            var close = line.IndexOf('"', 1);
+            i = close < 0 ? line.Length : close + 1;
+        }
+
+        while (i < line.Length && line[i] is not (' ' or '\t')) i++;
+
+        var words = new List<RawWord>();
+        while (true)
+        {
+            while (i < line.Length && line[i] is ' ' or '\t') i++;
+            if (i >= line.Length) break;
+            var sb = new StringBuilder();
+            var quoted = false;
+            var quotes = new List<(int at, int raw)>(); // where a quote opened or closed: in the value, and in the line
+            var start = i;
+            while (i < line.Length)
+            {
+                var c = line[i];
+                if (c == '\\')
+                {
+                    var n = 0;
+                    while (i < line.Length && line[i] == '\\')
+                    {
+                        n++;
+                        i++;
+                    }
+
+                    if (i < line.Length && line[i] == '"')
+                    {
+                        sb.Append('\\', n / 2);
+                        if (n % 2 == 1)
+                        {
+                            sb.Append('"'); // an escaped quote is part of the text
+                            i++;
+                        }
+                    }
+                    else
+                    {
+                        sb.Append('\\', n);
+                    }
+
+                    continue;
+                }
+
+                if (c == '"')
+                {
+                    if (quoted && i + 1 < line.Length && line[i + 1] == '"')
+                    {
+                        sb.Append('"'); // "" inside quotes: one quote character
+                        i += 2;
+                        continue;
+                    }
+
+                    quotes.Add((sb.Length, i));
+                    quoted = !quoted;
+                    i++;
+                    continue;
+                }
+
+                if (!quoted && c is ' ' or '\t') break;
+                sb.Append(c);
+                i++;
+            }
+
+            var value = sb.ToString();
+            var wrapsWhole = quotes.Count == 2 && quotes[0].raw == start && quotes[0].at == 0 && quotes[1].raw == i - 1 && quotes[1].at == value.Length;
+            words.Add(new RawWord(value, quotes.Count > 0 && !wrapsWhole));
+        }
+
+        return words.Count == argv.Length && words.Select(w => w.Value).SequenceEqual(argv) ? words : null;
+    }
+
+    /// <summary>
+    /// True when the words of an exec/start command are the last words of this process's command line and quote
+    /// characters inside one of them were taken as Windows quoting: those quotes are not in the command any more.
+    /// </summary>
+    private static bool LostQuotes(string[] commandWords)
+    {
+        var raw = _rawWords;
+        if (raw == null || commandWords.Length == 0 || raw.Count < commandWords.Length) return false;
+        var tail = raw.Skip(raw.Count - commandWords.Length).ToList();
+        if (!tail.Select(w => w.Value).SequenceEqual(commandWords)) return false; // not from this command line (a step of `run`)
+        return tail.Any(w => w.InnerQuotes);
+    }
+
+    /// <summary>
+    /// A script piped into agentprobe (exec - / exec -f -). Read as bytes and decoded by what they are: UTF-8 (with or
+    /// without a byte-order mark), UTF-16 with its mark, else the console's code page.
+    /// </summary>
+    private static string? ReadStdin(string tool)
+    {
+        if (!Console.IsInputRedirected)
+        {
+            Console.Error.WriteLine($"{tool}: '-' reads the script from stdin, and nothing is piped in. Example: @'<newline>Get-Process<newline>'@ | agentprobe {tool} -f -");
+            return null;
+        }
+
+        using var input = Console.OpenStandardInput();
+        using var buffer = new MemoryStream();
+        input.CopyTo(buffer);
+        Encoding console;
+        try
+        {
+            console = Console.InputEncoding;
+        }
+        catch (IOException)
+        {
+            console = AnsiEncoding();
+        }
+
+        var script = DecodeScript(buffer.ToArray(), console);
+
+        // Windows PowerShell 5.1 pipes text to a program as ASCII unless $OutputEncoding says otherwise: what it could
+        // not send became ?. That cannot be told from a real ?, so a script from there that has one is warned about.
+        if (script.Contains('?') && script.All(c => c < 128) && ParentIsWindowsPowerShell())
+            Console.Error.WriteLine($"[{tool}: the script came from Windows PowerShell 5.1, which pipes text as ASCII unless $OutputEncoding = [Text.UTF8Encoding]::new($false) is set first: a ? in it may stand for a character it could not send]");
+        return script;
+    }
+
+    private static bool ParentIsWindowsPowerShell()
+    {
+        try
+        {
+            var all = Native.ProcessSnapshot.Take();
+            var me = all.FirstOrDefault(p => p.Pid == Environment.ProcessId);
+            var parent = me == null ? null : all.FirstOrDefault(p => p.Pid == me.ParentPid && p.CreateTime <= me.CreateTime);
+            return parent != null && parent.Name.Equals("powershell.exe", StringComparison.OrdinalIgnoreCase);
+        }
+        catch (InvalidOperationException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>Text of a script by its bytes: a byte-order mark says what it is; without one, valid UTF-8 is UTF-8 and anything else is <paramref name="fallback"/>.</summary>
+    internal static string DecodeScript(byte[] bytes, Encoding fallback)
+    {
+        if (bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF) return new UTF8Encoding(false).GetString(bytes, 3, bytes.Length - 3);
+        if (bytes.Length >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE) return Encoding.Unicode.GetString(bytes, 2, bytes.Length - 2);
+        if (bytes.Length >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF) return Encoding.BigEndianUnicode.GetString(bytes, 2, bytes.Length - 2);
+        try
+        {
+            return new UTF8Encoding(false, true).GetString(bytes);
+        }
+        catch (DecoderFallbackException)
+        {
+            return fallback.GetString(bytes);
+        }
+    }
+
+    /// <summary>The PC's ANSI code page: what Windows PowerShell 5.1 and Notepad of old save a file in without a byte-order mark.</summary>
+    private static Encoding AnsiEncoding()
+    {
+        try
+        {
+            Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+            return Encoding.GetEncoding((int)Native.Win32.GetACP());
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException)
+        {
+            return Encoding.Latin1;
+        }
     }
 
     // ---------------------------------------------------------------- daemon plumbing
@@ -765,6 +1068,10 @@ internal static class LocalRunner
         catch (OperationCanceledException)
         {
             return 130;
+        }
+        catch (Util.UsageException ex)
+        {
+            return Write(error, $"{tool.Name}: {ex.Message}");
         }
     }
 

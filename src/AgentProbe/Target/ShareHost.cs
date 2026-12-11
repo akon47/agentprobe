@@ -678,7 +678,7 @@ internal sealed partial class ShareHost
     /// This PC's IPv4 addresses, for the developer PC's list: a PC with several network adapters is often known to
     /// its user by another address than the one the connection happens to come from.
     /// </summary>
-    private static List<string> OwnAddresses()
+    internal static List<string> OwnAddresses()
     {
         var list = new List<string>();
         try

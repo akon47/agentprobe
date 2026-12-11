@@ -48,10 +48,17 @@ internal static unsafe partial class UiaTools
     /// <summary>Tells controls apart across two looks: the type with the id, or with the name when there is no id.</summary>
     private static string KeyOf(Node n) => TypeName(n.Type) + (n.Id.Length > 0 && !n.Id.All(char.IsDigit) ? " #" + n.Id : n.Name.Length > 0 ? " \"" + n.Name + "\"" : "");
 
-    /// <summary>The windows a person would notice appearing or going: titled ones, and open menus or drop-downs. Not agentprobe's own.</summary>
-    private static List<WindowInfo> Noticeable() => UiTools.EnumerateWindows()
-        .Where(w => w.Visible && w.Rect.Width > 1 && w.Pid != Environment.ProcessId && (w.Title.Length > 0 || UiTools.IsPopup(w))
-                    && w.Class is not ("Progman" or "WorkerW") && !UiTools.IsOwnWindow(w.Hwnd) && !UiTools.Cloaked(w.Hwnd)).ToList();
+    /// <summary>
+    /// The windows a person would notice appearing or going: titled ones, open menus or drop-downs, and windows
+    /// without a title that are shown all the same (a dialog or a toast of a WPF app). Not agentprobe's own.
+    /// </summary>
+    private static List<WindowInfo> Noticeable()
+    {
+        var foreground = Win32.GetForegroundWindow();
+        return UiTools.EnumerateWindows()
+            .Where(w => w.Visible && w.Rect.Width > 1 && w.Pid != Environment.ProcessId && (w.Title.Length > 0 || UiTools.IsPopup(w) || UiTools.Shown(w, foreground))
+                        && w.Class is not ("Progman" or "WorkerW") && !UiTools.IsOwnWindow(w.Hwnd) && !UiTools.Cloaked(w.Hwnd)).ToList();
+    }
 
     private static string Signature(List<WindowInfo> windows)
     {
@@ -218,10 +225,24 @@ internal static unsafe partial class UiaTools
         var now = watch.Windows;
         var signature = beforeSignature;
         var stableSince = TimeSpan.Zero;
+
+        // A window that opens is read as soon as it is seen: a toast or a short message can be gone again before the
+        // screen has settled, and what it said is the point of it.
+        var appeared = new Dictionary<nint, (WindowInfo window, bool popup, List<UiEntry>? inside, bool cut, bool tried)>();
         while (true)
         {
             Thread.Sleep(90);
             now = Noticeable();
+            foreach (var w in now)
+            {
+                if (appeared.ContainsKey(w.Hwnd) || watch.Windows.Any(b => b.Hwnd == w.Hwnd)) continue;
+                List<UiEntry>? early = null;
+                var earlyCut = false;
+                var tried = automation != 0 && !w.Hung && !w.Minimized && appeared.Count < 3;
+                if (tried) early = Snapshot(automation, w.Hwnd, 150, out earlyCut);
+                appeared[w.Hwnd] = (w, UiTools.IsPopup(w), early, earlyCut, tried); // what kind of window it is: asked while it exists
+            }
+
             var current = Signature(now);
             if (current != signature) (signature, stableSince) = (current, sw.Elapsed);
             if (sw.ElapsedMilliseconds >= 450 && sw.Elapsed - stableSince >= TimeSpan.FromMilliseconds(250)) break;
@@ -230,25 +251,44 @@ internal static unsafe partial class UiaTools
 
         var lines = new List<string>();
         var names = new Lazy<Dictionary<int, string>>(() => ProcessSnapshot.Take().GroupBy(p => p.Pid).ToDictionary(g => g.Key, g => g.First().Name));
-        string Named(WindowInfo w) => (w.Title.Length > 0 ? $"window \"{Format.Clip(w.Title, 60)}\"" : $"popup [{w.Class}]") + $" ({names.Value.GetValueOrDefault(w.Pid, "?")} pid {w.Pid})";
+        string Named(WindowInfo w) => (w.Title.Length > 0 ? $"window \"{Format.Clip(w.Title, 60)}\""
+                                          : (appeared.TryGetValue(w.Hwnd, out var seenAs) ? seenAs.popup : UiTools.IsPopup(w)) ? $"popup [{w.Class}]"
+                                          : $"window [{Format.Clip(w.Class, 60)}]") + $" ({names.Value.GetValueOrDefault(w.Pid, "?")} pid {w.Pid})";
 
-        // Windows that opened: each with what it says, so a message box needs no second look.
+        // Windows that opened: each with what it says, so a message box needs no second look. One that closed again
+        // within the look is reported too, with what it said while it was there.
         var opened = now.Where(w => watch.Windows.All(b => b.Hwnd != w.Hwnd)).ToList();
+        // Only the acted-on program's: other programs show and hide their own small windows all the time (a
+        // browser's link preview, a tooltip), and one that came and went meanwhile is not this action's doing.
+        var flashed = appeared.Values.Where(x => now.All(w => w.Hwnd != x.window.Hwnd) && (watch.Pid == 0 || x.window.Pid == watch.Pid)).Select(x => x.window).ToList();
         var inOpened = new HashSet<string>(); // what the opened windows hold: a dialog is also listed among its owner's controls
-        foreach (var w in opened.Take(3))
+        foreach (var w in opened.Concat(flashed).Take(3))
         {
-            lines.Add($"+ {Named(w)} opened, {w.Rect.Width}x{w.Rect.Height}{(w.Minimized ? " (minimized)" : "")}");
-            if (automation == 0 || w.Hung || w.Minimized) continue;
-            var inside = Snapshot(automation, w.Hwnd, 150, out var cut);
+            var gone = flashed.Contains(w);
+            var seen = appeared.TryGetValue(w.Hwnd, out var a) ? a : default;
+            lines.Add($"+ {Named(w)} opened, {w.Rect.Width}x{w.Rect.Height}{(w.Minimized ? " (minimized)" : "")}" +
+                      (gone ? ", and closed again within this look" + (seen.inside is { Count: > 1 } ? "; it said:" : !seen.tried ? "" : seen.inside == null ? "; what it said could not be read in time" : "; it held no text") : ""));
+            List<UiEntry>? inside;
+            bool cut;
+            // Read again at the end for what it says now, unless the look has taken long already (each read has
+            // a time limit of its own, and the whole answer has one too): then what it said when it opened.
+            if (gone || automation == 0 || w.Hung || w.Minimized || (seen.tried && sw.Elapsed > TimeSpan.FromSeconds(6))) (inside, cut) = (seen.inside, seen.cut);
+            else
+            {
+                inside = Snapshot(automation, w.Hwnd, 150, out cut);
+                if (inside == null || inside.Count <= 1) (inside, cut) = (seen.inside, seen.cut); // it went in between: what it said when it was seen
+            }
+
             if (inside == null || inside.Count <= 1) continue;
             foreach (var e in inside) inOpened.Add(e.Text);
             const int most = 12;
             foreach (var e in inside.Skip(1).Take(most)) lines.Add("    " + e.Text);
-            if (inside.Count - 1 > most || cut)
+            if (!gone && (inside.Count - 1 > most || cut))
                 lines.Add($"    … {(inside.Count - 1 > most ? $"{inside.Count - 1 - most} more controls" : "more controls")}{(cut && inside.Count - 1 > most ? " at least" : "")}: ui {(w.Title.Length > 0 ? "\"" + Format.Clip(w.Title, 40) + "\"" : "0x" + ((long)w.Hwnd).ToString("X"))}");
+            else if (gone && inside.Count - 1 > most) lines.Add($"    … {inside.Count - 1 - most} more controls");
         }
 
-        if (opened.Count > 3) lines.Add($"+ {opened.Count - 3} more windows opened (`windows` lists them)");
+        if (opened.Count + flashed.Count > 3) lines.Add($"+ {opened.Count + flashed.Count - 3} more windows opened, not listed here (`windows` lists the ones still open)");
         foreach (var w in watch.Windows.Where(b => now.All(x => x.Hwnd != b.Hwnd)).Take(4)) lines.Add($"- {Named(w)} closed");
         foreach (var w in now)
         {
@@ -389,11 +429,34 @@ internal static unsafe partial class UiaTools
     private static string DiffListing(string title, List<UiEntry> before, List<UiEntry> after, TimeSpan ago)
     {
         var changes = DiffEntries(before, after, null);
-        var head = $"window \"{Format.Clip(title, 70)}\": ";
+        var head = $"window {WindowName(title)}: ";
         if (changes.Count == 0) return head + $"nothing changed among its {after.Count} listed controls since the last `ui` of it, {Format.Duration(ago)} ago";
         const int most = 60;
         return head + $"{changes.Count} change{(changes.Count == 1 ? "" : "s")} since the last `ui` of it, {Format.Duration(ago)} ago (~ reads differently, + appeared, - went)\n" +
                string.Join('\n', changes.Take(most)) + (changes.Count > most ? $"\n… {changes.Count - most} more: `ui` without --diff lists the window as it is now" : "");
+    }
+
+    /// <summary>
+    /// What a window says, in a few lines (its controls as `ui` lists them, the title bar left out), for `triage`.
+    /// Null when UI Automation could not read it in time; <paramref name="more"/> is how many controls were not listed
+    /// (-1: the window has more than were read).
+    /// </summary>
+    public static List<string>? Brief(nint hwnd, int lines, out int more)
+    {
+        var left = 0;
+        List<string>? result = null;
+        var (code, _) = OnComThread(automation =>
+        {
+            (_withClass, _withPos) = (false, false);
+            var entries = Snapshot(automation, hwnd, 200, out var cut);
+            if (entries == null) return (1, "");
+            var listed = entries.Skip(1).ToList(); // the first is the window itself
+            result = listed.Take(lines).Select(e => e.Text).ToList();
+            left = cut ? -1 : Math.Max(0, listed.Count - lines);
+            return (0, "");
+        }, 8);
+        more = left;
+        return code == 0 ? result : null;
     }
 
     /// <summary>
@@ -414,7 +477,9 @@ internal static unsafe partial class UiaTools
             try
             {
                 var all = FindAll(nodes, spec);
-                if (all.Count < nth) return (1, $"no control '{spec}' in window \"{Format.Clip(title, 60)}\"" + (all.Count > 0 ? $" (--nth {nth}, and {all.Count} have that name)" : ""));
+                if (all.Count < nth)
+                    return (1, $"no control '{spec}' in {(title.Length > 0 ? $"window \"{Format.Clip(title, 60)}\"" : $"window 0x{(long)hwnd:X} {UiTools.Describe(hwnd)}")}" +
+                               (all.Count > 0 ? $" (--nth {nth}, and {all.Count} have that name)" : NotFoundHint(nodes, spec)));
                 var node = all[nth - 1];
                 (rect, found, off) = (node.Rect, hwnd, node.Offscreen || node.Rect.Width <= 0);
                 return (0, Core(node));

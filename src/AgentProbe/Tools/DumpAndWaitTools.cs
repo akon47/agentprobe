@@ -38,7 +38,7 @@ internal static class DumpTool
         var matches = ProcessTools.Find(ProcessSnapshot.Take(), a.Positionals[0]);
         if (matches.Count == 0) return ctx.Fail($"dump: no process matches '{a.Positionals[0]}'.");
         var p = matches.OrderByDescending(m => m.PrivateBytes).First();
-        if (matches.Count > 1) ctx.Err.WriteLine($"[{matches.Count} processes match; dumping the largest, pid {p.Pid}]");
+        if (matches.Count > 1) ctx.Out.WriteLine($"[{matches.Count} processes match; dumping the largest, pid {p.Pid}]");
 
         var h = Win32.OpenProcess(Win32.PROCESS_QUERY_INFORMATION | Win32.PROCESS_VM_READ | Win32.PROCESS_DUP_HANDLE, false, p.Pid);
         if (h == 0) return ctx.Fail(ProcessTools.WhyNotOpen("dump", p.Name, p.Pid));
@@ -99,7 +99,11 @@ internal static class WaitTool
         new("wait", "Run", "Wait for a condition: process exit/start, window, port, file, log line, job, CPU idle",
             """
             wait [--timeout 60s] <condition> [more conditions: all must hold]
-              --exit <pid|name>        the process is gone
+              --exit <pid|name>        the processes of that name that run when the wait begins have ended. One
+                                       of that name started meanwhile (an app that restarts itself after an
+                                       update) does not keep the wait going; the answer names it, and says when
+                                       each ended and with what exit code
+              --restart <name>         they have ended AND a new one of that name runs (the end of an update)
               --start <name>           a process with that name is running
               --window <title>         a visible window whose title contains the text exists
               --no-window <title>      no such window (dialog closed)
@@ -145,6 +149,7 @@ internal static class WaitTool
         var expect = tool == "expect";
         var timeout = a.GetDuration("timeout") ?? TimeSpan.FromSeconds(expect ? 5 : 60);
         var checks = new List<(string name, Func<bool> met)>();
+        using var owned = new OwnedHandles(); // process handles opened to read exit codes; closed when this ends
         var notes = new Dictionary<string, Func<string>>(); // per condition: what is the case instead, for the answer when it is not met
         Func<string>? idleNote = null; // what --idle last measured, for the timeout message
 
@@ -210,7 +215,66 @@ internal static class WaitTool
             }));
         }
 
-        if (a.Get("exit") is { } exit) checks.Add(($"exit of {exit}", () => ProcessTools.Find(ProcessSnapshot.Take(), exit).Count == 0));
+        // `expect --exit`: no such process now. `wait --exit`: the processes of that name that run NOW have ended
+        // (a new one of the same name, an app restarting itself after an update, does not keep the wait going, and
+        // the answer names it). `wait --restart`: they have ended and a new one runs.
+        var outcomes = new Dictionary<string, Func<string>>(); // per condition: what happened, for the answer either way
+        if (a.Get("exit") is { } exit)
+        {
+            if (expect) checks.Add(($"exit of {exit}", () => ProcessTools.Find(ProcessSnapshot.Take(), exit).Count == 0));
+            else ExitOf(exit, restart: false);
+        }
+
+        if (a.Get("restart") is { } again)
+        {
+            if (expect) return ctx.Fail("expect: --restart waits for something to happen; it goes with `wait`, not `expect`.");
+            ExitOf(again, restart: true);
+        }
+
+        void ExitOf(string name, bool restart)
+        {
+            var first = ProcessTools.Find(ProcessSnapshot.Take(), name).Where(p => p.Pid != Environment.ProcessId).ToList();
+            var handles = first.ToDictionary(p => (p.Pid, p.CreateTime), p => OpenSame(p));
+            owned.AddRange(handles.Values.Where(h => h != 0));
+            var ended = new Dictionary<(int, long), (DateTime at, bool exact, string code)>();
+            var later = new Dictionary<(int, long), (ProcessEntry p, bool running)>();
+            var label = restart ? $"restart of {name}" : $"exit of {name}";
+            checks.Add((label, () =>
+            {
+                var now = ProcessSnapshot.Take();
+                foreach (var p in first)
+                {
+                    if (ended.ContainsKey((p.Pid, p.CreateTime)) || now.Any(x => x.Pid == p.Pid && x.CreateTime == p.CreateTime)) continue;
+                    // When it ended, from Windows when the handle gives it (else when this look noticed, said as "by").
+                    var h = handles[(p.Pid, p.CreateTime)];
+                    var at = h != 0 && Win32.GetProcessTimes(h, out _, out var exitTime, out _, out _) && exitTime > 0 ? DateTime.FromFileTimeUtc(exitTime) : (DateTime?)null;
+                    ended[(p.Pid, p.CreateTime)] = (at ?? DateTime.UtcNow, at != null, h != 0 && Win32.GetExitCodeProcess(h, out var code) && code != Win32.STILL_ACTIVE ? ProcessDetails.ExitCodeName(code) : "");
+                }
+
+                var matching = ProcessTools.Find(now, name).Where(p => p.Pid != Environment.ProcessId).ToList();
+                foreach (var key in later.Keys.ToList()) later[key] = (later[key].p, matching.Any(x => (x.Pid, x.CreateTime) == key));
+                foreach (var p in matching.Where(p => !first.Any(f => f.Pid == p.Pid && f.CreateTime == p.CreateTime))) later[(p.Pid, p.CreateTime)] = (p, true);
+                var allEnded = ended.Count == first.Count;
+                return restart ? allEnded && later.Values.Any(x => x.running) : allEnded;
+            }));
+            outcomes[label] = () =>
+            {
+                static string At(DateTime t) => t.ToLocalTime().ToString("HH:mm:ss", System.Globalization.CultureInfo.InvariantCulture);
+                var parts = new List<string>();
+                if (first.Count == 0) parts.Add($"none was running when the wait began{(restart ? ": it waited for one to start" : "")}");
+                foreach (var p in first)
+                {
+                    parts.Add(ended.TryGetValue((p.Pid, p.CreateTime), out var e)
+                        ? $"{p.Name} pid {p.Pid} ended {(e.exact ? "at" : "by")} {At(e.at)}{(e.code.Length > 0 ? $", exit {e.code}" : " (its exit code could not be read)")}"
+                        : $"{p.Name} pid {p.Pid} is still running");
+                }
+
+                foreach (var (p, running) in later.Values)
+                    parts.Add($"{(restart ? "then" : "meanwhile")} a new {p.Name} pid {p.Pid} started{(p.StartTimeUtc is { } st ? $" at {At(st)}" : "")}{(running ? "" : " and ended again")}");
+                return string.Join("; ", parts);
+            };
+        }
+
         if (a.Get("start") is { } start) checks.Add(($"start of {start}", () => ProcessTools.Find(ProcessSnapshot.Take(), start).Count > 0));
         if (a.Get("window") is { } win) checks.Add(($"window \"{win}\"", () => UiTools.EnumerateWindows().Any(w => w.Visible && w.Title.Contains(win, StringComparison.OrdinalIgnoreCase))));
         if (a.Get("no-window") is { } nowin) checks.Add(($"window \"{nowin}\" to close", () => !UiTools.EnumerateWindows().Any(w => w.Visible && w.Title.Contains(nowin, StringComparison.OrdinalIgnoreCase))));
@@ -280,7 +344,8 @@ internal static class WaitTool
         }
 
         if (checks.Count == 0) return ctx.Fail($"{tool}: no condition given. See `agentprobe help {tool}`.");
-        string Missing(List<(string name, Func<bool> met)> pending) => string.Join(", ", pending.Select(c => c.name + (notes.TryGetValue(c.name, out var why) && why() is { Length: > 0 } text ? $" ({text})" : "")));
+        string Missing(List<(string name, Func<bool> met)> pending) => string.Join(", ", pending.Select(c => c.name + (notes.TryGetValue(c.name, out var why) && why() is { Length: > 0 } text ? $" ({text})" : outcomes.TryGetValue(c.name, out var what) ? $" ({what()})" : "")));
+        string Met() => string.Join(", ", checks.Select(c => c.name + (outcomes.TryGetValue(c.name, out var what) ? $" ({what()})" : "")));
 
         var sw = Stopwatch.StartNew();
         var pending = checks.ToList();
@@ -290,8 +355,8 @@ internal static class WaitTool
             if (pending.Count == 0)
             {
                 ctx.Out.WriteLine(expect
-                    ? $"ok: {string.Join(", ", checks.Select(c => c.name))}{(sw.Elapsed.TotalSeconds >= 1 ? $" (after {Format.Duration(sw.Elapsed)})" : "")}"
-                    : $"ok after {Format.Duration(sw.Elapsed)}: {string.Join(", ", checks.Select(c => c.name))}");
+                    ? $"ok: {Met()}{(sw.Elapsed.TotalSeconds >= 1 ? $" (after {Format.Duration(sw.Elapsed)})" : "")}"
+                    : $"ok after {Format.Duration(sw.Elapsed)}: {Met()}");
                 return 0;
             }
 
@@ -305,6 +370,24 @@ internal static class WaitTool
             }
 
             await Task.Delay(300, ctx.Ct);
+        }
+    }
+
+    /// <summary>A handle to the very process of the snapshot (same creation time), or 0: a pid can be reused in between.</summary>
+    private static nint OpenSame(ProcessEntry p)
+    {
+        var h = Win32.OpenProcess(Win32.PROCESS_QUERY_LIMITED_INFORMATION | Win32.SYNCHRONIZE, false, p.Pid);
+        if (h == 0 || (Win32.GetProcessTimes(h, out var created, out _, out _, out _) && created == p.CreateTime)) return h;
+        Win32.CloseHandle(h);
+        return 0;
+    }
+
+    private sealed class OwnedHandles : List<nint>, IDisposable
+    {
+        public void Dispose()
+        {
+            foreach (var h in this) Win32.CloseHandle(h);
+            Clear();
         }
     }
 

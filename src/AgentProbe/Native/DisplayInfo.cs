@@ -332,6 +332,50 @@ internal static unsafe partial class DisplayInfo
 
     private static string Wait(int ms) => ms % 1000 == 0 ? $"{ms / 1000} s" : $"{ms} ms";
 
+    /// <summary>
+    /// Each graphics adapter DXGI lists: its LUID as the GPU performance counters write it ("0x00000000_0x0000f934"),
+    /// its name and its dedicated video memory (the card's own VRAM). Empty when DXGI is not available.
+    /// </summary>
+    public static Dictionary<string, (string name, long vram)> GraphicsAdapters()
+    {
+        var result = new Dictionary<string, (string, long)>(StringComparer.OrdinalIgnoreCase);
+        var iidFactory1 = new Guid("770aae78-f26f-4dba-a829-253c83d1b387");
+        nint factory = 0;
+        try
+        {
+            if (CreateDXGIFactory1(&iidFactory1, &factory) < 0) return result;
+            var desc = stackalloc byte[320];
+            for (uint a = 0; a < 16; a++)
+            {
+                nint adapter;
+                if (Call(factory, 12, a, &adapter) < 0) break; // IDXGIFactory1::EnumAdapters1
+                try
+                {
+                    new Span<byte>(desc, 320).Clear();
+                    if (((delegate* unmanaged[Stdcall]<nint, byte*, int>)Slot(adapter, 10))(adapter, desc) < 0) continue; // IDXGIAdapter1::GetDesc1
+                    var flags = *(uint*)(desc + 304);
+                    if ((flags & 2) != 0) continue; // DXGI_ADAPTER_FLAG_SOFTWARE: the Basic Render Driver
+                    var luid = $"0x{*(int*)(desc + 300):x8}_0x{*(uint*)(desc + 296):x8}"; // HighPart, LowPart
+                    result[luid] = (new string((char*)desc).Trim(), (long)*(ulong*)(desc + 272)); // Description, DedicatedVideoMemory
+                }
+                finally
+                {
+                    Release(adapter);
+                }
+            }
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException)
+        {
+            // no DXGI: nothing to say about the cards
+        }
+        finally
+        {
+            if (factory != 0) Release(factory);
+        }
+
+        return result;
+    }
+
     private static nint Slot(nint obj, int index) => (*(nint**)obj)[index];
 
     private static int Call(nint obj, int index, uint arg, nint* result) => ((delegate* unmanaged[Stdcall]<nint, uint, nint*, int>)Slot(obj, index))(obj, arg, result);

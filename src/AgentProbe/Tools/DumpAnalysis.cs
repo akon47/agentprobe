@@ -15,7 +15,8 @@ namespace AgentProbe.Tools;
 /// </summary>
 internal static unsafe partial class DumpAnalysis
 {
-    private sealed record Module(ulong Base, uint Size, uint TimeStamp, string Path);
+    /// <param name="Version">The file version the dump recorded for the module as it was loaded ("" when none).</param>
+    private sealed record Module(ulong Base, uint Size, uint TimeStamp, string Path, string Version = "");
 
     private sealed class Dump
     {
@@ -82,11 +83,12 @@ internal static unsafe partial class DumpAnalysis
         // The crashed thread's stack, walked from the registers the dump kept, with names from the binaries on this PC.
         if (dump.HasException && dump.ExceptionContext.size >= 1232)
         {
-            var frames = NativeStack(dump, out var note);
+            var frames = NativeStack(dump, out var note, out var onStack);
             if (frames.Count > 0)
             {
                 o.WriteLine($"stack of thread {dump.ExceptionThread} (native frames; names from the files on this PC{(note.Length > 0 ? "; " + note : "")}):");
                 foreach (var f in frames) o.WriteLine("   " + f);
+                ModulesOnStack(o, dump, onStack);
             }
             else if (note.Length > 0)
             {
@@ -96,6 +98,50 @@ internal static unsafe partial class DumpAnalysis
 
         Managed(ctx, path, dump);
         return 0;
+    }
+
+    /// <summary>
+    /// The DLLs the crashed stack went through: where each was loaded from and its version, as the dump recorded them.
+    /// "Which msvcp140.dll was it?" decides a crash where several copies exist on the PC: another copy of the same
+    /// name loaded in the process, or one next to the program that was not the one loaded, is named too.
+    /// </summary>
+    private static void ModulesOnStack(TextWriter o, Dump dump, List<Module> onStack)
+    {
+        var exe = dump.Modules.FirstOrDefault(m => m.Path.EndsWith(".exe", StringComparison.OrdinalIgnoreCase));
+        var exeDir = exe != null ? Path.GetDirectoryName(exe.Path) : null;
+        var lines = new List<string>();
+        foreach (var m in onStack.Where(m => m != exe).Take(8))
+        {
+            var name = Path.GetFileName(m.Path);
+            var line = $"   {Path.GetFileNameWithoutExtension(m.Path),-16} {m.Path}  {(m.Version.Length > 0 ? m.Version : "(no version recorded)")}{Built(m)}";
+            var others = dump.Modules.Where(x => x != m && Path.GetFileName(x.Path).Equals(name, StringComparison.OrdinalIgnoreCase)).ToList();
+            foreach (var x in others) line += $"\n     another {name} was loaded too: {x.Path} {x.Version}";
+            if (exeDir != null && !string.Equals(Path.GetDirectoryName(m.Path), exeDir, StringComparison.OrdinalIgnoreCase) && others.All(x => !string.Equals(Path.GetDirectoryName(x.Path), exeDir, StringComparison.OrdinalIgnoreCase)))
+            {
+                var local = Path.Combine(exeDir, name);
+                if (System.IO.File.Exists(local))
+                {
+                    string version;
+                    try
+                    {
+                        version = System.Diagnostics.FileVersionInfo.GetVersionInfo(local).FileVersion ?? "?";
+                    }
+                    catch (IOException)
+                    {
+                        version = "?";
+                    }
+
+                    line += $"\n     NOT the copy next to the program: {local} {version} was not the one loaded";
+                }
+            }
+
+            lines.Add(line);
+        }
+
+        if (lines.Count == 0) return;
+        var all = onStack.Count(m => m != exe);
+        o.WriteLine($"modules on that stack (path and file version as loaded, from the dump){(all > lines.Count ? $"; the first {lines.Count} of {all}" : "")}:");
+        foreach (var l in lines) o.WriteLine(l);
     }
 
     /// <summary>The link date of a module, when its time stamp is one (a reproducible build puts a hash there instead).</summary>
@@ -223,7 +269,12 @@ internal static unsafe partial class DumpAnalysis
                             var nameRva = BitConverter.ToUInt32(s, e + 20);
                             var length = BitConverter.ToInt32(At(nameRva, 4), 0);
                             var name = Encoding.Unicode.GetString(At(nameRva + 4, Math.Clamp(length, 0, 2048)));
-                            dump.Modules.Add(new Module(BitConverter.ToUInt64(s, e), BitConverter.ToUInt32(s, e + 8), BitConverter.ToUInt32(s, e + 16), name));
+
+                            // VS_FIXEDFILEINFO of the module as it was loaded: the version that ran, whatever is on disk now.
+                            var version = BitConverter.ToUInt32(s, e + 24) == 0xFEEF04BD
+                                ? $"{BitConverter.ToUInt32(s, e + 32) >> 16}.{BitConverter.ToUInt32(s, e + 32) & 0xFFFF}.{BitConverter.ToUInt32(s, e + 36) >> 16}.{BitConverter.ToUInt32(s, e + 36) & 0xFFFF}"
+                                : "";
+                            dump.Modules.Add(new Module(BitConverter.ToUInt64(s, e), BitConverter.ToUInt32(s, e + 8), BitConverter.ToUInt32(s, e + 16), name, version));
                         }
 
                         break;
@@ -412,10 +463,11 @@ internal static unsafe partial class DumpAnalysis
         return 0;
     }
 
-    private static List<string> NativeStack(Dump dump, out string note)
+    private static List<string> NativeStack(Dump dump, out string note, out List<Module> modules)
     {
         note = "";
         var frames = new List<string>();
+        modules = [];
         var context = (byte*)NativeMemory.AlignedAlloc(1232, 16);
         var handle = (nint)0x4150_0001; // a made-up process handle: dbghelp only uses it as a name for this session
         var images = new Dictionary<ulong, (Module, PEReader?)>();
@@ -491,6 +543,7 @@ internal static unsafe partial class DumpAnalysis
                     }
 
                     var name = Path.GetFileNameWithoutExtension(module.Path);
+                    if (!modules.Contains(module)) modules.Add(module);
                     new Span<byte>(symbol, 88 + 512).Clear();
                     *(uint*)symbol = 88;
                     *(uint*)(symbol + 80) = 255;

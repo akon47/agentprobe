@@ -344,6 +344,13 @@ internal static class McpServer
                     return;
                 }
 
+                // As on the command line: an option the tool does not take is refused, not ignored.
+                if (Cli.UnknownOption(parsed, toolArgs) is { } unknown)
+                {
+                    await TextAsync(id, $"{parsed.Name}: unknown option '{unknown}'. Nothing was run. `agentprobe help {parsed.Name}` lists what it takes. (A value that itself starts with -- is given as --option=value.)", true);
+                    return;
+                }
+
                 if (await ClientSide.TryRunAsync(Arg(args, "target") ?? Cli.DefaultTarget(), parsed, toolArgs, null) is { } here)
                 {
                     await TextAsync(id, here.code == 0 ? here.text : here.text.TrimEnd() + $"\n[exit {here.code}]", here.code is not (0 or 1));

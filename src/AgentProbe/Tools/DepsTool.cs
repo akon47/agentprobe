@@ -592,7 +592,7 @@ internal static partial class DepsTool
 
         if (lines.Length > 0) o.WriteLine($"host trace: {trace} ({lines.Length} lines; `read` it with --grep for more)");
         if (!ended) o.WriteLine("Host tracing stays on for that process and for what it starts.");
-        SystemPrompts.Warn(ctx.Err);
+        SystemPrompts.Warn(ctx.Out);
         return failed ? 1 : 0;
     }
 

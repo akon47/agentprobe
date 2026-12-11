@@ -23,7 +23,8 @@ internal static unsafe partial class UiaTools
             ui [window] [--grep REGEX] [--depth 12] [--max 300] [--all] [--class] [--pos] [--items] [--diff]
             ui --at @<x>,<y> [--depth 6]         what is at that point of the screen: the control there, the ones it
                                                  lies in (up to its window) and the ones inside it, each with its class
-                 The control tree of a window (default: the foreground window; give part of its title or an HWND).
+                 The control tree of a window (default: the foreground window; give part of its title, an HWND,
+                 or for a window without a title its class as `windows` shows it in [brackets]).
                  One line per control: type, "name", #automation-id, =value, state.
                  --pos adds each control's center on screen (@x,y), for click/touch/drag by coordinates; a
                  control with neither name nor id always has it, and so does `ui get`. You act by name, so the
@@ -57,7 +58,12 @@ internal static unsafe partial class UiaTools
             ui tap <name|#id> [--window W]       tap it by touch, as a finger on a touch screen would (see `touch`)
             ui dtap <name|#id> [--window W]      tap it twice by touch (a double tap)
             ui set <name|#id> <text> [--window W]  put text into an edit field
-            ui get <name|#id> [--window W]       one control's line: value and state (compare before and after an action)
+            ui get <name|#id> [--window W]       one control's line: value and state (compare before and after an action),
+                                                 its name and value as long as they are (a listing cuts long ones with …)
+              A control is named by its name (or part of it) or #automation-id. One that has neither is named by
+              its kind and number, Edit:1 being the first edit field `ui` lists (Button:2, Text:3...; an action
+              counts to depth 40, as `ui --depth 40` lists them), or by where
+              it is: @512,294 (the innermost control at that point, as `ui --pos` prints it; quote it in PowerShell).
               Works with WPF, WinForms, Win32, UWP/WinUI and most browsers/Electron apps. Read the tree once, then act
               by name; take a screenshot only when you need to judge how something looks.
               ui click uses the control's own action where it has one (it works even when the control is
@@ -303,11 +309,11 @@ internal static unsafe partial class UiaTools
         }
         else
         {
-            var all = UiTools.EnumerateWindows().Where(w => w.Visible && w.Title.Length > 0 && w.Pid != Environment.ProcessId).ToList();
-            var match = all.FirstOrDefault(w => w.Title.Equals(window, StringComparison.OrdinalIgnoreCase)) ?? all.FirstOrDefault(w => w.Title.Contains(window, StringComparison.OrdinalIgnoreCase));
+            // By title, or for a window without one by its class (as `windows` shows it in brackets).
+            var match = UiTools.FindWindow(window, skipOwn: true);
             if (match == null)
             {
-                error = $"ui: no window matches '{window}' (see `windows`).";
+                error = $"ui: no window matches '{window}' (see `windows`)." + UiTools.UntitledHint();
                 return 0;
             }
 
@@ -323,7 +329,13 @@ internal static unsafe partial class UiaTools
         var buf = stackalloc char[300];
         title = new string(buf, 0, Math.Max(0, Win32.GetWindowText(hwnd, buf, 300)));
         var root = Out(automation, 6, hwnd); // ElementFromHandle
-        if (root == 0) error = "ui: could not attach to that window (elevated window? run agentprobe elevated on the target).";
+        if (root == 0)
+        {
+            error = !Win32.IsWindow(hwnd)
+                ? $"ui: that window is gone (0x{(long)hwnd:X} is no window now): it closed before it could be read."
+                : "ui: could not attach to that window (a window of a program with higher rights? run agentprobe elevated on the target).";
+        }
+
         return root;
     }
 
@@ -386,15 +398,28 @@ internal static unsafe partial class UiaTools
         return nodes;
     }
 
+    [ThreadStatic]
+    private static bool _clipped; // a line built since the flag was last cleared had its name or value cut
+
     /// <summary>What a control's line says about the control itself: type, name, id, value and state. No class, no position.</summary>
-    private static string Core(Node n)
+    /// <param name="whole">The name and value as long as they are (`ui get`); otherwise long ones are cut, and <see cref="_clipped"/> says so.</param>
+    private static string Core(Node n, bool whole = false)
     {
+        string Cut(string text, int max)
+        {
+            // Whole, up to a limit that a document's text can pass: a control can hold megabytes.
+            if (whole) return text.Length <= 4000 ? text.Replace('\r', ' ').Replace('\n', ' ').Replace('\t', ' ')
+                : text[..4000].Replace('\r', ' ').Replace('\n', ' ').Replace('\t', ' ') + $"…[cut: it holds {text.Length} characters; `ui set` and the app's own files have the rest]";
+            if (text.Length > max) _clipped = true;
+            return Format.Clip(text, max);
+        }
+
         var sb = new StringBuilder();
         sb.Append(TypeName(n.Type));
-        if (n.Name.Length > 0) sb.Append(" \"").Append(Format.Clip(n.Name, 70)).Append('"');
-        if (n.Id.Length > 0 && !n.Id.All(char.IsDigit)) sb.Append(" #").Append(Format.Clip(n.Id, 40));
+        if (n.Name.Length > 0) sb.Append(" \"").Append(Cut(n.Name, 70)).Append('"');
+        if (n.Id.Length > 0 && !n.Id.All(char.IsDigit)) sb.Append(" #").Append(Cut(n.Id, 40));
         if (RangeOf(n) is { Length: > 0 } range) sb.Append(" =").Append(range);
-        else if (n.Value.Length > 0) sb.Append(" =").Append(Format.Clip(n.Value, 60));
+        else if (n.Value.Length > 0) sb.Append(" =").Append(Cut(n.Value, 60));
         sb.Append(StateOf(n));
         if (!n.Enabled) sb.Append(" (disabled)");
         if (n.Offscreen) sb.Append(" (off-screen)");
@@ -433,6 +458,22 @@ internal static unsafe partial class UiaTools
     private static List<Node> FindAll(List<Node> nodes, string spec)
     {
         if (spec.StartsWith('#')) return nodes.Where(n => n.Id.Equals(spec[1..], StringComparison.OrdinalIgnoreCase)).ToList();
+
+        // @x,y: the innermost control at that point of the screen (the smallest one there that is on the screen).
+        if (Point(spec) is var (px, py))
+        {
+            return nodes.Where(n => !n.Offscreen && n.Rect.Width > 0 && px >= n.Rect.Left && px < n.Rect.Right && py >= n.Rect.Top && py < n.Rect.Bottom)
+                .OrderBy(n => (long)n.Rect.Width * n.Rect.Height).ThenByDescending(n => n.Depth).Take(1).ToList();
+        }
+
+        // Type:N, for a control with neither name nor id: Edit:1 is the first edit field on the screen, in the order
+        // `ui` lists them. (A control that is really named "Edit:1" is found by its name first.)
+        if (ByType(spec) is var (type, number) && !nodes.Any(n => n.Name.Equals(spec, StringComparison.OrdinalIgnoreCase)))
+        {
+            var ofType = nodes.Where(n => n.Type == type && !n.Offscreen && !Structural(n)).ToList(); // the ones a listing shows
+            return number <= ofType.Count ? [ofType[number - 1]] : [];
+        }
+
         var candidates = nodes.Where(n => !n.Offscreen).ToList();
         foreach (var rule in new Func<Node, bool>[]
                  {
@@ -448,6 +489,37 @@ internal static unsafe partial class UiaTools
         return ContainersLast(nodes.Where(n => n.Name.Contains(spec, StringComparison.OrdinalIgnoreCase)).ToList());
 
         static List<Node> ContainersLast(List<Node> found) => [.. found.OrderBy(n => n.Type is 50033 or 50026 or 50032 ? 1 : 0)]; // Pane, Group, Window; the sort is stable
+    }
+
+    /// <summary>A window's name in a listing: its title in quotes, or (marked by a leading \0) its handle and class.</summary>
+    private static string WindowName(string title) => title.StartsWith('\0') ? title[1..] : $"\"{Format.Clip(title, 70)}\"";
+
+    /// <summary>"@512,294" as a point of the screen, or null.</summary>
+    private static (int x, int y)? Point(string spec)
+    {
+        if (!spec.StartsWith('@')) return null;
+        var parts = spec[1..].Split(',');
+        return parts.Length == 2 && int.TryParse(parts[0].Trim(), out var x) && int.TryParse(parts[1].Trim(), out var y) ? (x, y) : null;
+    }
+
+    /// <summary>"Edit:1" as a control type and a number from 1, or null.</summary>
+    private static (int type, int number)? ByType(string spec)
+    {
+        var colon = spec.LastIndexOf(':');
+        if (colon <= 0 || !int.TryParse(spec[(colon + 1)..], out var number) || number < 1) return null;
+        var index = Array.FindIndex(TypeNames, t => t.Equals(spec[..colon], StringComparison.OrdinalIgnoreCase));
+        return index < 0 ? null : (50000 + index, number);
+    }
+
+    /// <summary>Why a control was not found, when the name looks like something else: a type, a number of a type, a point.</summary>
+    private static string NotFoundHint(List<Node> nodes, string spec)
+    {
+        if (Point(spec) is var (x, y)) return $" No control of this window is on the screen at {x},{y} (`ui --at @{x},{y}` shows what is there).";
+        if (ByType(spec) is var (type, _))
+            return $" The window has {nodes.Count(n => n.Type == type && !n.Offscreen && !Structural(n))} {TypeName(type)} control(s) on the screen that `ui` lists.";
+        if (Array.FindIndex(TypeNames, t => t.Equals(spec, StringComparison.OrdinalIgnoreCase)) is >= 0 and var i)
+            return $" '{spec}' is a kind of control, not a name: a control without a name is picked by kind and number ({TypeNames[i]}:1 is the first one `ui` lists) or by where it is (@x,y, as `ui` prints it).";
+        return "";
     }
 
     private static Task<int> UiAsync(ToolContext ctx, string[] args)
@@ -504,19 +576,20 @@ internal static unsafe partial class UiaTools
             _withPos = withPos;
             var root = RootFor(automation, window, out var title, out var error, out var hwnd);
             if (root == 0) return (2, error);
+            var listingTitle = title.Length > 0 ? title : "\0" + $"0x{(long)hwnd:X} [{Format.Clip(UiTools.ClassOf(hwnd), 50)}]"; // a window without a title: by handle and class
             var nodes = Walk(automation, root, a.GetInt("depth", isAction || grep != null ? 40 : 12), walkLimit, a.Flag("all") || isAction || grep != null, out var deeper);
             try
             {
                 _mouseOnly = a.Flag("mouse");
                 if (isAction) return Act(ctx, verb, a.Positionals, nodes, nth, hwnd, title, nodes.Count >= walkLimit ? walkLimit : 0, automation, !a.Flag("no-watch"));
                 var entries = grep == null ? new List<UiEntry>() : null;
-                var listing = Render(nodes, title, grep, a.Flag("all"), max, walkLimit, deeper, a.Flag("items"), entries);
+                var listing = Render(nodes, listingTitle, grep, a.Flag("all"), max, walkLimit, deeper, a.Flag("items"), entries);
                 if (entries == null) return (0, listing);
                 var earlier = RememberListing(hwnd, entries);
                 if (!a.Flag("diff")) return (0, listing);
                 return (0, earlier == null
                     ? $"[--diff: this is the first `ui` of that window in this session, so there is nothing to compare with; the whole listing follows]\n{listing}"
-                    : DiffListing(title, earlier.Value.entries, entries, DateTime.UtcNow - earlier.Value.at));
+                    : DiffListing(listingTitle, earlier.Value.entries, entries, DateTime.UtcNow - earlier.Value.at));
             }
             finally
             {
@@ -594,6 +667,7 @@ internal static unsafe partial class UiaTools
     /// <param name="entries">When given, filled with what the listing says about each control it lists (for <c>--diff</c>).</param>
     private static string Render(List<Node> nodes, string title, Regex? grep, bool all, int max, int walkLimit, bool deeper, bool items, List<UiEntry>? entries)
     {
+        _clipped = false;
         var sb = new StringBuilder();
         var shown = 0;
         var matched = 0;
@@ -710,7 +784,8 @@ internal static unsafe partial class UiaTools
         if (deeper) note += grep == null ? " (more controls exist below the depth limit: raise --depth)" : " (controls below the depth limit were not searched: raise --depth)";
         var what = grep == null ? "controls" : matched > shown ? "matching controls shown" : "controls match";
         var positions = _withPos ? "'@x,y' is each control's center on screen" : "--pos adds positions (@x,y)";
-        return $"window \"{Format.Clip(title, 70)}\": {shown} {what}{note}; {positions}\n" +
+        if (_clipped) positions += "; a long name or value ends in … (cut: `ui get <name>` gives it whole)";
+        return $"window {WindowName(title)}: {shown} {what}{note}; {positions}\n" +
                (shown > 0 ? sb.ToString() : grep != null && (cut || deeper) ? "[no match among the controls that were searched; see the first line for what was not]\n" : "[no control matches]\n");
     }
 
@@ -759,10 +834,10 @@ internal static unsafe partial class UiaTools
 
         // The window that was looked in is part of the answer: without --window it is whatever was in front,
         // which after a command that started something can be the desktop itself.
-        var where = title.Length > 0 ? $"window \"{Format.Clip(title, 60)}\"" : "that window (it has no title)";
+        var where = title.Length > 0 ? $"window \"{Format.Clip(title, 60)}\"" : $"window 0x{(long)hwnd:X} {UiTools.Describe(hwnd)}";
         if (nodes.Count > 0 && Bstr(nodes[0].Element, 30) is "Progman" or "WorkerW") where += ", which is the desktop itself";
         if (all.Count == 0)
-            return (1, $"ui {verb}: no control named '{spec}' in {where}. `ui --grep {spec}` shows what is there; name another window with --window <title> (see `windows`).", null, 0);
+            return (1, $"ui {verb}: no control '{spec}' in {where}.{NotFoundHint(nodes, spec)} `ui --grep <text>` searches what is there; name another window with --window <title> (see `windows`).", null, 0);
 
         // Text goes into a control that takes text: a label of the same name is not a choice for `set`.
         if (verb == "set" && all.Where(n => n.Type is 50004 or 50003 or 50030 or 50016).ToList() is { Count: > 0 } takeText) all = takeText; // Edit, ComboBox, Document, Spinner
@@ -798,12 +873,15 @@ internal static unsafe partial class UiaTools
 
     private static (int, string) Do(ToolContext ctx, string verb, List<string> positionals, Node node, nint hwnd, string title)
     {
-        var label = $"{TypeName(node.Type)} \"{Format.Clip(node.Name.Length > 0 ? node.Name : node.Id, 50)}\"";
+        // A control without a name or id is told by where it is: "Edit:1" alone would not show which one was taken.
+        var label = Nameless(node) && node.Rect.Width > 0
+            ? $"{TypeName(node.Type)} at @{(node.Rect.Left + node.Rect.Right) / 2},{(node.Rect.Top + node.Rect.Bottom) / 2}"
+            : $"{TypeName(node.Type)} \"{Format.Clip(node.Name.Length > 0 ? node.Name : node.Id, 50)}\"";
 
         switch (verb)
         {
             case "get":
-                return (0, Line(node, 0));
+                return (0, Line(node, 0, Core(node, whole: true))); // one control: its name and value as long as they are
 
             case "tap" or "dtap":
             {

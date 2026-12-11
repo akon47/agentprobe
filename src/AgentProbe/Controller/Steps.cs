@@ -15,7 +15,7 @@ namespace AgentProbe.Controller;
 /// step fails it is that step's output with what is on the target's screen at that moment.
 /// </para>
 /// </summary>
-internal static class Steps
+internal static partial class Steps
 {
     public const string Usage = """
         run <steps-file | ->  [--no-evidence]
@@ -214,11 +214,18 @@ internal static class Steps
             Console.SetError(oldErr);
         }
 
-        // What agentprobe itself adds to a command's answer is in [brackets] on the error stream: a crash that was
-        // logged meanwhile, a system dialog that is waiting. Those are worth a line even when the step succeeded.
-        var notes = errors.ToString().Split('\n').Select(l => l.TrimEnd()).Where(l => l.StartsWith('[') && l.EndsWith(']')).ToList();
+        // What agentprobe itself adds to a command's answer is in [brackets]: a crash that was logged meanwhile, a log
+        // line that was followed, a window that stopped responding, a system dialog that is waiting (on stdout), and
+        // warnings (on stderr). Those are worth a line even when the step succeeded.
+        static bool Bracketed(string l) => l.StartsWith('[') && l.EndsWith(']');
+        var notes = all.ToString().Split('\n').Select(l => l.TrimEnd())
+            .Where(l => Bracketed(l) && NoteStart().IsMatch(l)).Concat(errors.ToString().Split('\n').Select(l => l.TrimEnd()).Where(Bracketed)).Distinct().ToList();
         return (code, all.ToString(), notes);
     }
+
+    /// <summary>The notes the target adds to any command's answer on stdout (see TargetSession: CrashNotes, SessionNotes, SystemPrompts).</summary>
+    [System.Text.RegularExpressions.GeneratedRegex(@"^\[(Windows logged this on the target|\S.* gained \d+ lines? since the last command|.* is NOT RESPONDING\.|a system dialog is waiting|disabled right now|the target shows its secure desktop)")]
+    private static partial System.Text.RegularExpressions.Regex NoteStart();
 
     private static (Step? step, string error) Parse(string line, int no)
     {

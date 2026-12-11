@@ -100,7 +100,7 @@ internal static partial class ProcessTools
         if (matches.Count > 1)
         {
             var pick = matches.OrderByDescending(p => p.PrivateBytes).First();
-            ctx.Err.WriteLine($"[{matches.Count} processes match; showing the largest, pid {pick.Pid}. Others: {string.Join(", ", matches.Where(m => m != pick).Take(12).Select(m => m.Pid))}]");
+            ctx.Out.WriteLine($"[{matches.Count} processes match; showing the largest, pid {pick.Pid}. Others: {string.Join(", ", matches.Where(m => m != pick).Take(12).Select(m => m.Pid))}]");
             return pick;
         }
 
@@ -204,6 +204,8 @@ internal static partial class ProcessTools
         var elapsed = sw.Elapsed;
         var engines = gpu?.Engines() ?? [];
         var video = a.Flag("gpu") ? gpu?.Memory() ?? [] : [];
+        var adapters = a.Flag("gpu") ? gpu?.Adapters() ?? [] : [];
+        var cards = a.Flag("gpu") && adapters.Count > 0 ? DisplayInfo.GraphicsAdapters() : [];
 
         var cores = Environment.ProcessorCount;
         var capacity = elapsed.Ticks * (double)cores;
@@ -214,7 +216,15 @@ internal static partial class ProcessTools
         Win32.GlobalMemoryStatusEx(ref mem);
         ctx.Out.WriteLine($"cpu {Format.Pct(busy)}% of {cores} cores   ram {mem.dwMemoryLoad}% used ({Format.Bytes((long)(mem.ullTotalPhys - mem.ullAvailPhys))} of {Format.Bytes((long)mem.ullTotalPhys)})   sampled {Format.Duration(elapsed)}");
 
+        // What each card really holds, all processes together: the per-process figures below can add up to far more.
+        foreach (var (luid, use) in adapters.Where(x => x.Value.dedicated > 0 || (cards.ContainsKey(x.Key) && x.Value.shared > 0)))
+        {
+            var card = cards.GetValueOrDefault(luid);
+            ctx.Out.WriteLine($"gpu {(card.name is { Length: > 0 } n ? n : luid)}: dedicated {Format.Bytes(use.dedicated)}{(card.vram > 0 ? $" of {Format.Bytes(card.vram)} VRAM" : "")} in use, shared {Format.Bytes(use.shared)} (all processes)");
+        }
+
         var rows = new List<(ProcessEntry p, double cpu, long dPriv, long io)>();
+        var anyInflated = false;
         foreach (var p in after)
         {
             if (p.Pid == 0) continue;
@@ -237,7 +247,9 @@ internal static partial class ProcessTools
             if (a.Flag("gpu"))
             {
                 var v = video.GetValueOrDefault(p.Pid);
-                t.Add(p.Pid, p.Name, Format.Pct(cpu), Gpu(p.Pid), v.dedicated > 0 ? Format.Bytes(v.dedicated) : "", v.shared > 0 ? Format.Bytes(v.shared) : "", Format.Mb(p.PrivateBytes), p.Handles, p.Threads);
+                var inflated = v.dedicated > 0 && gpu != null && GpuCounters.Inflated(gpu.OnCard(p.Pid).dedicated, gpu.LuidOf(p.Pid), adapters, cards) != null;
+                anyInflated |= inflated;
+                t.Add(p.Pid, p.Name, Format.Pct(cpu), Gpu(p.Pid), v.dedicated > 0 ? Format.Bytes(v.dedicated) + (inflated ? "!" : "") : "", v.shared > 0 ? Format.Bytes(v.shared) : "", Format.Mb(p.PrivateBytes), p.Handles, p.Threads);
             }
             else
             {
@@ -246,6 +258,8 @@ internal static partial class ProcessTools
         }
 
         ctx.Out.Write(t.ToString());
+        if (anyInflated)
+            ctx.Out.WriteLine("! = more than the whole card holds: the per-process counter also counts textures the process opened that another process made (the desktop composer, for one, opens every window's); it is not memory the process holds. The gpu line above is what the card holds.");
         if (gpu == null) ctx.Out.WriteLine($"GPU% empty: {gpuProblem}");
         return 0;
     }
@@ -306,7 +320,9 @@ internal static partial class ProcessTools
         using (var gpu = GpuCounters.Open(out var gpuProblem, engines: false))
         {
             var v = gpu?.Memory().GetValueOrDefault(p.Pid) ?? default;
-            o.WriteLine(gpu == null ? $"  gpu      ? ({gpuProblem})" : v.dedicated + v.shared == 0 ? "  gpu      no video memory" : $"  gpu      dedicated {Format.Bytes(v.dedicated)}  shared {Format.Bytes(v.shared)} (`top --gpu` for how busy)");
+            var inflated = gpu != null && v.dedicated > 0 ? GpuCounters.Inflated(gpu.OnCard(p.Pid).dedicated, gpu.LuidOf(p.Pid), gpu.Adapters(), DisplayInfo.GraphicsAdapters()) : null;
+            o.WriteLine(gpu == null ? $"  gpu      ? ({gpuProblem})" : v.dedicated + v.shared == 0 ? "  gpu      no video memory"
+                : $"  gpu      dedicated {Format.Bytes(v.dedicated)}  shared {Format.Bytes(v.shared)}" + (inflated != null ? $"   ! {inflated}" : " (`top --gpu` for how busy)"));
         }
 
         var windows = UiTools.EnumerateWindows().Where(w => w.Pid == p.Pid && w.Visible && w.Title.Length > 0).ToList();

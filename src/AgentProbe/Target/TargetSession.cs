@@ -62,6 +62,7 @@ internal sealed class TargetSession(SecureChannel channel, TargetRuntime runtime
     private async Task SendStatsAsync(CancellationToken ct)
     {
         Native.Win32.GetSystemTimes(out var idle0, out var kernel0, out var user0);
+        var addresses = string.Join(' ', ShareHost.OwnAddresses()); // what the hello said
         try
         {
             while (!ct.IsCancellationRequested)
@@ -77,6 +78,16 @@ internal sealed class TargetSession(SecureChannel channel, TargetRuntime runtime
                     ["mem"] = Tools.SystemTools.Memory().dwMemoryLoad.ToString(),
                     ["paused"] = runtime.Paused ? "1" : "0",
                 };
+
+                // This PC's addresses again when they changed (a DHCP lease, an adapter that came or went): the
+                // developer PC's list must not keep showing the ones it had when it connected.
+                var now = string.Join(' ', ShareHost.OwnAddresses());
+                if (now != addresses)
+                {
+                    info["addrs"] = now;
+                    addresses = now;
+                }
+
                 if (!await TrySendAsync(new Msg { Type = "stat", Info = info })) return;
             }
         }
@@ -156,6 +167,11 @@ internal sealed class TargetSession(SecureChannel channel, TargetRuntime runtime
             {
                 code = 130;
             }
+            catch (UsageException ex)
+            {
+                sink.Write($"{tool.Name}: {ex.Message}\n", true);
+                code = 2;
+            }
             catch (Exception ex)
             {
                 sink.Write($"{tool.Name}: {ex.GetType().Name}: {ex.Message}\n", true);
@@ -164,13 +180,16 @@ internal sealed class TargetSession(SecureChannel channel, TargetRuntime runtime
 
             // A crash or hang that Windows logged since the last command is said now, whatever this command
             // was about: otherwise an agent only learns of it by asking (`crashes`) after every step.
-            if (!background && tool.Name is not ("history" or "result" or "events" or "end" or "reboot" or "selfupdate"))
+            // Not after an answer meant to be read by a script as it is (`windows --hwnd`): they come with the next one.
+            if (!background && tool.Name is not ("history" or "result" or "events" or "end" or "reboot" or "selfupdate") && !(tool.Name == "windows" && args.Contains("--hwnd")))
             {
+                // On stdout: they are part of the answer, not errors. (Windows PowerShell 5.1 turns every stderr line
+                // of a program into an error record, which made each answer look like a failure.)
                 if (tool.Name is "crashes" or "triage") runtime.CrashesSeenUtc = DateTime.UtcNow; // those list them themselves
-                else CrashNotes.Report(runtime, ctx.Err);
+                else CrashNotes.Report(runtime, ctx.Out);
 
                 // And what the followed logs gained, and a window that stopped responding (with what it waits for).
-                SessionNotes.Report(runtime, ctx.Err, hangsShown: tool.Name is "stacks" or "windows" or "triage" or "freeze");
+                SessionNotes.Report(runtime, ctx.Out, hangsShown: tool.Name is "stacks" or "windows" or "triage" or "freeze");
             }
 
             _running.TryRemove(m.Id, out _);

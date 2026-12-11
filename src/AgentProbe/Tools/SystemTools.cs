@@ -21,7 +21,11 @@ internal static partial class SystemTools
               With a process name it also summarizes that process.
             """, TriageAsync) { Quiet = true },
         new("sys", "System", "What this PC is: OS build, hardware, locale, displays, network, installed runtimes",
-            "sys", (ctx, _) => Task.FromResult(Sys(ctx))) { Quiet = true },
+            """
+            sys
+              The net lines give each adapter's addresses, gateway and DNS servers; a gateway or DNS server that did
+              not answer within 1.5s (ARP for the gateway, one DNS query for a server) is marked (no answer).
+            """, SysAsync) { Quiet = true },
         new("mem", "System", "Memory: physical, commit, kernel pools, standby lists, biggest consumers (RAMMap-style)",
             """
             mem [--top 12]
@@ -180,33 +184,60 @@ internal static partial class SystemTools
         }).ToList();
     }
 
-    private static List<string> Networks()
+    /// <summary>Each adapter that is up: its addresses, gateway and DNS servers, with the ones that did not answer marked.</summary>
+    private static List<string> Networks(NetReach.Report reach)
     {
-        var list = new List<string>();
-        try
+        static string Mark(NetReach.Probe p) => p.Answers switch { true => p.Address, false => $"{p.Address} (no answer)", null => $"{p.Address} ({p.How})" };
+        return reach.Adapters.Select(a => $"{a.Name}: {a.Addresses}" + (a.Gateway != null ? " gw " + Mark(a.Gateway) : "") + (a.Dns.Count > 0 ? " dns " + string.Join(",", a.Dns.Select(Mark)) : "")).ToList();
+    }
+
+    /// <summary>
+    /// The network in one line for `triage`: each adapter with a gateway and whether it and the DNS servers answer, a
+    /// lookup of a well-known name, and what Windows concludes. <paramref name="finding"/> is set when something is wrong.
+    /// </summary>
+    internal static string NetLine(NetReach.Report reach, out string? finding)
+    {
+        finding = null;
+        if (reach.Adapters.Count == 0)
         {
-            foreach (var nic in NetworkInterface.GetAllNetworkInterfaces())
-            {
-                if (nic.OperationalStatus != OperationalStatus.Up || nic.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
-                var props = nic.GetIPProperties();
-                var ips = props.UnicastAddresses.Where(u => u.Address.AddressFamily == AddressFamily.InterNetwork).Select(u => $"{u.Address}/{u.PrefixLength}").ToList();
-                if (ips.Count == 0) continue;
-                var gw = props.GatewayAddresses.FirstOrDefault(g => g.Address.AddressFamily == AddressFamily.InterNetwork)?.Address;
-                var dns = string.Join(",", props.DnsAddresses.Where(d => d.AddressFamily == AddressFamily.InterNetwork).Take(2));
-                list.Add($"{nic.Name}: {string.Join(" ", ips)}{(gw != null ? $" gw {gw}" : "")}{(dns.Length > 0 ? $" dns {dns}" : "")}");
-            }
-        }
-        catch (NetworkInformationException)
-        {
-            // adapter list unavailable
+            finding = "no network adapter with an IPv4 address is connected: an app that needs a server (a license check, a sign-in, an update) waits or fails";
+            return "net      ! no network adapter with an IPv4 address is connected" + (reach.WindowsSays != null ? $"; Windows: {reach.WindowsSays}" : "");
         }
 
-        return list;
+        static string Said(NetReach.Probe p, string what) => p.Answers switch { true => $"{what} {p.Address} answers", false => $"{what} {p.Address} does NOT answer ({p.How})", null => $"{what} {p.Address} ({p.How})" };
+        var routed = reach.Adapters.Where(a => a.Gateway != null).ToList();
+        var parts = (routed.Count > 0 ? routed : reach.Adapters).Take(3).Select(a =>
+            $"{a.Name} {a.Addresses}" + (a.Gateway != null ? ", " + Said(a.Gateway, "gw") : ", no gateway") + string.Concat(a.Dns.Select(d => ", " + Said(d, "dns")))).ToList();
+        if (reach.Lookup != null) parts.Add(reach.Lookup);
+        if (reach.WindowsSays != null) parts.Add("Windows: " + reach.WindowsSays);
+        var noGateway = routed.Count == 0;
+        var gatewaySilent = !noGateway && routed.All(a => a.Gateway!.Answers == false);
+        var windowsOnline = reach.WindowsSays is { } w && w.StartsWith("internet", StringComparison.Ordinal);
+        var bad = noGateway || gatewaySilent || reach.LookupOk == false || (reach.WindowsSays != null && !windowsOnline);
+
+        // A finding only when Windows does not report internet access itself: a gateway that ignores ARP or a DNS
+        // that does not know that one name is worth the line, not a conclusion.
+        if (bad && !windowsOnline)
+        {
+            finding = (noGateway ? "no adapter has a default gateway: this PC reaches its local network at most"
+                          : gatewaySilent ? "the default gateway does not answer"
+                          : reach.LookupOk == false ? $"{NetReach.ProbeName} does not resolve"
+                          : "Windows reports no internet access") +
+                      " (the net line): an app that needs a server (a license check, a sign-in, an update) waits or fails, often at a dialog. `net check <host:port>` tests the app's own server";
+        }
+
+        return "net      " + (bad ? "! " : "") + string.Join("; ", parts);
+    }
+
+    private static async Task<int> SysAsync(ToolContext ctx, string[] args)
+    {
+        var reach = await NetReach.CheckAsync(TimeSpan.FromSeconds(1.5), lookup: false, ctx.Ct);
+        return Sys(ctx, reach);
     }
 
     // ------------------------------------------------------------------ sys
 
-    private static int Sys(ToolContext ctx)
+    private static int Sys(ToolContext ctx, NetReach.Report reach)
     {
         var o = ctx.Out;
         var (product, build, display) = OsInfo();
@@ -244,7 +275,7 @@ internal static partial class SystemTools
         var headless = DisplayInfo.HeadlessNote(DisplayInfo.PresentMonitors());
         o.WriteLine($"display  {(displays.Count == 0 ? "none" : string.Join("; ", displays))}{(DisplayInfo.RemoteSession ? "  (Remote Desktop session: the client's displays)" : "")}" +
                     (headless != null ? $"  ! {headless} (`display` says more)" : ""));
-        foreach (var n in Networks()) o.WriteLine($"net      {n}");
+        foreach (var n in Networks(reach)) o.WriteLine($"net      {n}");
         var runtimes = DotnetRuntimes();
         o.WriteLine("dotnet   " + (runtimes.Count == 0 ? "no .NET (Core) runtime installed" : string.Join("; ", runtimes.GroupBy(r => r.name).Select(g => $"{g.Key} {string.Join(",", LatestPerMajor(g.Select(r => r.version)))}"))));
         o.WriteLine($"netfx    .NET Framework {NetFramework()}");
@@ -422,6 +453,7 @@ internal static partial class SystemTools
         var before = ProcessSnapshot.Take().ToDictionary(p => (p.Pid, p.CreateTime));
         Win32.GetSystemTimes(out var idle0, out var k0, out var u0);
         var sampling = System.Diagnostics.Stopwatch.StartNew();
+        var reachTask = NetReach.CheckAsync(TimeSpan.FromSeconds(2), lookup: true, ctx.Ct); // while the CPU is sampled
         await Task.Delay(700, ctx.Ct);
         var procs = ProcessSnapshot.Take();
         var sampled = sampling.Elapsed; // the real interval: on a loaded PC it is longer than the delay asked for
@@ -509,6 +541,10 @@ internal static partial class SystemTools
         var errors = EventTools.ErrorSummary(TimeSpan.FromHours(1));
         if (errors.Count > 0) o.WriteLine("errors   last hour by source: " + string.Join(", ", errors.Take(6).Select(e => $"{e.provider} x{e.count}")));
 
+        // Can it reach the network and the internet? An unattended app that cannot is often found waiting at a dialog.
+        o.WriteLine(NetLine(await reachTask, out var netFinding));
+        if (netFinding != null) findings.Insert(0, netFinding);
+
         if (args.Length > 0)
         {
             var matches = ProcessTools.Find(procs, args[0]);
@@ -550,6 +586,8 @@ internal static partial class SystemTools
                 if (h != 0) Win32.CloseHandle(h);
                 o.WriteLine($"process  {p.Name}({p.Pid}) up {(p.StartTimeUtc is { } s ? Format.Duration(DateTime.UtcNow - s) : "?")}  private {Format.Bytes(p.PrivateBytes)} (peak {Format.Bytes(p.PeakPrivateBytes)})  handles {p.Handles}  gdi {gui.Item1}  user {gui.Item2}  threads {p.Threads}");
             }
+
+            if (matches.Count > 0 && AppWindows(o, matches) is { } waiting) findings.Insert(0, waiting);
         }
 
         // The weakest lead goes last: with anything else found it is rarely the cause.
@@ -557,6 +595,67 @@ internal static partial class SystemTools
         o.WriteLine();
         o.WriteLine(findings.Count == 0 ? "no obvious system-level problem. Next: `proc <name>`, `events`, `crashes`, or start a `watch`." : "next:\n  - " + string.Join("\n  - ", findings));
         return 0;
+    }
+
+    /// <summary>
+    /// `triage <app>`: the windows the app shows and what they say. A dialog that waits for an answer is the most
+    /// common reason an unattended app does nothing. Returns a finding when the app shows only a dialog or small
+    /// window, or its main window is disabled under a dialog.
+    /// </summary>
+    private static string? AppWindows(TextWriter o, List<ProcessEntry> processes)
+    {
+        var pids = processes.Select(p => p.Pid).ToHashSet();
+        var foreground = Win32.GetForegroundWindow();
+        var windows = UiTools.EnumerateWindows().Where(w => pids.Contains(w.Pid) && w.Visible && w.Rect.Width > 1 &&
+                                                            ((w.Title.Length > 0 && !UiTools.Cloaked(w.Hwnd)) || UiTools.Shown(w, foreground) || UiTools.IsPopup(w))).ToList();
+        var name = processes[0].Name;
+        if (windows.Count == 0)
+        {
+            o.WriteLine($"windows  {name} shows no window");
+            return null;
+        }
+
+        var (screenW, screenH) = (Win32.GetSystemMetrics(0), Win32.GetSystemMetrics(1)); // the primary display
+        var read = 0;
+        foreach (var w in windows.Take(5))
+        {
+            var state = new List<string>();
+            if (w.Hwnd == foreground) state.Add("in front");
+            if (w.Minimized) state.Add("minimized");
+            if (w.Hung) state.Add("NOT RESPONDING");
+            if (w.Disabled) state.Add("disabled: a dialog of it is open");
+            if (w.CaptureAffinity != 0) state.Add("no-capture");
+            o.WriteLine($"window   0x{(long)w.Hwnd:X} {(w.Title.Length > 0 ? $"\"{Format.Clip(w.Title, 60)}\"" : $"[{Format.Clip(w.Class, 50)}]")}" +
+                        (w.Minimized ? "" : $" {w.Rect.Width}x{w.Rect.Height}") + (state.Count > 0 ? " (" + string.Join(", ", state) + ")" : ""));
+            if (w.Hung || w.Minimized || w.Disabled || read >= 2) continue;
+            read++;
+            var lines = UiaTools.Brief(w.Hwnd, 6, out var more);
+            if (lines == null)
+            {
+                o.WriteLine("           (what it says could not be read in time)");
+                continue;
+            }
+
+            foreach (var line in lines) o.WriteLine("           " + Format.Clip(line, 120));
+            if (more != 0) o.WriteLine($"           … {(more > 0 ? $"{more} more controls" : "more controls")}: ui 0x{(long)w.Hwnd:X}");
+        }
+
+        if (windows.Count > 5) o.WriteLine($"         … {windows.Count - 5} more windows, not listed: windows {Path.GetFileNameWithoutExtension(name)}");
+        var listed = windows.Take(5).ToList();
+        string Where(WindowInfo w) => listed.Contains(w) ? "above" : "not listed above";
+
+        // Only a dialog, or the main window disabled under one: it is waiting for someone.
+        var small = windows.Where(w => !w.Minimized).ToList();
+        var dialog = windows.FirstOrDefault(w => w.Class == "#32770" || (Win32.GetWindow(w.Hwnd, 4) is var owner && owner != 0 && windows.Any(x => x.Hwnd == owner && x.Disabled)));
+        if (dialog != null)
+            return $"{name} shows a dialog (window 0x{(long)dialog.Hwnd:X}, {Where(dialog)}): it may be waiting for an answer and doing nothing else. `ui 0x{(long)dialog.Hwnd:X}` reads it, `ui click <button> --window 0x{(long)dialog.Hwnd:X}` answers it";
+        if (small.Count > 0 && small.All(w => w.Rect.Width < screenW * 0.6 && w.Rect.Height < screenH * 0.6))
+        {
+            var w = small.OrderByDescending(x => (long)x.Rect.Width * x.Rect.Height).First();
+            return $"{name} shows {(small.Count == 1 ? $"only a {w.Rect.Width}x{w.Rect.Height} window" : $"only small windows, the largest {w.Rect.Width}x{w.Rect.Height}")} (0x{(long)w.Hwnd:X}, {Where(w)}): a login, a question or a splash screen that waits for an answer stops an unattended app. `ui 0x{(long)w.Hwnd:X}` reads it";
+        }
+
+        return null;
     }
 
     // ------------------------------------------------------------------ reg
