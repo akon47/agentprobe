@@ -1133,20 +1133,26 @@ public static class CredPrompt {
     $radioFile = Join-Path $work 'radio.txt'
     $hwndFile = Join-Path $work 'hwnd.txt'
     $affinityFile = Join-Path $work 'affinity.txt'
+    $stillFile = Join-Path $work 'still.txt'
+    $dblFile = Join-Path $work 'dblclicked.txt'
+    $pickFile = Join-Path $work 'picked.txt'
     $formScript = @"
 Add-Type -AssemblyName System.Windows.Forms, PresentationFramework, PresentationCore, WindowsBase
-Add-Type -ReferencedAssemblies System.Windows.Forms, System.Drawing 'namespace ApVerify.Views { public class EditorForm : System.Windows.Forms.Form { public int Number = 42; public string Note = "ap-note"; public bool Flag = true; public System.Drawing.Point Where = new System.Drawing.Point(3, 4); public System.DayOfWeek Day = System.DayOfWeek.Wednesday; public object Nothing; public System.Collections.Generic.List<int> Items = new System.Collections.Generic.List<int>(); public int[] Numbers = new int[7]; public string Auto { get; set; } public EditorForm() { Auto = "auto-value"; } } public class Cache<T> { public class Node { } } public static class Holder { public static object[] Nodes = new object[] { new Cache<int>.Node(), new Cache<int>.Node(), new Cache<int>.Node(), new Cache<int>.Node(), new Cache<int>.Node() }; public static System.Func<int> Closure = Make(7); static System.Func<int> Make(int x) { return () => x + 1; } } public static class Input { [System.Runtime.InteropServices.DllImport("user32.dll")] static extern System.IntPtr GetMessageExtraInfo(); public static bool FromTouch() { return (GetMessageExtraInfo().ToInt64() & 0xFFFFFF80) == 0xFF515780; } [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool SetWindowDisplayAffinity(System.IntPtr hwnd, uint affinity); } }'
+Add-Type -ReferencedAssemblies System.Windows.Forms, System.Drawing 'namespace ApVerify.Views { public class EditorForm : System.Windows.Forms.Form { public int Number = 42; public string Note = "ap-note"; public bool Flag = true; public System.Drawing.Point Where = new System.Drawing.Point(3, 4); public System.DayOfWeek Day = System.DayOfWeek.Wednesday; public object Nothing; public System.Collections.Generic.List<int> Items = new System.Collections.Generic.List<int>(); public int[] Numbers = new int[7]; public string Auto { get; set; } public EditorForm() { Auto = "auto-value"; } } public class Cache<T> { public class Node { } } public static class Holder { public static object[] Nodes = new object[] { new Cache<int>.Node(), new Cache<int>.Node(), new Cache<int>.Node(), new Cache<int>.Node(), new Cache<int>.Node() }; public static System.Func<int> Closure = Make(7); static System.Func<int> Make(int x) { return () => x + 1; } } public static class Input { [System.Runtime.InteropServices.DllImport("user32.dll")] static extern System.IntPtr GetMessageExtraInfo(); public static bool FromTouch() { return (GetMessageExtraInfo().ToInt64() & 0xFFFFFF80) == 0xFF515780; } [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool SetWindowDisplayAffinity(System.IntPtr hwnd, uint affinity); } public class PointerLog : System.Windows.Forms.NativeWindow { public string File; int downX, downY; long downAt; bool moved; protected override void WndProc(ref System.Windows.Forms.Message m) { if (m.Msg == 0x0246) { downAt = System.Diagnostics.Stopwatch.GetTimestamp(); moved = false; downX = (short)(m.LParam.ToInt64() & 0xFFFF); downY = (short)((m.LParam.ToInt64() >> 16) & 0xFFFF); } else if (m.Msg == 0x0245 && downAt != 0 && !moved) { int x = (short)(m.LParam.ToInt64() & 0xFFFF), y = (short)((m.LParam.ToInt64() >> 16) & 0xFFFF); if (System.Math.Abs(x - downX) > 4 || System.Math.Abs(y - downY) > 4) { moved = true; System.IO.File.WriteAllText(File, "still=" + ((System.Diagnostics.Stopwatch.GetTimestamp() - downAt) * 1000 / System.Diagnostics.Stopwatch.Frequency)); } } base.WndProc(ref m); } } }'
 `$nodes = [ApVerify.Views.Holder]::Nodes.Length
 [Windows.Forms.Application]::EnableVisualStyles()
 `$neverShown = 1..3 | ForEach-Object { New-Object ApVerify.Views.EditorForm }
 `$wpfNeverShown = 1..2 | ForEach-Object { New-Object System.Windows.Window }
-`$wpfShown = New-Object System.Windows.Window; `$wpfShown.Title = 'ApWpf'; `$wpfShown.Width = 220; `$wpfShown.Height = 150; `$wpfShown.Left = 700; `$wpfShown.Top = 520; `$wpfShown.ShowInTaskbar = `$false; `$wpfShown.ShowActivated = `$false
+`$wpfShown = New-Object System.Windows.Window; `$wpfShown.Title = 'ApWpf'; `$wpfShown.Width = 220; `$wpfShown.Height = 210; `$wpfShown.Left = 700; `$wpfShown.Top = 500; `$wpfShown.ShowInTaskbar = `$false; `$wpfShown.ShowActivated = `$false
 `$wpfSlider = New-Object System.Windows.Controls.Slider; `$wpfSlider.Name = 'wpfSlider'; `$wpfSlider.Minimum = 0; `$wpfSlider.Maximum = 1; `$wpfSlider.Value = 0.25
 `$wpfToggle = New-Object System.Windows.Controls.Primitives.ToggleButton; `$wpfToggle.Name = 'wpfToggle'; `$wpfToggle.Content = 'Gear'; `$wpfToggle.Height = 30
 `$wpfToggle.Add_Click({ [IO.File]::WriteAllText('$toggleFile', 'toggle-clicked') })
 `$wpfRadio = New-Object System.Windows.Controls.RadioButton; `$wpfRadio.Name = 'wpfRadio'; `$wpfRadio.Content = 'Switcher'; `$wpfRadio.Height = 20
 `$wpfRadio.Add_Click({ [IO.File]::WriteAllText('$radioFile', 'radio-clicked') })
-`$wpfPanel = New-Object System.Windows.Controls.StackPanel; [void]`$wpfPanel.Children.Add(`$wpfSlider); [void]`$wpfPanel.Children.Add(`$wpfToggle); [void]`$wpfPanel.Children.Add(`$wpfRadio); `$wpfShown.Content = `$wpfPanel
+`$wpfList = New-Object System.Windows.Controls.ListBox; `$wpfList.Name = 'wpfList'; `$wpfList.Height = 50; [System.Windows.Controls.VirtualizingPanel]::SetIsVirtualizing(`$wpfList, `$false)
+1..12 | ForEach-Object { `$pick = New-Object System.Windows.Controls.Primitives.ToggleButton; `$pick.Name = 'pick' + `$_; `$pick.Content = 'Pick ' + `$_; `$pick.Add_Click({ param(`$sender) [IO.File]::WriteAllText('$pickFile', `$sender.Name) }); [void]`$wpfList.Items.Add(`$pick) }
+`$wpfList.Add_Loaded({ `$wpfList.ScrollIntoView(`$wpfList.Items[`$wpfList.Items.Count - 1]) })
+`$wpfPanel = New-Object System.Windows.Controls.StackPanel; [void]`$wpfPanel.Children.Add(`$wpfSlider); [void]`$wpfPanel.Children.Add(`$wpfToggle); [void]`$wpfPanel.Children.Add(`$wpfRadio); [void]`$wpfPanel.Children.Add(`$wpfList); `$wpfShown.Content = `$wpfPanel
 `$wpfShown.Show()
 `$formClosed = New-Object ApVerify.Views.EditorForm; `$formClosed.ShowInTaskbar = `$false; `$formClosed.StartPosition = 'Manual'; `$formClosed.Left = 700; `$formClosed.Top = 620; `$formClosed.Width = 120; `$formClosed.Height = 60; `$formClosed.Show(); `$formClosed.Close()
 `$wpfClosed = New-Object System.Windows.Window; `$wpfClosed.Width = 120; `$wpfClosed.Height = 60; `$wpfClosed.Left = 700; `$wpfClosed.Top = 620; `$wpfClosed.ShowInTaskbar = `$false; `$wpfClosed.ShowActivated = `$false; `$wpfClosed.Show(); `$wpfClosed.Close()
@@ -1157,6 +1163,9 @@ Add-Type -ReferencedAssemblies System.Windows.Forms, System.Drawing 'namespace A
 `$f = New-Object Windows.Forms.Form; `$f.Text = 'AP Verify Window'; `$f.Width = 440; `$f.Height = 375; `$f.StartPosition = 'Manual'; `$f.Left = 160; `$f.Top = 160; `$f.TopMost = `$true
 `$f.Add_Shown({ [IO.File]::WriteAllText('$hwndFile', `$f.Handle.ToInt64().ToString('X')); `$list.TopIndex = 30 })
 `$list = New-Object Windows.Forms.ListBox; `$list.Name = 'longList'; `$list.Left = 20; `$list.Top = 240; `$list.Width = 180; `$list.Height = 45; 1..60 | ForEach-Object { [void]`$list.Items.Add('item ' + `$_) }
+`$list.Add_DoubleClick({ [IO.File]::WriteAllText('$dblFile', [string]`$list.SelectedItem) })
+`$pad = New-Object Windows.Forms.Panel; `$pad.Name = 'dragPad'; `$pad.Left = 210; `$pad.Top = 240; `$pad.Width = 100; `$pad.Height = 50; `$pad.BackColor = [Drawing.Color]::LightGray
+`$pad.Add_HandleCreated({ `$script:padLog = New-Object ApVerify.Views.PointerLog; `$script:padLog.File = '$stillFile'; `$script:padLog.AssignHandle(`$pad.Handle) })
 `$t = New-Object Windows.Forms.TextBox; `$t.Name = 'inputBox'; `$t.Left = 20; `$t.Top = 20; `$t.Width = 300
 `$b = New-Object Windows.Forms.Button; `$b.Name = 'pressButton'; `$b.Text = 'Press me'; `$b.Left = 20; `$b.Top = 60; `$b.Width = 120
 `$b.Add_Click({ [IO.File]::WriteAllText('$clickFile', 'clicked:' + `$t.Text) })
@@ -1176,7 +1185,7 @@ Add-Type -ReferencedAssemblies System.Windows.Forms, System.Drawing 'namespace A
 `$c = New-Object Windows.Forms.Button; `$c.Name = 'closeDialog'; `$c.Text = 'Close dialog'; `$c.Left = 20; `$c.Top = 20; `$c.Width = 120; `$c.DialogResult = 'OK'; `$d.Controls.Add(`$c)
 `$o = New-Object Windows.Forms.Button; `$o.Name = 'openDialog'; `$o.Text = 'Open dialog'; `$o.Left = 160; `$o.Top = 60; `$o.Width = 120
 `$o.Add_Click({ [void]`$f.BeginInvoke([Action]{ [void]`$d.ShowDialog(`$f) }) })
-`$f.Controls.Add(`$t); `$f.Controls.Add(`$b); `$f.Controls.Add(`$o); `$f.Controls.Add(`$check); `$f.Controls.Add(`$tabs); `$f.Controls.Add(`$twinA); `$f.Controls.Add(`$twinB); `$f.Controls.Add(`$showCover); `$f.Controls.Add(`$hideCover); `$f.Controls.Add(`$list); `$f.Controls.Add(`$bigCover); `$f.Controls.Add(`$listCombo); `$f.Controls.Add(`$editCombo)
+`$f.Controls.Add(`$t); `$f.Controls.Add(`$b); `$f.Controls.Add(`$o); `$f.Controls.Add(`$check); `$f.Controls.Add(`$tabs); `$f.Controls.Add(`$twinA); `$f.Controls.Add(`$twinB); `$f.Controls.Add(`$showCover); `$f.Controls.Add(`$hideCover); `$f.Controls.Add(`$list); `$f.Controls.Add(`$bigCover); `$f.Controls.Add(`$listCombo); `$f.Controls.Add(`$editCombo); `$f.Controls.Add(`$pad)
 [Windows.Forms.Application]::Run(`$f)
 "@
     $formFile = Join-Path $work 'form.ps1'; $formScript | Set-Content $formFile -Encoding UTF8   # too long for a command line
@@ -1441,6 +1450,12 @@ if ($State -eq 'min') { $f.WindowState = 'Minimized' }
     Check 'triage <app>: the windows it shows, with what they say, and a finding when it shows only a small one' ($r.Out -match "(?m)^window\s+$uHwnd \[WindowsForms10\.Window[^\]]*\] $uSize" -and $r.Out -match '(?m)^\s+Edit =apverify-unnamed\s*$' -and $r.Out -match '(?m)^\s+Button "Toast"' -and $r.Out -match "shows only a $uSize window \($uHwnd, above\)") $r.Out
     Stop-Process -Id $untitled.Id -Force -ErrorAction SilentlyContinue
 
+    # A time that the gesture does not take is refused before any input (each gesture has its own).
+    $r = AP -t local touch tap 10 10 --screen --duration 300ms --window 'AP Verify Window'
+    Check 'touch tap --duration: refused, nothing touched (the move time is a drag''s)' ($r.Code -ne 0 -and $r.Out -match 'touch tap: --duration is not one of its options \(it takes --hold\); nothing was done') "$($r.Code) $($r.Out)"
+    $r = AP -t local touch dtap 10 10 --screen --hold 300ms --window 'AP Verify Window'
+    Check 'touch dtap --hold: refused, a double tap has a finger''s timing' ($r.Code -ne 0 -and $r.Out -match 'touch dtap: --hold is not one of its options \(a double tap') "$($r.Code) $($r.Out)"
+
     # raw input: focus, click by coordinates from the tree, select all, type, press the button with the keyboard
     if (-not $SkipInput) {
     Remove-Item $clickFile -ErrorAction SilentlyContinue
@@ -1477,6 +1492,15 @@ if ($State -eq 'min') { $f.WindowState = 'Minimized' }
         Remove-Item $radioFile -ErrorAction SilentlyContinue
         $r = AP -t local ui click '#wpfRadio' --window 'ApWpf'; Start-Sleep -Milliseconds 500
         Check 'ui click on a radio button uses the mouse, so the app''s click handler runs' ($r.Code -eq 0 -and $r.Out -match 'with the mouse \(a radio button' -and (Get-Content $radioFile -Raw -ErrorAction SilentlyContinue) -eq 'radio-clicked') "$($r.Code) $($r.Out) / $(if (Test-Path $radioFile) { Get-Content $radioFile -Raw })"
+        # A toggle button in a list item that is scrolled out of the list: the item is scrolled into view, then the
+        # mouse clicks the button (before, it was only toggled, and the app's click handler did not run).
+        Remove-Item $pickFile -ErrorAction SilentlyContinue
+        $r = AP -t local ui click '#pick1' --window 'ApWpf'; Start-Sleep -Milliseconds 500
+        Check 'ui click on a control scrolled out of its list: scrolled into view first, then clicked with the mouse' ($r.Code -eq 0 -and $r.Out -match '(?m)^clicked Button "Pick 1" at \d+,\d+ with the mouse \(a button that can only be toggled[^\n]*; it was scrolled into view first \(it was ' -and (Get-Content $pickFile -Raw -ErrorAction SilentlyContinue) -eq 'pick1') "$($r.Code) $($r.Out) / $(if (Test-Path $pickFile) { Get-Content $pickFile -Raw })"
+        [void](AP -t local focus 'AP Verify Window'); Start-Sleep -Milliseconds 300
+        Remove-Item $dblFile -ErrorAction SilentlyContinue
+        $r = AP -t local ui dblclick 'item 7' --window 'AP Verify Window'; Start-Sleep -Milliseconds 500
+        Check 'ui dblclick on a list item scrolled out of sight: scrolled into view, and the app sees the double click on it' ($r.Code -eq 0 -and $r.Out -match '(?m)^double-clicked ListItem "item 7" at \d+,\d+; it was scrolled into view first \(it was ' -and (Get-Content $dblFile -Raw -ErrorAction SilentlyContinue) -eq 'item 7') "$($r.Code) $($r.Out) / $(if (Test-Path $dblFile) { Get-Content $dblFile -Raw })"
         [void](AP -t local focus 'AP Verify Window'); Start-Sleep -Milliseconds 300
         Remove-Item $clickFile, $touchFile -ErrorAction SilentlyContinue
         $r = AP -t local touch tap "@$px,$py" --window 'AP Verify Window'; Start-Sleep -Milliseconds 600
@@ -1503,6 +1527,19 @@ if ($State -eq 'min') { $f.WindowState = 'Minimized' }
             Remove-Item $clickFile, $touchFile -ErrorAction SilentlyContinue
             $r = AP -t local touch drag "@$px,$py" "@$([int]$px + 200),$([int]$py + 120)" --duration 200ms; Start-Sleep -Milliseconds 400
             Check 'touch drag that leaves the button does not press it' ($r.Code -eq 0 -and $r.Out -match 'dragged by touch' -and -not (Test-Path $clickFile)) "$($r.Code) $($r.Out)"
+            # How long the finger rests before it moves, as the window under it sees the pointer messages.
+            $padAt = (AP -t local ui 'AP Verify Window' --pos --grep dragPad).Out
+            if ($padAt -match '@(\d+),(\d+)') {
+                $gx = [int]$Matches[1]; $gy = [int]$Matches[2]
+                Remove-Item $stillFile -ErrorAction SilentlyContinue
+                $r = AP -t local touch drag "@$($gx - 35),$gy" "@$($gx + 35),$gy" --duration 200ms --no-watch; Start-Sleep -Milliseconds 400
+                $quick = if ((Get-Content $stillFile -Raw -ErrorAction SilentlyContinue) -match 'still=(\d+)') { [int]$Matches[1] } else { -1 }
+                Check 'touch drag: the finger moves right after it goes down' ($r.Code -eq 0 -and $quick -ge 0 -and $quick -lt 300) "rested $quick ms / $($r.Out)"
+                Remove-Item $stillFile -ErrorAction SilentlyContinue
+                $r = AP -t local touch drag "@$($gx - 35),$gy" "@$($gx + 35),$gy" --hold 600ms --duration 200ms --no-watch; Start-Sleep -Milliseconds 400
+                $rested = if ((Get-Content $stillFile -Raw -ErrorAction SilentlyContinue) -match 'still=(\d+)') { [int]$Matches[1] } else { -1 }
+                Check 'touch drag --hold: the finger rests that long where it went down, then moves, and the answer says so' ($r.Code -eq 0 -and $r.Out -match 'in 200ms after holding still there for 600ms' -and $rested -ge 550 -and $rested -lt 1500) "rested $rested ms / $($r.Out)"
+            } else { Check 'ui: the drag pad for the touch drag checks' $false $padAt }
         }
         [void](AP -t local click "@$px,$([int]$py - 45)" --hover)   # the pointer comes back after touch input
     } else { Check 'ui: button position for the touch checks' $false $press }
@@ -1603,6 +1640,58 @@ if ($State -eq 'min') { $f.WindowState = 'Minimized' }
     Stop-Process -Id $form.Id -Force
     $w = AP -t local wait --no-window 'AP Verify Window' --timeout 5s
     Check 'wait --no-window after it closes' ($w.Code -eq 0) $w.Out
+
+    # A display above 100% (the scale is raised one step for a moment, as the display settings do, and put back):
+    # `windows` says the scale first, gives screen pixels for every window, and marks one that Windows enlarges as a
+    # picture. The window is made by a thread that is not DPI aware: 400x300 to its program, bigger on the screen.
+    if (-not $SkipInput) {
+        Add-Type -TypeDefinition @'
+using System; using System.Runtime.InteropServices;
+namespace ApVerify {
+public static class DpiScale {
+  [StructLayout(LayoutKind.Sequential)] struct Header { public int type; public int size; public uint adapterLow; public int adapterHigh; public uint id; }
+  [StructLayout(LayoutKind.Sequential)] struct GetScale { public Header header; public int minRel; public int curRel; public int maxRel; }
+  [StructLayout(LayoutKind.Sequential)] struct SetScale { public Header header; public int rel; }
+  [DllImport("user32.dll")] static extern int GetDisplayConfigBufferSizes(uint flags, out uint paths, out uint modes);
+  [DllImport("user32.dll")] static extern int QueryDisplayConfig(uint flags, ref uint paths, [Out] byte[] pathArray, ref uint modes, [Out] byte[] modeArray, IntPtr topology);
+  [DllImport("user32.dll")] static extern int DisplayConfigGetDeviceInfo(ref GetScale p);
+  [DllImport("user32.dll")] static extern int DisplayConfigSetDeviceInfo(ref SetScale p);
+  static Header First(int type, int size) {
+    uint np, nm; GetDisplayConfigBufferSizes(2, out np, out nm);   // QDC_ONLY_ACTIVE_PATHS
+    var paths = new byte[np * 72]; var modes = new byte[nm * 64];
+    QueryDisplayConfig(2, ref np, paths, ref nm, modes, IntPtr.Zero);
+    return new Header { type = type, size = size, adapterLow = BitConverter.ToUInt32(paths, 0), adapterHigh = BitConverter.ToInt32(paths, 4), id = BitConverter.ToUInt32(paths, 8) };
+  }
+  // The scale of the first display, in steps from the one Windows recommends: { current, largest }, or null.
+  public static int[] Get() { var g = new GetScale { header = First(-3, Marshal.SizeOf(typeof(GetScale))) }; return DisplayConfigGetDeviceInfo(ref g) == 0 ? new[] { g.curRel, g.maxRel } : null; }
+  public static int Set(int rel) { var s = new SetScale { header = First(-4, Marshal.SizeOf(typeof(SetScale))), rel = rel }; return DisplayConfigSetDeviceInfo(ref s); }
+}
+}
+'@
+        Add-Type -AssemblyName System.Windows.Forms
+        $scale = [ApVerify.DpiScale]::Get()
+        if ($scale -and $scale[0] -lt $scale[1] -and @([Windows.Forms.Screen]::AllScreens).Count -eq 1) {
+            $lineBefore = (AP -t local windows).Out -match '(?m)^display scale'
+            $unawareScript = Join-Path $work 'unaware.ps1'
+            Set-Content $unawareScript -Encoding UTF8 -Value 'Add-Type -AssemblyName System.Windows.Forms; Add-Type -Namespace ApVerify -Name Dpi -MemberDefinition ''[DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr c);''; [void][ApVerify.Dpi]::SetThreadDpiAwarenessContext([IntPtr](-1)); $f = New-Object Windows.Forms.Form; $f.Text = "AP Verify Unaware"; $f.StartPosition = "Manual"; $f.Left = 120; $f.Top = 120; $f.Width = 400; $f.Height = 300; $f.ShowInTaskbar = $false; [Windows.Forms.Application]::Run($f)'
+            $unaware = $null
+            try {
+                $set = [ApVerify.DpiScale]::Set($scale[0] + 1); Start-Sleep -Seconds 2
+                $unaware = Start-Process powershell -ArgumentList '-NoProfile', '-STA', '-ExecutionPolicy', 'Bypass', '-File', $unawareScript -PassThru
+                $script:extra += $unaware
+                [void](AP -t local wait --window 'AP Verify Unaware' --timeout 15s); Start-Sleep -Milliseconds 500
+                $w = (AP -t local windows 'AP Verify Unaware').Out
+                $pct = if ($w -match '(?m)^display scale (\d+)%\. POSITION is in pixels of the screen') { [int]$Matches[1] } else { 0 }
+                $size = if ($w -match '(?m)\s-?\d+,-?\d+ (\d+)x(\d+)\s+[^\n]*\bscaled\s+AP Verify Unaware\s*$') { @([int]$Matches[1], [int]$Matches[2]) } else { $null }
+                Check 'windows at a display scale above 100%: the scale first, a window Windows enlarges is marked scaled, and its size is in screen pixels' ($set -eq 0 -and $pct -gt 100 -and $size -and [Math]::Abs($size[0] - 400 * $pct / 100) -le 2 -and [Math]::Abs($size[1] - 300 * $pct / 100) -le 2 -and $w -match '(?m)^scaled = ') "set: $set`n$w"
+            } finally {
+                if ($unaware) { Stop-Process -Id $unaware.Id -Force -ErrorAction SilentlyContinue }
+                [void][ApVerify.DpiScale]::Set($scale[0]); Start-Sleep -Seconds 1
+            }
+            $w = (AP -t local windows).Out
+            Check 'windows with the scale put back: the scale line is there only if it was before' ((([ApVerify.DpiScale]::Get())[0] -eq $scale[0]) -and (($w -match '(?m)^display scale') -eq $lineBefore)) $w
+        } else { Write-Host "  skipped: the display scale cannot be raised here (several displays, or it is at its largest)." -ForegroundColor Yellow }
+    }
 
     # ------------------------------------------------------------------ real session
     if ($Session) {

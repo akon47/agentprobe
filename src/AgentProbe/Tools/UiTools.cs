@@ -45,6 +45,9 @@ internal static partial class UiTools
               "no-capture" marks a window that keeps itself out of screen captures (a player of protected video,
               a password manager, a meeting app): the person at the PC sees it, a `screenshot` shows black or
               what is behind it there. `ui` still reads its controls.
+              POSITION is always in pixels of the screen. When a display is not at 100%, the first line says its
+              scale, and "scaled" marks a window that Windows enlarges as a picture (its program does not scale
+              itself for that display): its own coordinates are smaller than the screen's.
               "SYSTEM PROMPT" marks a dialog of Windows itself (firewall, UAC, credentials, SmartScreen, a packaged
               app's file picker) that the person at the PC has to answer; those are listed whatever the filter.
               Much cheaper than a screenshot for "did the dialog appear?" / "is the app frozen?".
@@ -102,9 +105,12 @@ internal static partial class UiTools
             touch tap <x> <y> [--hold 60ms] [--screen] [--window TITLE [--raise]]
             touch dtap <x> <y> ...                       tap twice (a double tap), with the timing a finger has
             touch hold <x> <y> [--for 1200ms] ...        press and hold (the touch way to open a context menu)
-            touch drag <x1> <y1> <x2> <y2> [--duration 400ms] [--screen] [--window TITLE [--raise]]
+            touch drag <x1> <y1> <x2> <y2> [--duration 400ms] [--hold 600ms] [--screen] [--window TITLE [--raise]]
             touch tap @<x>,<y> ...                       screen coordinates, exactly as `ui` prints them
             touch ... --no-watch                         without the look at what changed afterwards
+              drag --hold keeps the finger still where it went down for that long before it moves (--duration
+              is the move): many touch apps start to drag an item (reorder it, tear off a tab) only after such a
+              pause, and scroll when the finger moves at once. Each gesture takes only its own times.
               Real touch input (pointer messages, as from a touch screen), for bugs that a mouse click does not
               show: an app that ignores touch, touch-only gestures, press and hold. It works on a PC without a
               touch screen too. Coordinates are those of `click`: pixels of your latest screenshot, or @x,y /
@@ -309,7 +315,9 @@ internal static partial class UiTools
         var anyNoCapture = false;
         var anyCovered = false;
         var anyFullScreen = false;
+        var anyScaled = false;
         var displays = DisplayInfo.GdiDisplays();
+        var scaledDisplay = displays.Any(d => d.ScalePercent != 100); // only then can Windows enlarge a window for its display
 
         // Prompts Windows shows in windows of its own (firewall, UAC, credentials) are listed whatever the filter:
         // their top-level windows are often untitled or empty, and they are exactly what an agent must not miss.
@@ -357,6 +365,12 @@ internal static partial class UiTools
                 anyFullScreen = true;
             }
 
+            if (scaledDisplay && w.Visible && !w.Minimized && w.Rect.Width > 1 && ScaledByWindows(w.Hwnd))
+            {
+                state = (state + " scaled").TrimStart();
+                anyScaled = true;
+            }
+
             if (w.Visible && !w.Minimized && !w.Disabled && !w.Hung && !popup && (w.Title.Length > 0 || untitled) && w.Rect.Width > 1
                 && w.Class is not ("Progman" or "WorkerW") && !Cloaked(w.Hwnd) // the desktop is behind everything by nature; a cloaked window is not on the screen
                 && CoveredBy(w, 3, [w.Hwnd, .. OwnedBy(windows, w.Hwnd).Select(x => x.Hwnd)]).share >= 0.5)
@@ -369,6 +383,14 @@ internal static partial class UiTools
             Row("0x" + ((long)w.Hwnd).ToString("X"), w.Pid, process, pos, state, w.Class, Format.Clip(w.Title.Length > 0 ? w.Title : $"[{w.Class}]", 90));
         }
 
+        // Above 100% a program's own numbers (its code, settings, log) are smaller than the screen's: said first,
+        // so the positions below are not taken for those.
+        if (scaledDisplay)
+        {
+            var scales = displays.Count == 1 ? $"display scale {displays[0].ScalePercent}%" : "display scale " + string.Join(", ", displays.Select(d => $"{d.Number}: {d.ScalePercent}%"));
+            ctx.Out.WriteLine($"{scales}. POSITION is in pixels of the screen, as `click @x,y` takes them; the sizes a program uses itself (in its code, settings or log) are usually smaller by that scale.");
+        }
+
         ctx.Out.Write(t.Count > 0 ? t.ToString() : "no matching windows\n");
         if (prompts.Count > 0) ctx.Out.WriteLine("SYSTEM PROMPT = a dialog of Windows itself (see its title) is waiting for the person at this PC; whatever caused it waits until they answer. " + SystemPrompts.Effect);
         if (anySuspended) ctx.Out.WriteLine("SUSPENDED = every thread of that process is suspended (agentprobe's `freeze`, or a debugger): its windows take no input and answer nothing. Windows does not mark them NOT RESPONDING.");
@@ -377,6 +399,8 @@ internal static partial class UiTools
         if (anyFullScreen)
             ctx.Out.WriteLine("fullscreen = that window covers its whole display without a title bar (a game, a video, a kiosk app; :N is the display); exclusive = Windows reports a Direct3D app in exclusive full screen. Such a window can bypass the desktop composer: a `screenshot` (a GDI copy of the screen) may show it black or stale.");
         if (anyNoCapture) ctx.Out.WriteLine("no-capture = that window keeps itself out of screen captures: the person at the PC sees it, a `screenshot` shows black or what is behind it there. `ui` still reads its controls.");
+        if (anyScaled)
+            ctx.Out.WriteLine("scaled = Windows enlarges that window as a picture: its program draws it for another scale than its display has (it is not DPI aware, or only of the scale it started with). It looks blurry, and its program's own coordinates differ from POSITION by that ratio.");
         if (SystemPrompts.SecureDesktopShowing())
             ctx.Out.WriteLine("The secure desktop is showing (a UAC prompt, the lock screen or Ctrl+Alt+Del): the windows above cannot be seen or clicked until the person there answers.");
         return Task.FromResult(0);
@@ -1351,10 +1375,12 @@ internal static partial class UiTools
 
     /// <summary>
     /// One finger: down at the first point, along the others, up at the last; <paramref name="duration"/> is the
-    /// time between down and up. Everything happens on the calling thread, which Windows ties the contact to.
-    /// Null when the whole gesture was accepted, else why Windows refused it. The finger is always lifted again.
+    /// time it takes along the path (for a single point, the time between down and up). Everything happens on the
+    /// calling thread, which Windows ties the contact to. Null when the whole gesture was accepted, else why Windows
+    /// refused it. The finger is always lifted again.
     /// </summary>
-    internal static string? TouchGesture(IReadOnlyList<(int x, int y)> path, TimeSpan duration, CancellationToken ct)
+    /// <param name="stillFirst">How long the finger stays down at the first point before it moves.</param>
+    internal static string? TouchGesture(IReadOnlyList<(int x, int y)> path, TimeSpan duration, CancellationToken ct, TimeSpan stillFirst = default)
     {
         static string Refused(string step)
         {
@@ -1385,9 +1411,19 @@ internal static partial class UiTools
         string? failure = null;
         try
         {
-            // A contact that is not updated for a while is dropped by Windows, so it is refreshed every few ms.
+            // A contact that is not updated for a while is dropped by Windows, so it is refreshed every few ms,
+            // also while the finger stays where it went down.
+            var total = System.Diagnostics.Stopwatch.StartNew();
+            while (total.Elapsed < stillFirst && !ct.IsCancellationRequested)
+            {
+                Thread.Sleep(16);
+                if (TouchFrame(x, y, TouchMove)) continue;
+                failure = Refused("touch hold");
+                break;
+            }
+
             var sw = System.Diagnostics.Stopwatch.StartNew();
-            while (sw.Elapsed < duration && !ct.IsCancellationRequested)
+            while (failure == null && sw.Elapsed < duration && !ct.IsCancellationRequested)
             {
                 Thread.Sleep(16);
                 if (path.Count > 1)
@@ -1410,7 +1446,7 @@ internal static partial class UiTools
 
             if (failure == null && ct.IsCancellationRequested)
             {
-                failure = $"cancelled after {(int)sw.ElapsedMilliseconds} ms of {(int)duration.TotalMilliseconds}; the finger was lifted at {liftX},{liftY}.";
+                failure = $"cancelled after {(int)total.ElapsedMilliseconds} ms of {(int)(stillFirst + duration).TotalMilliseconds}; the finger was lifted at {liftX},{liftY}.";
             }
             else if (failure == null && path.Count > 1)
             {
@@ -1459,6 +1495,12 @@ internal static partial class UiTools
             path.Add((x, y));
         }
 
+        // Each gesture takes its own times; one given to another would be ignored without a word (`touch` as a whole
+        // takes them all, so the command line check lets them through).
+        var times = verb switch { "tap" => new[] { "hold" }, "hold" => ["for", "hold"], "drag" => ["duration", "hold"], _ => [] };
+        if (new[] { "hold", "for", "duration" }.FirstOrDefault(o => a.Has(o) && !times.Contains(o)) is { } notHere)
+            return ctx.Fail($"touch {verb}: --{notHere} is not one of its options ({(times.Length == 0 ? "a double tap has the timing of a finger and takes none" : "it takes " + string.Join(" and ", times.Select(o => "--" + o)))}); nothing was done. `help touch` says which gesture takes which.");
+
         var duration = verb switch
         {
             "hold" => a.GetDuration("for") ?? a.GetDuration("hold") ?? TimeSpan.FromMilliseconds(1200),
@@ -1466,13 +1508,15 @@ internal static partial class UiTools
             _ => a.GetDuration("hold") ?? TimeSpan.FromMilliseconds(60),
         };
         duration = TimeSpan.FromMilliseconds(Math.Clamp(duration.TotalMilliseconds, 20, 60_000));
+        var stillFirst = verb == "drag" && a.GetDuration("hold") is { } still ? TimeSpan.FromMilliseconds(Math.Clamp(still.TotalMilliseconds, 0, 60_000)) : TimeSpan.Zero;
+        var held = stillFirst > TimeSpan.Zero ? $" after holding still there for {Format.Duration(stillFirst)}" : "";
 
         if (!TargetOk(ctx, "touch", a, path[0].x, path[0].y)) return 2;
         if (path.Count > 1 && IsOwnWindow(RootAt(path[^1].x, path[^1].y))) return ctx.Fail($"touch: {path[^1].x},{path[^1].y}, where the drag would end, is on agentprobe's own window on the target; nothing was done.");
         var onWhat = Describe(RootAt(path[0].x, path[0].y));
         var blocked = DisabledWindowAt(path[0].x, path[0].y);
         var watch = await WatchAsync(a.Flag("no-watch"), RootAt(path[0].x, path[0].y));
-        var failure = await Task.Run(() => verb == "dtap" ? TouchTaps(path[0].x, path[0].y, 2, ctx.Ct) : TouchGesture(path, duration, ctx.Ct), ctx.Ct);
+        var failure = await Task.Run(() => verb == "dtap" ? TouchTaps(path[0].x, path[0].y, 2, ctx.Ct) : TouchGesture(path, duration, ctx.Ct, stillFirst), ctx.Ct);
         if (failure != null)
         {
             UiaTools.Drop(watch);
@@ -1483,14 +1527,14 @@ internal static partial class UiTools
         var where = $"{path[0].x},{path[0].y}";
         ctx.Runtime.Audit.Write(verb switch
         {
-            "drag" => $"touch drag {where} -> {path[1].x},{path[1].y}",
+            "drag" => $"touch drag {where} -> {path[1].x},{path[1].y}{(stillFirst > TimeSpan.Zero ? $" (held still {Format.Duration(stillFirst)} first)" : "")}",
             "hold" => $"touch press and hold at {where}",
             "dtap" => $"touch double tap at {where}",
             _ => $"touch tap at {where}",
         });
         ctx.Out.WriteLine(verb switch
         {
-            "drag" => $"dragged by touch from screen {where} to {path[1].x},{path[1].y} in {Format.Duration(duration)}, starting on {onWhat}",
+            "drag" => $"dragged by touch from screen {where} to {path[1].x},{path[1].y} in {Format.Duration(duration)}{held}, starting on {onWhat}",
             "hold" => $"pressed and held by touch at screen {where} for {Format.Duration(duration)} on {onWhat}",
             "dtap" => $"tapped twice by touch at screen {where} on {onWhat}",
             _ => $"tapped by touch at screen {where} on {onWhat}",

@@ -195,12 +195,17 @@ leaves the look out (a quick series of keys).
 `ui click` uses the control's own action where there is one and the mouse otherwise; a button that can only be
 toggled (a WPF ToggleButton) and a radio button are clicked with the mouse, because their own action would set them
 without running the app's click handler or command (a setting that looks chosen and is not saved), and `--mouse`
-forces the mouse for any control. `ui set` reads the value back: it fails when
+forces the mouse for any control. What needs the mouse or a finger and is scrolled out of sight (an item above the
+top of a drop-down list) is scrolled into view first, by the control or its list item where they offer that, else by
+paging its list, and the answer says so ("it was scrolled into view first"). `ui set` reads the value back: it fails when
 the control kept its old value, and for a combo box it writes into the edit field inside.
 
 Fall back to `screenshot` then `click <x> <y>` (coordinates of that image; `--hover` only moves the pointer, for
 tooltips and hover states). The `@x,y` that `ui --pos` prints are SCREEN coordinates, not screenshot pixels: pass
 them as `click @x,y`, never as two plain numbers after a scaled screenshot (a point outside the desktop is refused).
+Positions and sizes from `windows` and `ui` are screen pixels too. When a display is not at 100%, `windows` says the
+scale in its first line: an app's own sizes (its code, settings or log) are then usually smaller by that scale, and a
+window marked `scaled` is one that Windows enlarges as a picture because its program does not scale itself.
 `type <text>` types literally, apart from `--no-watch` (`type -- <text>` types even that; use `key enter` /
 `key tab` for those keys). A word by which other commands pick a window (`--window`, `--pid`) is refused before
 anything is typed: `type` goes to the window in front. `key ctrl+s` presses keys; `focus <title>` brings the
@@ -213,7 +218,9 @@ input, and with `--window <title>` refuse when another window is in front (`--ra
 first; `focus <title>` does the same on its own). `ui rclick`, `ui dblclick` and `ui tap` check this by themselves.
 No input tool acts on agentprobe's own window: a click, touch, drag or scroll at a point on it is refused, and so are
 `type` and `key` while it is the foreground window. The answer says so; `focus` the app and repeat. A bug that only
-shows with a finger needs `touch`, not `click`: the mouse does not reproduce it. `windows --hwnd <title>` gives a
+shows with a finger needs `touch`, not `click`: the mouse does not reproduce it. Many touch apps start to drag an
+item (reorder a list, tear off a tab) only after the finger rests a moment, and scroll when it moves at once:
+`touch drag x1 y1 x2 y2 --hold 600ms` rests that long before it moves. `windows --hwnd <title>` gives a
 window's handle for a script that needs one.
 
 A window that `windows` marks `disabled` takes no mouse or keyboard input: a dialog that belongs to it is open

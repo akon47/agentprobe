@@ -81,7 +81,10 @@ internal static unsafe partial class UiaTools
               controls (a tab and the page it shows have the same name: the tab is the first). --nth works
               with every action.
               An action that needs the mouse or touch (rclick, dblclick, tap, dtap, and click on a control without an
-              action of its own) is not done when another window covers the control: the answer names it.
+              action of its own) is not done when another window covers the control: the answer names it. A
+              control it needs that is scrolled out of sight (in a list, a drop-down) is scrolled into view first,
+              by the control or its list item where they offer that, else by paging its list (put back when that
+              does not find it), and the answer says so.
             """, UiAsync) { Quiet = true },
     ];
 
@@ -91,6 +94,7 @@ internal static unsafe partial class UiaTools
     private static readonly Guid IidValue = new("A94CD8B1-0844-4CD6-9D2D-640537AB39E9");
     private static readonly Guid IidSelectionItem = new("A8EFA66A-0FDA-421A-9194-38021F3578EA");
     private static readonly Guid IidToggle = new("94CF8058-9B8D-4AB9-8BFD-4CD0A33C8C70");
+    private static readonly Guid IidScrollItem = new("B488300F-D015-4F19-9C29-BB595E3645EF");
 
     private static readonly string[] TypeNames =
     [
@@ -867,8 +871,149 @@ internal static unsafe partial class UiaTools
         }
 
         if (watchWith != 0) watching = Before(watchWith, hwnd);
-        (code, text) = Do(ctx, verb, positionals, node, hwnd, title);
-        return (code, text, node, several);
+        _scrolledInto = null;
+        (code, text) = Do(ctx, verb, positionals, node, nodes, hwnd, title);
+        return (code, text, _scrolledInto ?? node, several);
+    }
+
+    /// <summary>The nearest container a control lies in that can scroll (a list, a drop-down, a document), or null.</summary>
+    private static Node? Scroller(List<Node> nodes, Node n)
+    {
+        var depth = n.Depth;
+        for (var i = nodes.IndexOf(n) - 1; i >= 0 && depth > 0; i--)
+        {
+            if (nodes[i].Depth >= depth) continue;
+            depth = nodes[i].Depth;
+            if (StateProperty(nodes[i].Element, 30058) == 1 || StateProperty(nodes[i].Element, 30057) == 1) return nodes[i]; // Scroll.VerticallyScrollable, HorizontallyScrollable
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// The mouse or a finger cannot get to a control as it is: it is off-screen or has no size, its centre lies off
+    /// the desktop, or outside what the nearest container that scrolls (a list, a drop-down) shows of it.
+    /// </summary>
+    private static bool OutOfSight(List<Node> nodes, Node n, Node? scroller = null)
+    {
+        if (n.Offscreen || n.Rect.Width <= 0 || n.Rect.Height <= 0) return true;
+        var (x, y) = ((n.Rect.Left + n.Rect.Right) / 2, (n.Rect.Top + n.Rect.Bottom) / 2);
+        var (vx, vy, vw, vh) = (Win32.GetSystemMetrics(76), Win32.GetSystemMetrics(77), Win32.GetSystemMetrics(78), Win32.GetSystemMetrics(79));
+        if (x < vx || y < vy || x >= vx + vw || y >= vy + vh) return true;
+        var a = scroller ?? Scroller(nodes, n);
+        return a != null && a.Rect.Width > 0 && (x < a.Rect.Left || x >= a.Rect.Right || y < a.Rect.Top || y >= a.Rect.Bottom);
+    }
+
+    private static readonly Guid IidScroll = new("88F4D42A-E881-459D-A77C-73BBBB7E02DC");
+
+    /// <summary>
+    /// Scrolls a control into view. First the way UI Automation offers for that (ScrollItem), by the control itself or
+    /// by the item it lies in (a check box or a button in a list item). A list that does not offer it (a Win32 list
+    /// box) is scrolled itself, a page at a time, toward the control: the way follows from where the control lies, or
+    /// else from its place among the items that are in sight. A list that never brings it into sight is put back where
+    /// it was. The control as it is afterwards, or null and why not.
+    /// </summary>
+    private static (Node? moved, string? why) IntoView(ToolContext ctx, List<Node> nodes, Node node, string label)
+    {
+        static bool Same(Node a, Node b) => a.Offscreen == b.Offscreen && a.Rect.Left == b.Rect.Left && a.Rect.Top == b.Rect.Top && a.Rect.Right == b.Rect.Right && a.Rect.Bottom == b.Rect.Bottom;
+
+        // The control's place, read until it stops changing: a list lays itself out again after a scroll.
+        Node Settled(int pause = 50)
+        {
+            Thread.Sleep(pause + 10);
+            var now = Describe(node.Element, node.Depth);
+            for (var i = 0; i < 10; i++)
+            {
+                Thread.Sleep(pause);
+                var next = Describe(node.Element, node.Depth);
+                if (Same(next, now)) break;
+                now = next;
+            }
+
+            return now;
+        }
+
+        var holders = new List<Node> { node };
+        var depth = node.Depth;
+        for (var i = nodes.IndexOf(node) - 1; i >= 0 && depth > 0 && holders.Count < 4; i--)
+        {
+            if (nodes[i].Depth >= depth) continue;
+            depth = nodes[i].Depth;
+            if (nodes[i].Type == 50032) break; // its window: there is nothing above to scroll
+            holders.Add(nodes[i]);
+        }
+
+        foreach (var holder in holders)
+        {
+            var scrollItem = Pattern(holder.Element, 10017, IidScrollItem);
+            if (scrollItem == 0) continue;
+            ctx.Runtime.Audit.Write($"ui scroll {label} into view");
+            var hr = ((delegate* unmanaged[Stdcall]<nint, int>)(*(void***)scrollItem)[3])(scrollItem); // ScrollIntoView
+            Release(scrollItem);
+            if (hr < 0) return (null, $" Scrolling it into view was refused (0x{hr:X8}).");
+            var now = Settled();
+            return Same(now, node) ? (null, " Scrolling it into view did not move it.") : (now, null);
+        }
+
+        // No item offers it: the list it lies in, scrolled by its own Scroll pattern.
+        if (Scroller(nodes, node) is not { } box) return (null, " Neither it nor the item it lies in offers to be scrolled into view (UI Automation's ScrollItem), and nothing around it scrolls.");
+        var scroll = Pattern(box.Element, 10004, IidScroll);
+        if (scroll == 0) return (null, " Neither it nor the item it lies in offers to be scrolled into view, and the list around it cannot be scrolled from outside.");
+        try
+        {
+            var vertical = StateProperty(box.Element, 30058) == 1;
+            var percent = vertical ? 30055 : 30053; // Scroll.VerticalScrollPercent, HorizontalScrollPercent
+            // Where it is now, to put it back; -1 leaves a direction that does not scroll alone.
+            var h0 = StateProperty(box.Element, 30057) == 1 ? NumberProperty(box.Element, 30053) ?? -1 : -1;
+            var v0 = vertical ? NumberProperty(box.Element, 30055) ?? -1 : -1;
+
+            // Which way: from where the control lies when it has a place, else from its item's place among the
+            // list's items next to the first one that is in sight.
+            var way = 0;
+            var (x, y) = ((node.Rect.Left + node.Rect.Right) / 2, (node.Rect.Top + node.Rect.Bottom) / 2);
+            if (node.Rect.Width > 0 && node.Rect.Height > 0)
+                way = vertical ? (y < box.Rect.Top ? -1 : y >= box.Rect.Bottom ? 1 : 0) : (x < box.Rect.Left ? -1 : x >= box.Rect.Right ? 1 : 0);
+            if (way == 0)
+            {
+                // The list's own items only: its scroll bar is a child of it too, and always in sight.
+                var children = new List<Node>();
+                for (var i = nodes.IndexOf(box) + 1; i < nodes.Count && nodes[i].Depth > box.Depth; i++)
+                    if (nodes[i].Depth == box.Depth + 1) children.Add(nodes[i]);
+                var item = children.LastOrDefault(n => nodes.IndexOf(n) <= nodes.IndexOf(node));
+                var items = item == null ? [] : children.Where(n => n.Type == item.Type).ToList();
+                var mine = item == null ? -1 : items.IndexOf(item);
+                var firstSeen = items.FindIndex(n => !OutOfSight(nodes, n, box));
+                if (mine >= 0 && firstSeen >= 0) way = mine < firstSeen ? -1 : 1;
+            }
+
+            ctx.Runtime.Audit.Write($"ui scroll the list to {label}");
+            var spent = System.Diagnostics.Stopwatch.StartNew();
+            foreach (var direction in way != 0 ? [way, -way] : new[] { 1, -1 })
+            {
+                var last = node;
+                for (var step = 0; step < 200 && spent.Elapsed < TimeSpan.FromSeconds(8); step++)
+                {
+                    var before = NumberProperty(box.Element, percent);
+                    var amount = direction < 0 ? 0 : 3; // ScrollAmount_LargeDecrement, ScrollAmount_LargeIncrement
+                    var hr = vertical
+                        ? ((delegate* unmanaged[Stdcall]<nint, int, int, int>)(*(void***)scroll)[3])(scroll, 2, amount) // Scroll(NoAmount, amount)
+                        : ((delegate* unmanaged[Stdcall]<nint, int, int, int>)(*(void***)scroll)[3])(scroll, amount, 2);
+                    if (hr < 0) break;
+                    var now = Settled(20);
+                    if (!OutOfSight(nodes, now, box)) return (now, null);
+                    var after = NumberProperty(box.Element, percent);
+                    if (before != null ? after == before : Same(now, last)) break; // at the end: it moves no further
+                    last = now;
+                }
+            }
+
+            ((delegate* unmanaged[Stdcall]<nint, double, double, int>)(*(void***)scroll)[4])(scroll, h0, v0); // SetScrollPercent: back where it was (-1 = leave)
+            return (null, " Scrolling its list through did not bring it into sight; the list was put back where it was.");
+        }
+        finally
+        {
+            Release(scroll);
+        }
     }
 
     /// <summary>
@@ -880,12 +1025,35 @@ internal static unsafe partial class UiaTools
             ? $"ui {verb}: {label} is at {x},{y}, but {wrong}"
             : null;
 
-    private static (int, string) Do(ToolContext ctx, string verb, List<string> positionals, Node node, nint hwnd, string title)
+    [ThreadStatic]
+    private static Node? _scrolledInto; // the control as it was after the last action scrolled it into view
+
+    private static (int, string) Do(ToolContext ctx, string verb, List<string> positionals, Node node, List<Node> nodes, nint hwnd, string title)
     {
         // A control without a name or id is told by where it is: "Edit:1" alone would not show which one was taken.
         var label = Nameless(node) && node.Rect.Width > 0
             ? $"{TypeName(node.Type)} at @{(node.Rect.Left + node.Rect.Right) / 2},{(node.Rect.Top + node.Rect.Bottom) / 2}"
             : $"{TypeName(node.Type)} \"{Format.Clip(node.Name.Length > 0 ? node.Name : node.Id, 50)}\"";
+
+        // What needs the mouse or a finger needs the control on the screen: one scrolled out of sight (in a list, a
+        // drop-down) is scrolled into view first, as a person would, and the answer says so. When that is not
+        // possible the action is refused as before, and the answer says what was tried.
+        var seen = "";
+        var triedToScroll = "";
+        void BringIntoView()
+        {
+            if (!OutOfSight(nodes, node)) return;
+            var was = node.Offscreen || node.Rect.Width <= 0 ? "off-screen" : $"at {(node.Rect.Left + node.Rect.Right) / 2},{(node.Rect.Top + node.Rect.Bottom) / 2}";
+            var (moved, why) = IntoView(ctx, nodes, node, label);
+            if (moved != null)
+            {
+                node = moved;
+                _scrolledInto = moved;
+                if (!OutOfSight(nodes, moved)) seen = $"; it was scrolled into view first (it was {was})";
+                else triedToScroll = " Scrolling it into view moved it, but not into sight.";
+            }
+            else triedToScroll = why ?? "";
+        }
 
         switch (verb)
         {
@@ -895,14 +1063,15 @@ internal static unsafe partial class UiaTools
             case "tap" or "dtap":
             {
                 // Touch has no action of its own in UI Automation either: a finger does it, at the control's centre.
-                if (node.Offscreen || node.Rect.Width <= 0) return (1, $"ui {verb}: {label} is not visible on screen.");
+                BringIntoView();
+                if (node.Offscreen || node.Rect.Width <= 0) return (1, $"ui {verb}: {label} is not visible on screen.{triedToScroll}");
                 var x = (node.Rect.Left + node.Rect.Right) / 2;
                 var y = (node.Rect.Top + node.Rect.Bottom) / 2;
-                if (Covered(verb, label, x, y, hwnd, title) is { } covered) return (1, covered);
+                if (Covered(verb, label, x, y, hwnd, title) is { } covered) return (1, covered + triedToScroll);
                 var blocked = UiTools.DisabledWindowAt(x, y);
                 ctx.Runtime.Audit.Write($"ui {verb} {label} at {x},{y}");
                 if (UiTools.TouchTaps(x, y, verb == "dtap" ? 2 : 1, ctx.Ct) is { } failure) return (1, $"ui {verb}: {label} at {x},{y}: {failure}");
-                return (0, $"{(verb == "dtap" ? "tapped twice" : "tapped")} {label} by touch at {x},{y}" + (blocked != null ? "\n" + blocked.Replace("The click did nothing there", "The touch did nothing there") : ""));
+                return (0, $"{(verb == "dtap" ? "tapped twice" : "tapped")} {label} by touch at {x},{y}{seen}" + (blocked != null ? "\n" + blocked.Replace("The click did nothing there", "The touch did nothing there") : ""));
             }
 
             case "set":
@@ -945,10 +1114,11 @@ internal static unsafe partial class UiaTools
             case "rclick" or "dblclick":
             {
                 // These have no action of their own in UI Automation: the mouse does them, at the control's centre.
-                if (node.Offscreen || node.Rect.Width <= 0) return (1, $"ui {verb}: {label} is not visible on screen.");
+                BringIntoView();
+                if (node.Offscreen || node.Rect.Width <= 0) return (1, $"ui {verb}: {label} is not visible on screen.{triedToScroll}");
                 var x = (node.Rect.Left + node.Rect.Right) / 2;
                 var y = (node.Rect.Top + node.Rect.Bottom) / 2;
-                if (Covered(verb, label, x, y, hwnd, title) is { } covered) return (1, covered);
+                if (Covered(verb, label, x, y, hwnd, title) is { } covered) return (1, covered + triedToScroll);
                 ctx.Runtime.Audit.Write($"ui {verb} {label} at {x},{y}");
                 var blocked = UiTools.DisabledWindowAt(x, y); // these two go through the mouse, which a disabled window ignores
                 UiTools.Mouse(x, y, 0x0001);
@@ -961,7 +1131,7 @@ internal static unsafe partial class UiaTools
                     Thread.Sleep(60);
                 }
 
-                return (0, $"{(verb == "rclick" ? "right-clicked" : "double-clicked")} {label} at {x},{y}" + (blocked != null ? "\n" + blocked : ""));
+                return (0, $"{(verb == "rclick" ? "right-clicked" : "double-clicked")} {label} at {x},{y}{seen}" + (blocked != null ? "\n" + blocked : ""));
             }
 
             default:
@@ -1057,10 +1227,11 @@ internal static unsafe partial class UiaTools
                     refused = $" (its own action answered 0x{hr:X8} first, and may have had an effect)";
                 }
 
+                BringIntoView();
                 var x = (node.Rect.Left + node.Rect.Right) / 2;
                 var y = (node.Rect.Top + node.Rect.Bottom) / 2;
-                var unreachable = node.Offscreen || node.Rect.Width <= 0 ? $"ui click: {label} is not visible on screen, and the mouse is the only way here ({why}){refused}."
-                    : Covered(verb, label, x, y, hwnd, title) is { } covered ? covered + refused
+                var unreachable = node.Offscreen || node.Rect.Width <= 0 ? $"ui click: {label} is not visible on screen, and the mouse is the only way here ({why}){refused}.{triedToScroll}"
+                    : Covered(verb, label, x, y, hwnd, title) is { } covered ? covered + refused + triedToScroll
                     : null;
                 if (unreachable != null)
                 {
@@ -1079,7 +1250,7 @@ internal static unsafe partial class UiaTools
                 Thread.Sleep(40);
                 UiTools.Mouse(x, y, 0x0002);
                 UiTools.Mouse(x, y, 0x0004);
-                return (0, $"clicked {label} at {x},{y} with the mouse ({why}){refused}" + (blocked != null ? "\n" + blocked : ""));
+                return (0, $"clicked {label} at {x},{y} with the mouse ({why}){refused}{seen}" + (blocked != null ? "\n" + blocked : ""));
             }
         }
     }
