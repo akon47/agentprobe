@@ -29,6 +29,51 @@ internal static class DumpTool
             """, DumpAsync),
     ];
 
+    /// <summary>Writes a dump of a process into a file; false with the reason when that did not work (no file is left then).</summary>
+    internal static bool Write(int pid, string file, bool full, out string? problem)
+    {
+        problem = null;
+        var h = Win32.OpenProcess(Win32.PROCESS_QUERY_INFORMATION | Win32.PROCESS_VM_READ | Win32.PROCESS_DUP_HANDLE, false, pid);
+        if (h == 0)
+        {
+            problem = $"the process could not be opened (0x{System.Runtime.InteropServices.Marshal.GetLastPInvokeError():X})";
+            return false;
+        }
+
+        try
+        {
+            bool ok;
+            int error;
+            using (var fs = new FileStream(file, FileMode.Create, FileAccess.ReadWrite, FileShare.None))
+            {
+                lock (InspectTools.DbgHelpLock) // dbghelp is single-threaded; `stacks` uses it too
+                {
+                    ok = Win32.MiniDumpWriteDump(h, pid, fs.SafeFileHandle.DangerousGetHandle(), full ? FullDump : SmallDump, 0, 0, 0);
+                    error = System.Runtime.InteropServices.Marshal.GetLastPInvokeError();
+                }
+            }
+
+            if (ok) return true;
+            File.Delete(file);
+            problem = $"MiniDumpWriteDump failed (0x{error:X8})";
+            return false;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            problem = ex.Message;
+            return false;
+        }
+        finally
+        {
+            Win32.CloseHandle(h);
+        }
+    }
+
+    // small: DataSegs | HandleData | UnloadedModules | ProcessThreadData | ThreadInfo
+    // full:  FullMemory | HandleData | UnloadedModules | FullMemoryInfo | ThreadInfo
+    private const uint SmallDump = 0x1u | 0x4 | 0x20 | 0x100 | 0x1000;
+    private const uint FullDump = 0x2u | 0x4 | 0x20 | 0x800 | 0x1000;
+
     private static async Task<int> DumpAsync(ToolContext ctx, string[] args)
     {
         var a = ArgParser.Parse(args, "full", "keep-remote");
@@ -49,9 +94,7 @@ internal static class DumpTool
             : Path.Combine(Path.GetTempPath(), $"{AppInfo.Name}-{Guid.NewGuid():N}.dmp");
         try
         {
-            // small: DataSegs | HandleData | UnloadedModules | ProcessThreadData | ThreadInfo
-            // full:  FullMemory | HandleData | UnloadedModules | FullMemoryInfo | ThreadInfo
-            var type = full ? 0x2u | 0x4 | 0x20 | 0x800 | 0x1000 : 0x1u | 0x4 | 0x20 | 0x100 | 0x1000;
+            var type = full ? FullDump : SmallDump;
             bool ok;
             int error;
             try

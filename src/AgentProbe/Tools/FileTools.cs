@@ -19,7 +19,9 @@ internal static partial class FileTools
         new("push", "Files", "Copy a file or folder from the developer PC to the target",
             """
             push <local-path> [remote-path]
-              A folder is sent zipped and unpacked. A relative remote path lands in the session workspace
+              A folder is sent zipped and unpacked. When it is there already, only the files whose content differs are
+              sent (compared by SHA-256), so pushing a build again after a small change is quick; files that are only
+              on the target are left alone, and their number is said. A relative remote path lands in the session workspace
               (the default folder of `exec`), which is deleted when the session ends.
               A file goes INTO remote-path, under its own name, when remote-path is an existing folder, ends
               in \, or has no extension while the file has one (push .\pub\Probe.exe probe -> probe\Probe.exe);
@@ -59,6 +61,7 @@ internal static partial class FileTools
         new("stat", "Files", "Facts about a file: version, x86/x64, .NET or native, SHA-256, blocked-from-internet flag",
             """
             stat <file> [more files...] [--strings REGEX [--min 5] [--max 40]]
+            stat <folder> --hashes      the SHA-256 of every file in it (what `push` compares)
               For a shortcut (.lnk) also what it starts: the target, its arguments and the "Start in" folder
               (`start --lnk <shortcut>` starts exactly that).
               --strings  the text inside the file that matches: runs of ASCII/UTF-8 and of UTF-16 text, and for a
@@ -471,8 +474,19 @@ internal static partial class FileTools
 
     private static Task<int> StatAsync(ToolContext ctx, string[] args)
     {
-        var a = ArgParser.Parse(args);
+        var a = ArgParser.Parse(args, "hashes");
         if (a.Positionals.Count == 0) return Task.FromResult(ctx.Fail("stat: which file?"));
+        if (a.Flag("hashes"))
+        {
+            var folder = ctx.Runtime.ResolvePath(a.Positionals[0]);
+            if (!Directory.Exists(folder)) return Task.FromResult(ctx.Fail($"stat --hashes: {folder} is not a folder on the target."));
+            var hashes = FolderHashes.Of(folder, ctx.Ct);
+            ctx.Out.WriteLine(FolderHashes.Header);
+            foreach (var (file, hash) in hashes) ctx.Out.WriteLine($"{hash} {file}");
+            ctx.Out.WriteLine("end"); // a list that was cut short is not taken for the whole one
+            return Task.FromResult(0);
+        }
+
         System.Text.RegularExpressions.Regex? strings = null;
         if (a.Get("strings") is { } pattern)
         {

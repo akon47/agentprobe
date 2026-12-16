@@ -18,6 +18,11 @@ internal static partial class InspectTools
         new("stacks", "Processes", "Call stacks of a live process, identical stacks grouped (where is it stuck / busy)",
             """
             stacks <pid|name> [--tid N] [--frames 14] [--top 12] [--native] [--symbols DIR-ON-THE-DEVELOPER-PC]
+            stacks <pid|name> --sample 10s [--tid N] [--top 15] [--native]
+              --sample: where its processor time goes, by function, from many looks at the threads that run: the
+              function itself (SELF) and with what it called (WITHIN), the program's own functions behind a hot
+              library call, and the stack seen most. .NET Core 3 and later: sampled by the runtime itself, about every
+              millisecond, .NET methods only (--native looks at the native stacks instead). No administrator rights.
               Suspends each thread for an instant, walks its stack and resumes it; the process keeps running.
               Threads with the same stack are printed once. The thread that owns the windows is marked "UI thread".
               Function names come from PDB files when they sit next to the module (or _NT_SYMBOL_PATH is set on the
@@ -74,8 +79,15 @@ internal static partial class InspectTools
         if (process == 0) return Task.FromResult(ctx.Fail(ProcessTools.WhyNotOpen("stacks", p.Name, p.Pid)));
         try
         {
-            if (ProcessDetails.Architecture(process) is "x86" or "arm")
-                return Task.FromResult(ctx.Fail($"stacks: {p.Name} is a 32-bit process, which this command cannot walk yet. Use `threads {p.Pid}` and `dump {p.Pid}`."));
+            var arch = ProcessDetails.Architecture(process);
+            if (arch == "arm") return Task.FromResult(ctx.Fail($"stacks: {p.Name} is a 32-bit ARM process, which this command cannot walk. Use `threads {p.Pid}` and `dump {p.Pid}`."));
+            var wow = arch == "x86";
+
+            if (a.GetDuration("sample") is { } sample)
+            {
+                if (ownModules != null) return Task.FromResult(ctx.Fail("stacks: --sample does not take --symbols."));
+                return Task.FromResult(Sample(ctx, p, process, sample, a.Has("tid") ? a.GetInt("tid", 0) : 0, Math.Clamp(a.GetInt("top", 15), 3, 60), a.Flag("native"), wow));
+            }
 
             var modules = ProcessDetails.Modules(process).OrderBy(m => (long)m.baseAddr).ToList();
             var maxFrames = Math.Clamp(a.GetInt("frames", 14), 3, 60);
@@ -94,11 +106,13 @@ internal static partial class InspectTools
             var dotnet = modules.Any(m => Path.GetFileName(m.path) is var f && (f.Equals("coreclr.dll", StringComparison.OrdinalIgnoreCase) || f.Equals("clr.dll", StringComparison.OrdinalIgnoreCase)));
             ManagedThreads? managed = null;
             string? managedProblem = null;
-            if (dotnet && !a.Flag("native")) ManagedThreads.Warm(p.Pid); // loads what reading needs, before the process is paused
+            var readNet = dotnet && !a.Flag("native") && !wow; // a 64-bit program cannot read the runtime of a 32-bit one
+            if (dotnet && wow && !a.Flag("native")) managedProblem = "a 32-bit runtime: only a 32-bit tool can read it, such as a 32-bit dotnet-dump on a full dump";
+            if (readNet) ManagedThreads.Warm(p.Pid); // loads what reading needs, before the process is paused
             var pause = System.Diagnostics.Stopwatch.StartNew();
             var paused = false;
-            var suspender = dotnet && !a.Flag("native") ? Win32.OpenProcess(PROCESS_SUSPEND_RESUME, false, p.Pid) : 0;
-            if (dotnet && !a.Flag("native"))
+            var suspender = readNet ? Win32.OpenProcess(PROCESS_SUSPEND_RESUME, false, p.Pid) : 0;
+            if (readNet)
             {
                 if (suspender != 0 && NtSuspendProcess(suspender) >= 0) paused = true;
                 else managedProblem = "the process could not be paused to read them";
@@ -113,8 +127,7 @@ internal static partial class InspectTools
                 if (paused) managed = ManagedThreads.Read(p.Pid, maxFrames, TimeSpan.FromSeconds(5), out managedProblem);
                 lock (DbgHelpLock)
                 {
-                    SymSetOptions(0x2 | 0x4 | 0x200 | 0x80000); // UNDNAME | DEFERRED_LOADS | FAIL_CRITICAL_ERRORS | NO_PROMPTS
-                    if (!SymInitializeW(process, 0, 1)) return Task.FromResult(ctx.Fail($"stacks: could not read the module list of {p.Name} (0x{Marshal.GetLastPInvokeError():X})."));
+                    if (!OpenSymbols(process, modules, wow)) return Task.FromResult(ctx.Fail($"stacks: could not read the module list of {p.Name} (0x{Marshal.GetLastPInvokeError():X})."));
                     try
                     {
                         var dbghelp = NativeLibrary.Load("dbghelp.dll");
@@ -123,13 +136,13 @@ internal static partial class InspectTools
                         foreach (var t in threads)
                         {
                             var candidates = new List<(ulong value, int frame)>();
-                            var frames = WalkThread(process, t.Tid, modules, maxFrames, functionTable, moduleBase, ref hasPdb, managed?.Modules, candidates, ownModules);
+                            var frames = WalkThread(process, t.Tid, modules, maxFrames, functionTable, moduleBase, ref hasPdb, managed?.Modules, wow ? null : candidates, ownModules, wow);
                             if (frames != null) stacks.Add((t, frames));
 
                             // Windows' wait chain says nothing about critical sections on some builds (26100: Windows 11
                             // 24H2, Server 2025), nor about one made without debug information. The critical section
                             // itself says who holds it; it is found among the registers its frames kept.
-                            if (frames != null && !waits.ContainsKey(t.Tid) && frames.Any(f => f.Contains("RtlEnterCriticalSection", StringComparison.Ordinal)))
+                            if (frames != null && !wow && !waits.ContainsKey(t.Tid) && frames.Any(f => f.Contains("RtlEnterCriticalSection", StringComparison.Ordinal)))
                                 waits[t.Tid] = CriticalSectionWait(process, t.Tid, candidates, (p.ThreadList ?? []).Select(x => x.Tid).ToHashSet());
                         }
                     }
@@ -178,6 +191,7 @@ internal static partial class InspectTools
             var net = managed != null ? $" {managed.Runtime}: frames without '!' are .NET methods, read from the runtime while the process was paused for {Format.Duration(pausedFor)}." :
                 dotnet && a.Flag("native") ? " .NET frames left out (--native)." :
                 dotnet ? $" .NET frames could not be read ({managedProblem}): they show as [managed/JIT code]." : "";
+            if (wow) net += " 32-bit: x86 code keeps no record of how its functions use the stack, so without a PDB a frame can be missing or wrong below the first few.";
             ctx.Out.WriteLine($"{p.Name} ({p.Pid}): {stacks.Count} threads, {rows.GroupBy(r => Key(r.frames, r.notes)).Count()} distinct stacks. {how}{net}");
             if (managed != null && managedProblem != null) ctx.Out.WriteLine($"! {managedProblem}");
 
@@ -247,7 +261,7 @@ internal static partial class InspectTools
     /// </summary>
     internal static string WhyBlocked(Target.TargetRuntime runtime, int pid, int tid)
     {
-        var output = new StringWriter();
+        var output = new StringWriter { NewLine = "\n" };
         var ctx = new ToolContext { Out = output, Err = TextWriter.Null, Ct = CancellationToken.None, Runtime = runtime, SendFile = (_, _, _, _) => Task.CompletedTask };
         try
         {
@@ -267,7 +281,12 @@ internal static partial class InspectTools
         if (header < 0) return "";
         var state = lines[header].Contains("wait:", StringComparison.Ordinal) ? "waits" : "is busy";
         var frames = lines.Skip(header + 1).Where(l => l.StartsWith("   ", StringComparison.Ordinal) && !l.TrimStart().StartsWith('>') && !l.TrimStart().StartsWith('…')).Take(4).Select(l => Format.Clip(l.Trim().Split("  (")[0], 70));
-        return $"Its window thread ({tid}) {state} in: {string.Join(" < ", frames)}.";
+
+        // The program's own method nearest to the top says more than the system call it ended in.
+        var own = lines.Skip(header + 1).TakeWhile(l => l.StartsWith("   ", StringComparison.Ordinal)).Select(l => l.Trim())
+            .FirstOrDefault(l => l.Contains('(') && !l.StartsWith('[') && !l.StartsWith('>') && !l.StartsWith('…') && !l.Contains('!') && !l.Contains("+0x", StringComparison.Ordinal)
+                                 && !l.StartsWith("System.", StringComparison.Ordinal) && !l.StartsWith("Microsoft.", StringComparison.Ordinal) && !l.StartsWith("MS.", StringComparison.Ordinal) && !l.StartsWith("DomainNeutralILStubClass", StringComparison.Ordinal) && !l.StartsWith("DynamicClass", StringComparison.Ordinal) && !l.StartsWith("ILStubClass", StringComparison.Ordinal));
+        return $"Its window thread ({tid}) {state} in: {string.Join(" < ", frames)}{(own != null ? $", called by {Format.Clip(own, 100)}" : "")}.";
     }
 
     private static string Key(List<string> frames, List<string> notes) => string.Join('\n', notes) + "\n--\n" + string.Join('\n', frames);
@@ -367,7 +386,26 @@ internal static partial class InspectTools
                               " (Windows' wait chain said nothing)", null, false);
     }
 
-    private static unsafe List<string>? WalkThread(nint process, int tid, List<(nint baseAddr, uint size, string path)> modules, int maxFrames, nint functionTable, nint moduleBase, ref bool hasPdb, HashSet<string>? managedModules = null, List<(ulong value, int frame)>? registers = null, HashSet<string>? ownModules = null)
+    /// <summary>Opens dbghelp on a process. The modules of a 32-bit one have to be given to it: it looks for 64-bit ones.</summary>
+    private static bool OpenSymbols(nint process, List<(nint baseAddr, uint size, string path)> modules, bool wow)
+    {
+        SymSetOptions(0x2 | 0x4 | 0x200 | 0x80000); // UNDNAME | DEFERRED_LOADS | FAIL_CRITICAL_ERRORS | NO_PROMPTS
+        if (!SymInitializeW(process, 0, wow ? 0 : 1)) return false;
+        if (wow) foreach (var m in modules.Where(m => (ulong)m.baseAddr < 0x1_0000_0000)) SymLoadModuleExW(process, 0, m.path, null, (ulong)m.baseAddr, m.size, 0, 0);
+        return true;
+    }
+
+    [LibraryImport("dbghelp.dll", StringMarshalling = StringMarshalling.Utf16, SetLastError = true)]
+    private static partial ulong SymLoadModuleExW(nint process, nint file, string image, string? module, ulong baseAddress, uint size, nint data, uint flags);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    private static partial uint Wow64SuspendThread(nint thread);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static unsafe partial bool Wow64GetThreadContext(nint thread, byte* context);
+
+    private static unsafe List<string>? WalkThread(nint process, int tid, List<(nint baseAddr, uint size, string path)> modules, int maxFrames, nint functionTable, nint moduleBase, ref bool hasPdb, HashSet<string>? managedModules = null, List<(ulong value, int frame)>? registers = null, HashSet<string>? ownModules = null, bool wow = false)
     {
         var thread = OpenThread(0x0002 | 0x0008 | 0x0040, 0, (uint)tid); // SUSPEND_RESUME | GET_CONTEXT | QUERY_INFORMATION
         if (thread == 0) return null;
@@ -377,18 +415,19 @@ internal static partial class InspectTools
         var suspended = false;
         try
         {
-            if (SuspendThread(thread) == uint.MaxValue) return null;
+            if ((wow ? Wow64SuspendThread(thread) : SuspendThread(thread)) == uint.MaxValue) return null;
             suspended = true;
             new Span<byte>(context, 1232).Clear();
-            *(uint*)(context + 0x30) = 0x100003; // CONTEXT_CONTROL | CONTEXT_INTEGER (AMD64)
-            if (!GetThreadContext(thread, context)) return null;
+            if (wow) *(uint*)context = 0x10003; // WOW64_CONTEXT_CONTROL | WOW64_CONTEXT_INTEGER
+            else *(uint*)(context + 0x30) = 0x100003; // CONTEXT_CONTROL | CONTEXT_INTEGER (AMD64)
+            if (!(wow ? Wow64GetThreadContext(thread, context) : GetThreadContext(thread, context))) return null;
 
             new Span<byte>(frame, 264).Clear();
-            *(ulong*)frame = *(ulong*)(context + 0xF8);        // AddrPC = Rip
-            *(int*)(frame + 12) = 3;                            // AddrModeFlat
-            *(ulong*)(frame + 32) = *(ulong*)(context + 0xA0);  // AddrFrame = Rbp
+            *(ulong*)frame = wow ? *(uint*)(context + 0xB8) : *(ulong*)(context + 0xF8);        // AddrPC = Eip, Rip
+            *(int*)(frame + 12) = 3;                                                             // AddrModeFlat
+            *(ulong*)(frame + 32) = wow ? *(uint*)(context + 0xB4) : *(ulong*)(context + 0xA0);  // AddrFrame = Ebp, Rbp
             *(int*)(frame + 44) = 3;
-            *(ulong*)(frame + 48) = *(ulong*)(context + 0x98);  // AddrStack = Rsp
+            *(ulong*)(frame + 48) = wow ? *(uint*)(context + 0xC4) : *(ulong*)(context + 0x98);  // AddrStack = Esp, Rsp
             *(int*)(frame + 60) = 3;
 
             var frames = new List<string>();
@@ -400,7 +439,7 @@ internal static partial class InspectTools
                 foreach (var at in new[] { 0x80, 0x88, 0xB8, 0xC0, 0xC8 }) registers!.Add((*(ulong*)(context + at), 0)); // rcx, rdx, r8, r9, r10: frame 0
             for (var i = 0; i < maxFrames + 20 && frames.Count < maxFrames; i++)
             {
-                if (!StackWalk64(0x8664, process, thread, frame, context, 0, functionTable, moduleBase, 0)) break;
+                if (!StackWalk64(wow ? 0x14Cu : 0x8664u, process, thread, frame, context, 0, functionTable, moduleBase, 0)) break;
                 if (collecting)
                     foreach (var at in new[] { 0x90, 0xA0, 0xA8, 0xB0, 0xD8, 0xE0, 0xE8, 0xF0 }) registers!.Add((*(ulong*)(context + at), i + 1)); // rbx, rbp, rsi, rdi, r12-r15
                 var pc = *(ulong*)frame;

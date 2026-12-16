@@ -84,6 +84,7 @@ internal static unsafe partial class DeviceTools
             """
             devices [--grep REGEX] [--class NAME] [--long] [--all] [--history]
             devices --pcie
+            devices off <name|instance id> [--for 10s]      devices on <name|instance id>
               Without options: the devices that have a problem (Device Manager's yellow mark), with its code
               explained, and how many devices are present.
               --grep   devices whose name, instance id, hardware id, class, driver or service matches (VEN_10EE, capture)
@@ -94,6 +95,11 @@ internal static unsafe partial class DeviceTools
               --history  also the devices Windows remembers that are NOT present now (unplugged, or not found at
                        the last start), marked "not present" with when each last arrived and was removed: what
                        was plugged in before (a monitor, a USB dongle, a capture card). With --grep or --class.
+              off      what Device Manager's "Disable" does (administrator rights): for an app, nearly the device being
+                       unplugged, but Windows asks programs first, and one that will not let go of the device stops
+                       it. It comes back after --for, with `devices on`, at the end of the session, and with a
+                       restart of the PC. Not for parts of the PC itself, a built-in disk, the network this session runs over, or (for more
+                       than a minute) a keyboard, mouse or display.
               --pcie   the PCI Express tree: each root port (where a slot, a socket or a chip of the board connects;
                        with the board's own name for it, such as PC00.PEG1) with what is
                        connected below it and each link now and the most the device can do.
@@ -101,7 +107,7 @@ internal static unsafe partial class DeviceTools
               lanes with another one in use, or a card that lowers its speed while idle. Windows does not
               report what a root port itself can give, so a narrower link with nothing sharing the lanes is
               said to be either a slot wired for less (the board's manual) or a link that trained narrower.
-            """, DevicesAsync) { Quiet = true },
+            """, DevicesAsync) { Quiet = true, LoudWhen = args => args.FirstOrDefault() is "on" or "off" },
     ];
 
     // ------------------------------------------------------------------ devices
@@ -399,6 +405,14 @@ internal static unsafe partial class DeviceTools
     private static Task<int> DevicesAsync(ToolContext ctx, string[] args)
     {
         var a = ArgParser.Parse(args, "long", "all", "history", "pcie");
+        if (a.Positionals.Count > 0)
+        {
+            var word = a.Positionals[0].ToLowerInvariant();
+            return Task.FromResult(word is "on" or "off"
+                ? Switch(ctx, word == "on", string.Join(' ', a.Positionals.Skip(1)), a.GetDuration("for"))
+                : ctx.Fail($"devices: unknown subcommand '{a.Positionals[0]}'. To look for devices: --grep {a.Positionals[0]}."));
+        }
+
         if (a.Flag("pcie"))
         {
             var present = Devices(false, out var listError);

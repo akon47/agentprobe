@@ -1,0 +1,179 @@
+using AgentProbe.Native;
+using AgentProbe.Target;
+using AgentProbe.Util;
+
+namespace AgentProbe.Tools;
+
+/// <summary>`display set`: how an app looks at another resolution or scale, put back by itself.</summary>
+internal static partial class DisplayTools
+{
+    private sealed class Changed
+    {
+        public string Gdi = "";
+        public DisplaySwitch.Mode? Mode;
+        public int? Scale;
+        public Action Undo = () => { };
+        public Timer? Timer;
+    }
+
+    private static readonly List<Changed> Changes = [];
+
+    private static int Set(ToolContext ctx, ArgParser a)
+    {
+        var displays = DisplayInfo.GdiDisplays();
+        if (displays.Count == 0) return ctx.Fail("display set: no display (no interactive desktop?).");
+        var n = 0;
+        if (a.Positionals.Count > 1 && !int.TryParse(a.Positionals[1], out n)) return ctx.Fail($"display set: '{a.Positionals[1]}' is not a display's number. For example: display set 1 --scale 150.");
+        if (n < 0 || n > displays.Count) return ctx.Fail($"display set: display {n} does not exist ({displays.Count} display(s)).");
+        var d = n > 0 ? displays[n - 1] : displays.FirstOrDefault(x => x.Primary) ?? displays[0];
+        var time = a.GetDuration("for");
+        if (time is { } t && (t < TimeSpan.FromSeconds(1) || t > TimeSpan.FromHours(4))) return ctx.Fail("display set: --for is from 1s to 4h.");
+        if (!a.Has("resolution") && !a.Has("scale") && !a.Has("hz")) return ctx.Fail("display set: what? --resolution 1280x720, --hz 60, --scale 150.");
+        var path = DisplayInfo.ActivePaths(out _).FirstOrDefault(p => p.GdiName.Equals(d.Name, StringComparison.OrdinalIgnoreCase));
+        if (DisplaySwitch.Current(d.Name) is not { } before) return ctx.Fail($"display set: Windows does not say what display {d.Number} is set to. Nothing was changed.");
+
+        // Everything is checked before anything is changed.
+        var mode = before;
+        if (a.Has("resolution") || a.Has("hz"))
+        {
+            var modes = DisplaySwitch.Modes(d.Name);
+            if (a.Get("resolution") is { } text)
+            {
+                var wh = text.Split('x', 'X', '*');
+                if (wh.Length != 2 || !int.TryParse(wh[0], out var w) || !int.TryParse(wh[1], out var h)) return ctx.Fail($"display set: '{text}' is not a resolution: --resolution 1280x720. Nothing was changed.");
+                var same = modes.Where(m => m.Width == w && m.Height == h).ToList();
+                if (same.Count == 0) return ctx.Fail($"display set: display {d.Number} does not offer {w}x{h}. Nearest to it: {string.Join(", ", modes.Select(m => (m.Width, m.Height)).Distinct().OrderBy(m => Math.Abs(m.Width - w) + Math.Abs(m.Height - h)).Take(4).Select(m => $"{m.Width}x{m.Height}"))} (`display modes` has all). Nothing was changed.");
+                mode = same.OrderBy(m => Math.Abs(m.Hz - before.Hz)).First();
+            }
+
+            if (a.Has("hz"))
+            {
+                var hz = a.GetInt("hz", 0);
+                var rates = modes.Where(m => m.Width == mode.Width && m.Height == mode.Height).Select(m => m.Hz).Distinct().Order().ToList();
+                if (!rates.Contains(hz)) return ctx.Fail($"display set: no {hz} Hz at {mode.Width}x{mode.Height}: it offers {string.Join(", ", rates)}. Nothing was changed.");
+                mode = mode with { Hz = hz };
+            }
+        }
+
+        int? scale = null, scaleBefore = null;
+        if (a.Has("scale"))
+        {
+            scale = a.GetInt("scale", 100);
+            if (path == null || DisplaySwitch.Scale(path) is not { } s) return ctx.Fail($"display set: Windows does not say which scales display {d.Number} can have. Nothing was changed.");
+            if (mode == before && !s.offered.Contains(scale.Value)) return ctx.Fail($"display set: Windows offers {string.Join(", ", s.offered)} percent for display {d.Number} at this resolution, not {scale}. Nothing was changed.");
+            scaleBefore = s.now;
+        }
+
+        Changed change;
+        lock (Changes)
+        {
+            // A second change keeps what the display had before the first.
+            change = Changes.FirstOrDefault(c => c.Gdi == d.Name) ?? new Changed { Gdi = d.Name };
+            change.Timer?.Dispose();
+            if (change.Mode == null && mode != before) change.Mode = before;
+            change.Scale ??= scaleBefore;
+            if (!Changes.Contains(change))
+            {
+                Changes.Add(change);
+                var runtime = ctx.Runtime;
+                change.Undo = () => Back(change, runtime);
+                runtime.AddUndo($"display {d.Number} ({d.Name}) settings", change.Undo);
+            }
+        }
+
+        ctx.Runtime.Audit.Write($"display {d.Number}: {mode.Width}x{mode.Height} {mode.Hz} Hz{(scale != null ? $", scale {scale}%" : "")}{(time is { } x ? $", for {Format.Duration(x)}" : "")}");
+        var problem = mode != before ? DisplaySwitch.Set(d.Name, mode) : null;
+        if (problem == null && scale != null)
+        {
+            if (mode != before) Thread.Sleep(1000); // the scales on offer follow the resolution
+            path = DisplayInfo.ActivePaths(out _).FirstOrDefault(p => p.GdiName.Equals(d.Name, StringComparison.OrdinalIgnoreCase));
+            problem = path == null || DisplaySwitch.Scale(path) is not { } s ? "Windows does not say which scales it can have"
+                : !s.offered.Contains(scale.Value) ? $"at {mode.Width}x{mode.Height} Windows offers {string.Join(", ", s.offered)} percent, not {scale}"
+                : DisplaySwitch.SetScale(path, scale.Value);
+        }
+
+        if (problem != null)
+        {
+            var left = Back(change, ctx.Runtime);
+            return ctx.Fail($"display set: {problem}. {(left == null ? "The display is as it was." : left)}");
+        }
+
+        if (time is { } wait)
+        {
+            var runtime = ctx.Runtime;
+            change.Timer = new Timer(_ =>
+            {
+                Back(change, runtime);
+                runtime.Audit.Write($"display {d.Number}: back as it was");
+            }, null, wait, Timeout.InfiniteTimeSpan);
+        }
+
+        Thread.Sleep(500); // what it has now is read back, not assumed
+        var now = DisplayInfo.GdiDisplays().FirstOrDefault(y => y.Name == d.Name);
+        ctx.Out.WriteLine($"display {d.Number}: {before.Width}x{before.Height} {before.Hz} Hz scale {d.ScalePercent}% -> " +
+                          (now == null ? "it is not in Windows' list now" : $"{now.Rect.Width}x{now.Rect.Height} {DisplaySwitch.Current(d.Name)?.Hz} Hz scale {now.ScalePercent}%") +
+                          (time != null ? $"; back by itself at {Format.Time(DateTime.UtcNow + time.Value)}" : "; `display reset` or the end of the session puts it back"));
+        ctx.Out.WriteLine("Programs that were running may have moved or resized their windows, and one that does not follow a scale change is stretched by Windows until it is started again.");
+        return 0;
+    }
+
+    private static int Reset(ToolContext ctx)
+    {
+        List<Changed> all;
+        lock (Changes) all = [.. Changes];
+        if (all.Count == 0) return ctx.Fail("display reset: this session changed no display.");
+        var code = 0;
+        foreach (var c in all)
+        {
+            var problem = Back(c, ctx.Runtime);
+            var now = DisplaySwitch.Current(c.Gdi);
+            if (problem != null) code = ctx.Fail($"display reset: {c.Gdi}: {problem}");
+            else ctx.Out.WriteLine($"{c.Gdi} is as it was{(now != null ? $": {now.Width}x{now.Height} {now.Hz} Hz" : "")}");
+        }
+
+        ctx.Runtime.Audit.Write("display settings put back");
+        return code;
+    }
+
+    private static int ListModes(ToolContext ctx, ArgParser a)
+    {
+        foreach (var d in DisplayInfo.GdiDisplays())
+        {
+            if (a.Positionals.Count > 1 && a.Positionals[1] != d.Number.ToString()) continue;
+            var path = DisplayInfo.ActivePaths(out _).FirstOrDefault(p => p.GdiName.Equals(d.Name, StringComparison.OrdinalIgnoreCase));
+            var scales = path != null && DisplaySwitch.Scale(path) is { } s ? $"; scale {string.Join(", ", s.offered)} (now {s.now})" : "; Windows does not say which scales";
+            ctx.Out.WriteLine($"display {d.Number}: {Offered(DisplaySwitch.Modes(d.Name))}{scales}");
+        }
+
+        return 0;
+    }
+
+    /// <summary>"1920x1080, 1280x720 at 60/144 Hz; 720x480 at 60 Hz", the largest first.</summary>
+    private static string Offered(List<DisplaySwitch.Mode> modes)
+    {
+        // Most resolutions come with the same rates: said once, behind the resolutions that have them.
+        var groups = modes.GroupBy(m => (m.Width, m.Height)).OrderByDescending(g => (long)g.Key.Width * g.Key.Height)
+            .GroupBy(g => string.Join("/", g.Select(m => m.Hz).Distinct().Order()));
+        return string.Join("; ", groups.Select(r => $"{string.Join(", ", r.Select(g => $"{g.Key.Width}x{g.Key.Height}"))} at {r.Key} Hz"));
+    }
+
+    /// <summary>Puts a display back, once. Returns what did not work, or null.</summary>
+    private static string? Back(Changed c, TargetRuntime runtime)
+    {
+        lock (Changes)
+            if (!Changes.Remove(c)) return null;
+        c.Timer?.Dispose();
+        runtime.RemoveUndo(c.Undo);
+        string? problem = null;
+        if (c.Mode is { } mode && DisplaySwitch.Current(c.Gdi) != mode) problem = DisplaySwitch.Set(c.Gdi, mode);
+        if (c.Scale is { } scale)
+        {
+            if (c.Mode != null) Thread.Sleep(1000);
+            var path = DisplayInfo.ActivePaths(out _).FirstOrDefault(p => p.GdiName.Equals(c.Gdi, StringComparison.OrdinalIgnoreCase));
+            if (path == null) problem ??= "the display is not there any more";
+            else if (DisplaySwitch.Scale(path)?.now != scale) problem ??= DisplaySwitch.SetScale(path, scale);
+        }
+
+        return problem == null ? null : $"it could NOT be put back as it was: {problem}";
+    }
+}

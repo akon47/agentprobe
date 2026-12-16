@@ -25,7 +25,8 @@ internal sealed class ProcessControls
         public required Action Undo;
         public nuint? Affinity;     // the mask before this session changed it
         public uint? Priority;      // the priority class before
-        public nint Job;            // the job object this session put the process in (a memory limit)
+        public nint Job;            // the job object this session put the process in (a memory or upload limit)
+        public bool Upload;
         public readonly List<string> What = [];
     }
 
@@ -63,12 +64,15 @@ internal static partial class ControlTools
             """, FreezeAsync),
         new("limit", "Run", "Give a process less of the PC for a test: fewer CPU cores, a lower priority, a memory limit",
             """
-            limit <pid|name> [--cores N | --cpus 0,2] [--priority idle|below|normal|above|high] [--memory 500MB]
+            limit <pid|name> [--cores N | --cpus 0,2] [--priority idle|below|normal|above|high] [--memory 500MB] [--upload 100KB]
             limit <pid|name> --off
               --cores 1 runs it on one core: races and ordering bugs show more often, and the PC behaves like a
               weak one. --priority lets other work go first. --memory caps what it may commit (a Job object):
               allocations beyond it fail, as on a PC without enough memory (out-of-memory handling).
-              Put back at `limit <name> --off` or at the end of the session. A memory limit is lifted then, but
+              --upload is the most it may send to other PCs in a second, as over a slow line (what it sends to this same
+              PC is not slowed). Only connections it opens AFTER this are slowed: set it before the program connects, or
+              make it connect again. Windows can only slow what a program sends, not what it receives.
+              Put back at `limit <name> --off` or at the end of the session. A memory or upload limit is lifted then, but
               the process stays in the job agentprobe made (Windows cannot take a process out of a job).
             """, LimitAsync),
         new("hold", "Run", "Keep a file locked for a test: the app meets \"in use by another process\"",
@@ -348,8 +352,8 @@ internal static partial class ControlTools
             return Task.FromResult(0);
         }
 
-        if (!a.Has("cores") && !a.Has("cpus") && !a.Has("priority") && !a.Has("memory"))
-            return Task.FromResult(ctx.Fail("limit: say what to limit: --cores N, --cpus 0,2, --priority below, --memory 500MB (or --off)."));
+        if (!a.Has("cores") && !a.Has("cpus") && !a.Has("priority") && !a.Has("memory") && !a.Has("upload"))
+            return Task.FromResult(ctx.Fail("limit: say what to limit: --cores N, --cpus 0,2, --priority below, --memory 500MB, --upload 100KB (or --off)."));
         var p = Pick(ctx, "limit", a);
         if (p == null) return Task.FromResult(2);
         if (Refusal(p) is { } why) return Task.FromResult(ctx.Fail($"limit: {why}. Nothing was changed."));
@@ -401,6 +405,13 @@ internal static partial class ControlTools
             if (memory is null or < 1 << 20) return Task.FromResult(ctx.Fail($"limit: --memory takes a size such as 500MB or 2GB (not '{mem}'). Nothing was changed."));
         }
 
+        long? upload = null;
+        if (a.Get("upload") is { } up)
+        {
+            upload = ParseSize(up.Replace("/s", "", StringComparison.OrdinalIgnoreCase));
+            if (upload is null or < 1024) return Task.FromResult(ctx.Fail($"limit: --upload takes bytes a second, such as 100KB or 2MB, from 1KB (not '{up}'). Nothing was changed."));
+        }
+
         var h = Win32.OpenProcess(Win32.PROCESS_QUERY_INFORMATION | PROCESS_SET_INFORMATION | PROCESS_SET_QUOTA | Win32.PROCESS_TERMINATE, false, p.Pid);
         if (h == 0) return Task.FromResult(ctx.Fail(ProcessTools.WhyNotOpen("limit", p.Name, p.Pid)));
         var key = (p.Pid, p.CreateTime);
@@ -446,14 +457,14 @@ internal static partial class ControlTools
                 }
             }
 
-            if (failure == null && memory != null)
+            if (failure == null && (memory != null || upload != null))
             {
                 if (entry.Job == 0)
                 {
                     var job = CreateJobObjectW(0, 0);
                     if (job == 0 || !AssignProcessToJobObject(job, h))
                     {
-                        failure = $"{p.Name} could not be put into a job for the memory limit: 0x{Marshal.GetLastPInvokeError():X}";
+                        failure = $"{p.Name} could not be put into a job for the limit: 0x{Marshal.GetLastPInvokeError():X}";
                         if (job != 0) Win32.CloseHandle(job);
                     }
                     else
@@ -462,7 +473,18 @@ internal static partial class ControlTools
                     }
                 }
 
-                if (failure == null)
+                if (failure == null && upload != null)
+                {
+                    if (!SetUploadLimit(entry.Job, upload.Value)) failure = $"Windows refused the upload limit: 0x{Marshal.GetLastPInvokeError():X}";
+                    else
+                    {
+                        entry.Upload = true;
+                        var open = NetTools.OpenToOthers(p.Pid);
+                        done.Add($"sends at most {Format.Bytes(upload.Value)} a second to other PCs over connections it opens from now on{(open > 0 ? $" (the {open} it has open now {(open == 1 ? "is" : "are")} NOT slowed)" : "")}");
+                    }
+                }
+
+                if (failure == null && memory != null)
                 {
                     if (!SetMemoryLimit(entry.Job, memory.Value)) failure = $"Windows refused the memory limit: 0x{Marshal.GetLastPInvokeError():X}";
                     else done.Add($"may commit at most {Format.Bytes(memory.Value)} (it has {Format.Bytes(p.PrivateBytes)} now)");
@@ -532,6 +554,7 @@ internal static partial class ControlTools
 
         if (l.Job != 0)
         {
+            if (l.Upload) parts.Add(SetUploadLimit(l.Job, 0) ? "no upload limit" : "the upload limit could NOT be lifted");
             parts.Add(SetMemoryLimit(l.Job, 0) ? "no memory limit (it stays in an unlimited job)" : "the memory limit could NOT be lifted");
             Win32.CloseHandle(l.Job);
             l.Job = 0;
@@ -558,7 +581,7 @@ internal static partial class ControlTools
         _ => $"0x{priorityClass:X}",
     };
 
-    private static long? ParseSize(string text)
+    internal static long? ParseSize(string text)
     {
         text = text.Trim().ToUpperInvariant().Replace(" ", "");
         var units = new (string suffix, long factor)[] { ("GB", 1L << 30), ("G", 1L << 30), ("MB", 1L << 20), ("M", 1L << 20), ("KB", 1L << 10), ("K", 1L << 10), ("B", 1) };
@@ -578,6 +601,16 @@ internal static partial class ControlTools
         *(uint*)(info + 16) = bytes > 0 ? 0x100u : 0u; // BasicLimitInformation.LimitFlags: JOB_OBJECT_LIMIT_PROCESS_MEMORY
         *(nuint*)(info + 112) = (nuint)Math.Max(0, bytes); // ProcessMemoryLimit
         return SetInformationJobObject(job, 9, info, 144); // JobObjectExtendedLimitInformation
+    }
+
+    /// <summary>Sets (or with 0 lifts) how much the processes of a job may send in a second.</summary>
+    private static unsafe bool SetUploadLimit(nint job, long bytes)
+    {
+        var info = stackalloc byte[16]; // JOBOBJECT_NET_RATE_CONTROL_INFORMATION: bytes a second, flags, DSCP tag
+        new Span<byte>(info, 16).Clear();
+        *(ulong*)info = (ulong)Math.Max(0, bytes);
+        *(uint*)(info + 8) = bytes > 0 ? 3u : 0u; // ENABLE | MAX_BANDWIDTH
+        return SetInformationJobObject(job, 32, info, 16); // JobObjectNetRateControlInformation
     }
 
     private const uint PROCESS_SUSPEND_RESUME = 0x0800;

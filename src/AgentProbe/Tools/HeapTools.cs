@@ -19,7 +19,11 @@ internal static class HeapTools
         new("heap", "Processes", "Managed (.NET) objects of a process by type, and what keeps one alive",
             """
             heap <pid|name> [--type TEXT] [--ns TEXT] [--top 25] [--live] [--timeout 2m]
+            heap <pid|name> --save NAME     ... do it twenty times ...     heap <pid|name> --diff NAME [--type TEXT] [--ns TEXT]
             heap <pid|name> --windows [--type TEXT] [--ns TEXT]
+              --save remembers how many reachable objects of each type there are, --diff says which types have more
+              (or fewer) since: the type that grew by as many as the times you did something is the leak, and
+              --why <TYPE> says what holds it.
             heap <pid|name> --why <TYPE>
             heap <pid|name> --show <TYPE> [--fields a,b] [--top 5]
               The .NET objects on the process's heap by type, largest total first: COUNT, BYTES, TYPE.
@@ -53,6 +57,9 @@ internal static class HeapTools
               agentprobe: a 32-bit process cannot be read this way (see `dump --full --keep-remote`).
             """, HeapAsync),
     ];
+
+    /// <summary>`heap --save`: the counts per type of one process at one moment.</summary>
+    private static readonly Dictionary<string, (int pid, long start, DateTime at, Dictionary<string, (long count, long bytes)> types)> Saved = new(StringComparer.OrdinalIgnoreCase);
 
     private sealed class Stat
     {
@@ -258,7 +265,18 @@ internal static class HeapTools
         var windowsOnly = a.Flag("windows");
         if ((windowsOnly ? 1 : 0) + (why != null ? 1 : 0) + (show != null ? 1 : 0) > 1) return ctx.Fail("heap: --windows, --why and --show are different questions; ask them one at a time.");
         if (a.Flag("show") || a.Flag("why")) return ctx.Fail("heap: --show and --why need a type name.");
-        var live = a.Flag("live") || why != null || windowsOnly || show != null;
+        var save = a.Get("save");
+        var diff = a.Get("diff");
+        if ((save != null || diff != null) && (windowsOnly || why != null || show != null)) return ctx.Fail("heap: --save and --diff go without --windows, --why and --show.");
+        (int pid, long start, DateTime at, Dictionary<string, (long count, long bytes)> types) before = default;
+        if (diff != null)
+        {
+            lock (Saved)
+                if (!Saved.TryGetValue(diff, out before)) return ctx.Fail($"heap --diff: nothing was saved as '{diff}'{(Saved.Count > 0 ? $" (saved: {string.Join(", ", Saved.Keys)})" : "")}. heap {a.Positionals[0]} --save {diff} first.");
+            if (before.pid != p.Pid || before.start != p.CreateTime) return ctx.Fail($"heap --diff: '{diff}' was saved of another process (pid {before.pid}), or of the one before it was started again: there is nothing to compare.");
+        }
+
+        var live = a.Flag("live") || save != null || diff != null || why != null || windowsOnly || show != null;
         var filter = a.Get("type");
         var ns = a.Get("ns");
         Func<string, bool> wanted;
@@ -454,6 +472,30 @@ internal static class HeapTools
                 var nothing = alternatives.Where(alt => !stats.Keys.Any(OneTypeFilter(alt, ns))).ToList();
                 return nothing.Count == 0 ? null
                     : $"no {(live ? "reachable " : "")}{(windowsOnly ? "window " : "")}object of a type matching: {string.Join(", ", nothing)}{(complete ? "" : " (not met before it stopped)")}";
+            }
+
+            if (save != null)
+            {
+                if (!complete) return ctx.Fail($"heap --save: stopped after {Format.Duration(sw.Elapsed)}, before all objects were counted: nothing was saved (raise --timeout).");
+                lock (Saved) Saved[save] = (p.Pid, p.CreateTime, DateTime.UtcNow, stats.ToDictionary(s => s.Key, s => (s.Value.Count, s.Value.Bytes)));
+                ctx.Out.WriteLine($"saved '{save}': {objects:N0} reachable objects of {stats.Count:N0} types, {Format.Bytes(bytes)} ({p.Name} pid {p.Pid}, snapshot taken in {snapshotMs} ms). Later: heap {p.Pid} --diff {save}");
+                return 0;
+            }
+
+            if (diff != null)
+            {
+                var changes = stats.Keys.Union(before.types!.Keys).Where(wanted)
+                    .Select(n => (name: n, now: stats.GetValueOrDefault(n)?.Count ?? 0, was: before.types.GetValueOrDefault(n).count, size: (stats.GetValueOrDefault(n)?.Bytes ?? 0) - before.types.GetValueOrDefault(n).bytes))
+                    .Where(x => x.now != x.was).ToList();
+                var total = objects - before.types.Values.Sum(v => v.count);
+                ctx.Out.WriteLine($"{p.Name} (pid {p.Pid}, {flavor}): {total:+#,0;-#,0;0} reachable objects since '{diff}' {Format.Duration(DateTime.UtcNow - before.at)} ago, {changes.Count:N0} types changed; snapshot taken in {snapshotMs} ms" +
+                                  (complete ? "" : $"; INCOMPLETE: stopped after {Format.Duration(sw.Elapsed)}, so the counts of now are too low (raise --timeout)"));
+                var d = new Table(">CHANGE", ">NOW", ">BYTES", "TYPE");
+                foreach (var x in changes.OrderBy(x => x.now > x.was ? 0 : 1).ThenByDescending(x => Math.Abs(x.size)).Take(top))
+                    d.Add((x.now - x.was).ToString("+#,0;-#,0"), x.now.ToString("N0"), (x.size < 0 ? "-" : "+") + Format.Bytes(Math.Abs(x.size)), Format.Clip(x.name, 150));
+                if (d.Count > 0) ctx.Out.Write(d.ToString());
+                if (changes.Count > top) ctx.Out.WriteLine($"... and {changes.Count - top:N0} more types (--top, --type, --ns)");
+                return complete ? 0 : 124;
             }
 
             var shown = stats.Where(s => wanted(s.Key)).OrderByDescending(s => windowsOnly ? s.Value.Count : s.Value.Bytes).ThenBy(s => s.Key, StringComparer.Ordinal).ToList();

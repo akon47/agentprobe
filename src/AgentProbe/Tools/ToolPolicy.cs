@@ -11,7 +11,7 @@ internal static class ToolPolicy
     /// <summary>Loud tools that only observe: they copy or record, and change nothing an app or a person would notice.</summary>
     private static readonly HashSet<string> Observes = new(StringComparer.OrdinalIgnoreCase)
     {
-        "dump", "pull", "heap", "wait", "expect", "result", "end", "trace", "screenshot", "record",
+        "dump", "pull", "heap", "wait", "expect", "result", "end", "trace", "screenshot", "record", "hangs", "blackbox", "changes", "bundle", "learn",
     };
 
     /// <summary>True when the call starts, stops, writes, changes a setting or sends input on the target.</summary>
@@ -24,6 +24,10 @@ internal static class ToolPolicy
                 return first is "click" or "rclick" or "dblclick" or "tap" or "dtap" or "set";
             case "screenshot":
                 return args.Contains("--raise"); // brings a window to the front
+            case "display":
+                return first is "set" or "reset";
+            case "devices":
+                return first is "on" or "off";
             case "deps":
                 return tool.LoudWhen?.Invoke(args) == true; // --run starts the program
             case "firewall":

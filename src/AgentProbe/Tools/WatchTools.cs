@@ -347,9 +347,10 @@ internal sealed class Watcher : IDisposable
 
     /// <summary>
     /// An exit code that means the process did not end by itself in the ordinary way: an exception or a fail-fast
-    /// (0xC0000005, 0xC0000409, 0xE0434352 ...). Closing a console (0xC000013A) is not a crash.
+    /// (0xC0000005, 0xC0000409, 0xE0434352 ...). Closing a console (0xC000013A) is not a crash, and neither is a small
+    /// negative number: -1 is what Stop-Process and .NET's Process.Kill leave, and what programs return for "failed".
     /// </summary>
-    private static bool IsCrashCode(uint code) => code >= 0x80000000 && code != 0xC000013A;
+    internal static bool IsCrashCode(uint code) => code is >= 0x80000000 and < 0xFFFF0000 && code != 0xC000013A;
 
     private static string Range(Series s, Func<double, string> f) => s.Points.Count == 0 ? "?" : Math.Abs(s.First - s.Last) < 0.5 ? f(s.Last) : $"{f(s.First)}->{f(s.Last)}";
 

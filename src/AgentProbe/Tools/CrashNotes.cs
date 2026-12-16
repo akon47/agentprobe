@@ -40,7 +40,7 @@ internal static unsafe partial class CrashNotes
     }
 
     /// <summary>The newest matching events of a log as XML, one &lt;Event&gt; after the other; "" when there are none or the log cannot be read.</summary>
-    private static string Query(string log, string xpath, int max)
+    internal static string Query(string log, string xpath, int max)
     {
         nint results;
         fixed (char* path = log, query = xpath) results = EvtQuery(0, path, query, 0x1 | 0x200); // EvtQueryChannelPath | EvtQueryReverseDirection

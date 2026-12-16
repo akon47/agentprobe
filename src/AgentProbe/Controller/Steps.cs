@@ -19,6 +19,8 @@ internal static partial class Steps
 {
     public const string Usage = """
         run <steps-file | ->  [--no-evidence]
+        run <steps-file | ->  --repeat 200 | --for 2h  [--keep-going] [--watch MyApp]
+        run <steps-file | ->  --on PC1,PC2[,...]  [any of the above]
           Runs the agentprobe commands in a file (or from stdin with -), one per line, in order, and stops at the
           first that fails (exit code not 0). Lines are what you would type after `agentprobe`:
               push .\bin\Release app
@@ -36,6 +38,15 @@ internal static partial class Steps
           and output, then the target's `windows` and a screenshot's path as evidence (--no-evidence leaves those
           out), and how many steps were not run. The exit code is the failed step's.
           Every line is checked before the first runs: a line that is not a command means nothing is run.
+          --repeat N, --for TIME (or both: whichever ends first) run the whole list again and again, for a bug that
+          comes once in a hundred times. It stops at the first round that fails, with that round's number and the
+          evidence of that moment; --keep-going goes on and counts (a round that fails ends at its failed step). Only
+          that round's `show` output is printed, or the last round's when all went well. The answer gives how long a
+          round took, and each step that got slower from the first rounds to the last. {n} in a step is the round's
+          number. --on runs the list on several PCs at the same time and compares them: one line for each PC with how
+          it ended, how long it took and the step that failed, then what the failed ones said, and the `show` steps
+          that answered differently. The exit code is 0 when all passed. --watch MyApp adds `watch`'s report of that program over all rounds: its memory and handles per
+          minute, and whether it leaks.
         """;
 
     // One at a time in a process: a run borrows the console's writers to collect what each step prints.
@@ -51,12 +62,26 @@ internal static partial class Steps
             return 0;
         }
 
-        var evidence = !args.Contains("--no-evidence");
-        var files = args.Where(a => a != "--no-evidence").ToList();
-        if (files.Count != 1)
+        var a = ArgParser.Parse(args, "no-evidence", "keep-going");
+        var evidence = !a.Flag("no-evidence");
+        var files = args.Contains("-") ? ["-"] : a.Positionals;
+        var unknown = args.FirstOrDefault(x => x.StartsWith("--", StringComparison.Ordinal) && x.Split('=')[0] is not ("--no-evidence" or "--repeat" or "--for" or "--keep-going" or "--watch" or "--on"));
+        if (files.Count != 1 || unknown != null)
         {
-            Console.Error.WriteLine("usage: agentprobe run <steps-file | ->   (see `agentprobe run --help`)");
+            Console.Error.WriteLine((unknown != null ? $"run: unknown option '{unknown}'. Nothing was run. " : "") + "usage: agentprobe run <steps-file | -> [--repeat N | --for TIME]   (see `agentprobe run --help`)");
             return 2;
+        }
+
+        Rounds? rounds = null;
+        if (a.Has("repeat") || a.Has("for"))
+        {
+            var count = a.GetInt("repeat", int.MaxValue);
+            if (count < 1) throw new UsageException("--repeat wants a number of rounds from 1. Nothing was run.");
+            rounds = new Rounds(count, a.GetDuration("for"), a.Flag("keep-going"), a.Get("watch"));
+        }
+        else if (a.Flag("keep-going") || a.Has("watch"))
+        {
+            throw new UsageException("--keep-going and --watch go with --repeat or --for. Nothing was run.");
         }
 
         string text;
@@ -74,10 +99,117 @@ internal static partial class Steps
             text = await File.ReadAllTextAsync(files[0]);
         }
 
-        return await RunTextAsync(text, target, output, evidence);
+        if (a.Has("on")) return await OnSeveralAsync(text, a.Get("on") ?? "", args, output);
+        return await RunTextAsync(text, target, output, evidence, rounds);
     }
 
-    public static async Task<int> RunTextAsync(string text, string? target, TextWriter output, bool evidence = true)
+    /// <summary>
+    /// The same steps on several PCs at once. Each runs in a process of its own (a run borrows the console of its
+    /// process), and their answers are put side by side.
+    /// </summary>
+    private static async Task<int> OnSeveralAsync(string text, string on, string[] args, TextWriter output)
+    {
+        var targets = on.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        if (targets.Count < 2) throw new UsageException("--on wants the names of two or more PCs: --on LAB-PC01,LAB-PC02 (`list` has them). Nothing was run.");
+        if (targets.Count > 16) throw new UsageException("--on: at most 16 PCs at a time. Nothing was run.");
+
+        // A line that is no command, or one with a target of its own, is found before any PC does anything.
+        var no = 0;
+        var lineNo = 0;
+        foreach (var raw in text.Replace("\r\n", "\n").Split('\n'))
+        {
+            lineNo++;
+            var line = raw.Trim();
+            if (line.Length == 0 || line[0] == '#') continue;
+            var (step, error) = Parse(line, ++no);
+            if (step == null || TargetOf(step.Argv) != null)
+            {
+                output.WriteLine($"run: line {lineNo}: {(step == null ? error : "names a target of its own (-t), which does not go with --on.")} Nothing was run.");
+                return 2;
+            }
+        }
+
+        var file = Path.Combine(Path.GetTempPath(), $"{AppInfo.Name}-steps-{Guid.NewGuid():N}.txt");
+        await File.WriteAllTextAsync(file, text);
+        try
+        {
+            var rest = new List<string>();
+            for (var i = 0; i < args.Length; i++)
+            {
+                if (args[i] == "--on") i++;
+                else if (!args[i].StartsWith("--on=", StringComparison.Ordinal) && args[i].StartsWith("--", StringComparison.Ordinal))
+                {
+                    rest.Add(args[i]);
+                    if (args[i] is "--repeat" or "--for" or "--watch" && i + 1 < args.Length) rest.Add(args[++i]);
+                }
+            }
+
+            var runs = await Task.WhenAll(targets.Select(t => OnOneAsync(t, file, rest)));
+            var table = new Table("PC", "RESULT", ">TOOK", "SUMMARY");
+            foreach (var r in runs) table.Add(r.target, r.code == 0 ? "ok" : $"FAILED ({r.code})", Format.Duration(r.took), Format.Clip(Summary(r.text, r.code), 130));
+            output.Write(table.ToString());
+            var failed = runs.Where(r => r.code != 0).ToList();
+            foreach (var r in failed) output.WriteLine($"=== {r.target}\n{r.text.TrimEnd()}");
+
+            // What the steps marked `show` said, where the PCs that passed do not agree.
+            var shown = runs.Where(r => r.code == 0).Select(r => (r.target, steps: Shown(r.text))).ToList();
+            if (shown.Count > 0)
+            {
+                foreach (var step in shown[0].steps.Keys)
+                {
+                    var answers = shown.Select(s => (s.target, text: s.steps.GetValueOrDefault(step, "(nothing)"))).GroupBy(x => x.text).ToList();
+                    if (answers.Count == 1) output.WriteLine($"> {step}\n{(shown.Count > 1 ? $"[the same on {shown.Count} PCs]\n" : "")}{answers[0].Key}");
+                    else
+                    {
+                        output.WriteLine($"> {step}   DIFFERENT:");
+                        foreach (var g in answers) output.WriteLine($"[{string.Join(", ", g.Select(x => x.target))}]\n{g.Key}");
+                    }
+                }
+            }
+
+            output.WriteLine(failed.Count == 0 ? $"ok on all {runs.Length} PCs" : $"{runs.Length - failed.Count} of {runs.Length} PCs passed");
+            return failed.Count == 0 ? 0 : failed[0].code;
+        }
+        finally
+        {
+            File.Delete(file);
+        }
+    }
+
+    private static async Task<(string target, int code, TimeSpan took, string text)> OnOneAsync(string target, string file, List<string> options)
+    {
+        var start = new ProcessStartInfo(AppInfo.ExePath) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true, StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8 };
+        foreach (var word in new[] { "-t", target, "run", file }.Concat(options)) start.ArgumentList.Add(word);
+        var sw = Stopwatch.StartNew();
+        using var p = Process.Start(start) ?? throw new InvalidOperationException("the run could not be started");
+        var texts = await Task.WhenAll(p.StandardOutput.ReadToEndAsync(), p.StandardError.ReadToEndAsync());
+        await p.WaitForExitAsync();
+        return (target, p.ExitCode, sw.Elapsed, (texts[0] + texts[1]).Replace("\r\n", "\n"));
+    }
+
+    /// <summary>The one line that says how a run ended.</summary>
+    private static string Summary(string text, int code)
+    {
+        var lines = text.Split('\n', StringSplitOptions.RemoveEmptyEntries);
+        return (code == 0 ? lines.LastOrDefault(l => l.StartsWith("ok: ", StringComparison.Ordinal)) : lines.FirstOrDefault(l => l.Contains(" FAILED ", StringComparison.Ordinal))) ?? lines.FirstOrDefault() ?? "no answer";
+    }
+
+    /// <summary>The answers of the `show` steps in a run's output, by step.</summary>
+    private static Dictionary<string, string> Shown(string text)
+    {
+        var result = new Dictionary<string, string>();
+        string? step = null;
+        foreach (var l in text.TrimEnd('\n').Split('\n'))
+        {
+            if (l.StartsWith("ok: ", StringComparison.Ordinal)) step = null;
+            else if (l.StartsWith("> ", StringComparison.Ordinal)) result[step = l[2..]] = "";
+            else if (step != null) result[step] += (result[step].Length > 0 ? "\n" : "") + l;
+        }
+
+        return result;
+    }
+
+    public static async Task<int> RunTextAsync(string text, string? target, TextWriter output, bool evidence = true, Rounds? rounds = null)
     {
         var steps = new List<Step>();
         var lineNo = 0;
@@ -105,7 +237,7 @@ internal static partial class Steps
         await Gate.WaitAsync();
         try
         {
-            return await RunStepsAsync(steps, target, output, evidence);
+            return rounds == null ? await RunStepsAsync(steps, target, output, evidence) : await RepeatAsync(steps, target, output, evidence, rounds);
         }
         finally
         {
@@ -113,13 +245,110 @@ internal static partial class Steps
         }
     }
 
-    private static async Task<int> RunStepsAsync(List<Step> steps, string? target, TextWriter output, bool evidence)
+    internal sealed record Rounds(int Count, TimeSpan? For, bool KeepGoing, string? Watch);
+
+    /// <summary>The whole list again and again, until a round fails, the rounds are done or the time is up.</summary>
+    private static async Task<int> RepeatAsync(List<Step> steps, string? target, TextWriter output, bool evidence, Rounds rounds)
+    {
+        if (rounds.Watch != null)
+        {
+            var (code, all, _) = await RunOneAsync(["watch", "start", rounds.Watch], target);
+            if (code != 0)
+            {
+                output.WriteLine($"run --watch: {all.TrimEnd()} Nothing was run.");
+                return code;
+            }
+        }
+
+        var total = Stopwatch.StartNew();
+        var times = new List<double[]>(); // per good round: seconds of each step
+        var failed = new List<(int round, int step, int code, string text)>();
+        var (done, firstFailure, last) = (0, "", "");
+        var result = 0;
+        var stop = false;
+        ConsoleCancelEventHandler onStop = (_, e) => (e.Cancel, stop) = (!stop, true); // the first Ctrl+C ends after this round, with the report
+        Console.CancelKeyPress += onStop;
+        try
+        {
+            for (var n = 1; n <= rounds.Count && !stop && (rounds.For is not { } time || total.Elapsed < time || n == 1); n++)
+            {
+                var number = n.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                var round = steps.Select(s => s with { Argv = [.. s.Argv.Select(w => w.Replace("{n}", number, StringComparison.Ordinal))], Text = s.Text.Replace("{n}", number, StringComparison.Ordinal) }).ToList();
+                var text = new StringWriter { NewLine = "\n" };
+                var took = new double[steps.Count];
+                var at = 0;
+                var code = await RunStepsAsync(round, target, text, evidence && failed.Count == 0, (step, seconds) => (took[step - 1], at) = (seconds, step));
+                done = n;
+                if (code == 0)
+                {
+                    times.Add(took);
+                    last = text.ToString();
+                    continue;
+                }
+
+                failed.Add((n, at, code, round[at - 1].Text));
+                if (failed.Count == 1) (firstFailure, result) = (text.ToString(), code);
+                if (!rounds.KeepGoing || code is 3 or 5 or 75) break; // the PC is gone, or its person said stop: not a failure of the test
+            }
+        }
+        finally
+        {
+            Console.CancelKeyPress -= onStop;
+        }
+
+        if (failed.Count > 0)
+        {
+            output.WriteLine($"round {failed[0].round} FAILED after {Format.Duration(total.Elapsed)}:");
+            output.Write(firstFailure);
+        }
+        else
+        {
+            // What `show` printed in the last round, without its own "ok" line.
+            output.Write(string.Join('\n', last.TrimEnd('\n').Split('\n').SkipLast(1)) is { Length: > 0 } shown ? shown + "\n" : "");
+        }
+
+        output.WriteLine(failed.Count == 0
+            ? $"ok: {done} round{(done == 1 ? "" : "s")} of {steps.Count} steps in {Format.Duration(total.Elapsed)}{(stop ? " (stopped with Ctrl+C)" : "")}"
+            : $"{done - failed.Count} of {done} rounds passed, {failed.Count} failed{(rounds.KeepGoing ? "" : $" (stopped there; --keep-going counts how often)")}");
+        if (failed.Count > 1)
+            foreach (var g in failed.GroupBy(f => (f.step, f.code)).OrderByDescending(g => g.Count()).Take(6))
+                output.WriteLine($"  step {g.Key.step} (exit {g.Key.code}) x{g.Count()}, rounds {string.Join(", ", g.Take(8).Select(f => f.round))}{(g.Count() > 8 ? ", ..." : "")}: {Format.Clip(g.First().text, 80)}");
+        Slower(output, steps, times);
+        if (rounds.Watch != null)
+        {
+            var (_, report, _) = await RunOneAsync(["watch", "stop"], target);
+            output.WriteLine(report.TrimEnd());
+        }
+
+        return result;
+    }
+
+    /// <summary>How long a round took, and the steps that took longer in the last rounds than in the first ones.</summary>
+    private static void Slower(TextWriter output, List<Step> steps, List<double[]> times)
+    {
+        if (times.Count < 2) return;
+        static double Median(IEnumerable<double> v) => v.Order().ToList() is var s && s.Count % 2 == 1 ? s[s.Count / 2] : (s[(s.Count / 2) - 1] + s[s.Count / 2]) / 2;
+        static string Sec(double s) => Format.Duration(TimeSpan.FromSeconds(s));
+        var sums = times.Select(t => t.Sum()).ToList();
+        output.WriteLine($"a round took {Sec(Median(sums))} (median; {Sec(sums.Min())} to {Sec(sums.Max())})");
+        if (times.Count < 9) return; // too few to compare a first third with a last one
+        var third = times.Count / 3;
+        for (var i = 0; i < steps.Count; i++)
+        {
+            var (first, final) = (Median(times.Take(third).Select(t => t[i])), Median(times.TakeLast(third).Select(t => t[i])));
+            if (final > first * 1.5 && final - first > 0.2) output.WriteLine($"  slower over time: step {i + 1} took {Sec(first)} in the first {third} rounds and {Sec(final)} in the last {third}: {Format.Clip(steps[i].Text, 80)}");
+        }
+    }
+
+    private static async Task<int> RunStepsAsync(List<Step> steps, string? target, TextWriter output, bool evidence, Action<int, double>? took = null)
     {
         var total = Stopwatch.StartNew();
         var allowed = new List<string>();
         foreach (var step in steps)
         {
+            var sw = Stopwatch.StartNew();
             var (code, all, notes) = await RunOneAsync(step.Argv, target);
+            took?.Invoke(step.No, sw.Elapsed.TotalSeconds);
             if (code == 0)
             {
                 if (step.Show)
@@ -224,7 +453,7 @@ internal static partial class Steps
     }
 
     /// <summary>The notes the target adds to any command's answer on stdout (see TargetSession: CrashNotes, SessionNotes, SystemPrompts).</summary>
-    [System.Text.RegularExpressions.GeneratedRegex(@"^\[(Windows logged this on the target|\S.* gained \d+ lines? since the last command|.* is NOT RESPONDING\.|a system dialog is waiting|disabled right now|the target shows its secure desktop)")]
+    [System.Text.RegularExpressions.GeneratedRegex(@"^\[(blackbox kept |device ""|Windows logged this on the target|\S.* gained \d+ lines? since the last command|.* is NOT RESPONDING\.|a system dialog is waiting|disabled right now|the target shows its secure desktop)")]
     private static partial System.Text.RegularExpressions.Regex NoteStart();
 
     private static (Step? step, string error) Parse(string line, int no)
@@ -272,8 +501,8 @@ internal static partial class Steps
                     break;
                 }
 
-                if (w is "--quiet-ok" or "--dismiss-firewall" or "--measure" or "--full") i++;
-                else if (w is "--shell" or "--cwd" or "--timeout" or "--name" or "--env" or "--replace" or "--replace-wait" or "-t" or "--target" or "-o" or "--out") i += 2;
+                if (w is "--quiet-ok" or "--no-fold" or "--dismiss-firewall" or "--measure" or "--full") i++;
+                else if (w is "--shell" or "--cwd" or "--timeout" or "--name" or "--env" or "--replace" or "--replace-wait" or "--reattach" or "-t" or "--target" or "-o" or "--out") i += 2;
                 else break;
             }
 

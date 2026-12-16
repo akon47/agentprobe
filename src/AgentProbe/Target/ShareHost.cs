@@ -168,6 +168,7 @@ internal sealed partial class ShareHost
             ReadOnly = ReadOnlyShare,
             PrepareReboot = PrepareReboot,
             UpdateTo = UpdateTo,
+            Elevate = Elevate,
             RequestEnd = removeExe => _ = Task.Run(() => End(removeExe, askedToEnd: true)),
         };
         _instance = this;
@@ -775,6 +776,71 @@ internal sealed partial class ShareHost
         return $"agentprobe on this PC is now {version} (was {AppInfo.Version}); restarting from it, the session resumes by itself. Run numbers continue and `history` keeps the commands so far (not their output)." +
                (reverted.Count > 0 ? " Stopped or reverted before the restart: " + string.Join(", ", reverted) + " (turn on again afterwards if needed)." : "");
     }
+
+    /// <summary>
+    /// The same exe again, with administrator rights, continuing this session. Only the person at this PC can allow
+    /// that: first a box that says who asks and why, then Windows' own question.
+    /// </summary>
+    private (int code, string text) Elevate(TimeSpan wait, string? why)
+    {
+        _runtime.Audit.Write($"{_controllerName} asks for administrator rights{(why != null ? $": {Format.Clip(why, 120)}" : "")}");
+        var title = Lang.T("agentprobe: administrator rights?", "agentprobe: 관리자 권한으로 계속할까요?");
+        var reason = why != null ? Lang.T($"\n\nReason given: {Format.Clip(why, 300)}", $"\n\n이유: {Format.Clip(why, 300)}") : "";
+        var text = Lang.T($"{_controllerName} controls this PC through agentprobe and asks to go on with administrator rights. It could then change settings, drivers and other users' programs.{reason}\n\nOK: Windows asks next whether to allow it; the session then goes on in a new window.\nCancel: everything stays as it is.",
+            $"{_controllerName} 쪽에서 agentprobe로 이 PC를 제어하고 있으며, 관리자 권한으로 계속하게 해 달라고 요청했습니다. 허용하면 설정, 드라이버, 다른 사용자의 프로그램까지 바꿀 수 있습니다.{reason}\n\n확인: Windows가 허용할지 다시 묻고, 새 창에서 세션이 이어집니다.\n취소: 지금 그대로 둡니다.");
+        var answer = 0;
+        var box = new Thread(() => answer = MessageBoxW(0, text, title, 0x1 | 0x30 | 0x100 | 0x40000 | 0x10000)) { IsBackground = true }; // OK/Cancel, warning, Cancel is the default, topmost, to the front
+        box.Start();
+        if (!box.Join(wait))
+        {
+            var window = FindWindowW("#32770", title);
+            if (window != 0) PostMessageW(window, 0x10, 0, 0); // WM_CLOSE: as Cancel
+            box.Join(2000);
+            return (124, $"nobody answered at the target within {Format.Duration(wait)}. Nothing was changed.");
+        }
+
+        if (answer != 1)
+        {
+            _runtime.Audit.Write("administrator rights: refused by the person at this PC");
+            return (5, "the person at the target refused. Nothing was changed.");
+        }
+
+        var state = ResumeStateFor("update", TimeSpan.FromMinutes(5));
+        try
+        {
+            Resume.Register(state, autostart: false);
+            var arguments = $"share --resume --after {Environment.ProcessId}" + (Label != null ? $" --name \"{Label.Replace("\"", "")}\"" : "");
+            Process.Start(new ProcessStartInfo(AppInfo.ExePath, arguments) { UseShellExecute = true, Verb = "runas" })?.Dispose(); // returns when Windows' question is answered
+        }
+        catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or IOException or UnauthorizedAccessException)
+        {
+            Resume.Unregister();
+            var refused = ex is System.ComponentModel.Win32Exception { NativeErrorCode: 1223 }; // ERROR_CANCELLED
+            _runtime.Audit.Write(refused ? "administrator rights: refused in Windows' question" : "administrator rights: " + ex.Message);
+            return refused ? (5, "Windows' question was answered with No at the target. Nothing was changed.") : (1, $"Windows did not start it with administrator rights: {ex.Message}. Nothing was changed.");
+        }
+
+        var reverted = _runtime.RunUndo();
+        reverted.AddRange(_runtime.StopCaptures());
+        _handingOverTo = AppInfo.Version;
+        _runtime.Audit.Write($"going on with administrator rights, allowed by the person at this PC; the session continues in a new window");
+        _ = Task.Run(async () =>
+        {
+            await Task.Delay(700); // let the answer reach the developer PC first
+            End(false);
+        });
+        return (0, "allowed: the session goes on with administrator rights in a few seconds (`list` then says admin). Run numbers continue." +
+                   (reverted.Count > 0 ? " Stopped or reverted before the restart: " + string.Join(", ", reverted) + " (turn on again if needed)." : ""));
+    }
+
+    [LibraryImport("user32.dll", StringMarshalling = StringMarshalling.Utf16)]
+    private static partial int MessageBoxW(nint owner, string text, string title, uint type);
+
+    [LibraryImport("user32.dll", StringMarshalling = StringMarshalling.Utf16)]
+    private static partial nint FindWindowW(string cls, string title);
+
+    [LibraryImport("user32.dll")]
+    private static partial int PostMessageW(nint window, uint message, nint w, nint l);
 
     private string PrepareReboot()
     {

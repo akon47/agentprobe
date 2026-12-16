@@ -181,7 +181,7 @@ internal sealed class TargetSession(SecureChannel channel, TargetRuntime runtime
             // A crash or hang that Windows logged since the last command is said now, whatever this command
             // was about: otherwise an agent only learns of it by asking (`crashes`) after every step.
             // Not after an answer meant to be read by a script as it is (`windows --hwnd`): they come with the next one.
-            if (!background && tool.Name is not ("history" or "result" or "events" or "end" or "reboot" or "selfupdate") && !(tool.Name == "windows" && args.Contains("--hwnd")))
+            if (!background && tool.Name is not ("history" or "result" or "events" or "end" or "reboot" or "selfupdate") && !(tool.Name == "windows" && args.Contains("--hwnd")) && !(tool.Name == "stat" && args.Contains("--hashes")))
             {
                 // On stdout: they are part of the answer, not errors. (Windows PowerShell 5.1 turns every stderr line
                 // of a program into an error record, which made each answer look like a failure.)
@@ -190,6 +190,8 @@ internal sealed class TargetSession(SecureChannel channel, TargetRuntime runtime
 
                 // And what the followed logs gained, and a window that stopped responding (with what it waits for).
                 SessionNotes.Report(runtime, ctx.Out, hangsShown: tool.Name is "stacks" or "windows" or "triage" or "freeze");
+                if (tool.Name != "blackbox") Blackbox.Report(runtime, ctx.Out);
+                DeviceTools.Report(ctx.Out);
             }
 
             _running.TryRemove(m.Id, out _);

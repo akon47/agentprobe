@@ -211,7 +211,7 @@ internal static class SessionNotes
             var w = group.First();
             var name = ProcessSnapshot.Take().FirstOrDefault(p => p.Pid == w.Pid)?.Name ?? "?";
             var why = notes == TextWriter.Null ? "" : InspectTools.WhyBlocked(runtime, w.Pid, (int)Win32.GetWindowThreadProcessId(w.Hwnd, out _));
-            notes.WriteLine($"[{name} (pid {w.Pid}) window \"{Format.Clip(w.Title, 50)}\" is NOT RESPONDING. {why} `stacks {w.Pid}` has every thread]");
+            notes.WriteLine($"[{name} (pid {w.Pid}) window \"{Format.Clip(w.Title, 50)}\" is NOT RESPONDING. {why} {(runtime.HangWatch?.Open(w.Pid) is { } caught ? $"Caught: `hangs show {caught.No}`" : $"`stacks {w.Pid}` has every thread")}]");
         }
     }
 }

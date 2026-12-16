@@ -15,7 +15,7 @@ internal sealed record GdiDisplay(int Number, string Name, RECT Rect, bool Prima
 /// What drives one display, from the active paths of QueryDisplayConfig: the monitor behind it (its EDID name, or
 /// none), how it is connected, and its refresh rate and HDR state.
 /// </summary>
-internal sealed record DisplayPath(string GdiName, string Monitor, bool NameFromEdid, string PnpId, string MonitorDevice, int OutputTechnology, double RefreshHz, string Hdr)
+internal sealed record DisplayPath(string GdiName, string Monitor, bool NameFromEdid, string PnpId, string MonitorDevice, int OutputTechnology, double RefreshHz, string Hdr, long Adapter = 0, uint SourceId = 0)
 {
     /// <summary>True when nothing identifies a monitor behind this output: no EDID and no monitor device.</summary>
     public bool NoMonitor => MonitorDevice.Length == 0 && PnpId.Length == 0 && !NameFromEdid;
@@ -126,7 +126,7 @@ internal static unsafe partial class DisplayInfo
                     hdr = (value & 2) != 0 ? "HDR on" : (value & 1) != 0 ? "HDR off (the display can do it)" : "no HDR";
                 }
 
-                result.Add(new DisplayPath(gdi, name, fromEdid, PnpIdOf(device), device, tech, den == 0 ? 0 : (double)num / den, hdr));
+                result.Add(new DisplayPath(gdi, name, fromEdid, PnpIdOf(device), device, tech, den == 0 ? 0 : (double)num / den, hdr, sourceAdapter, sourceId));
             }
         }
 
@@ -269,13 +269,105 @@ internal static unsafe partial class DisplayInfo
     /// </summary>
     public static string DuplicationCheck(string gdiName, int timeoutMs)
     {
+        var dup = OpenDuplication(gdiName, out var problem);
+        if (dup == 0) return problem;
+        try
+        {
+            var info = stackalloc byte[64];
+            nint resource = 0;
+            var watch = Stopwatch.StartNew();
+            var hr = ((delegate* unmanaged[Stdcall]<nint, uint, byte*, nint*, int>)Slot(dup, 8))(dup, (uint)timeoutMs, info, &resource); // AcquireNextFrame
+            var ms = watch.ElapsedMilliseconds;
+            if (hr == unchecked((int)0x887A0027)) // DXGI_ERROR_WAIT_TIMEOUT
+                return $"opens but gave NO FRAME in {Wait(timeoutMs)} (the first frame normally comes at once: a display that is not really shown, as on a PC without a monitor, gives none)";
+            if (hr < 0) return $"opens, but taking a frame failed: {Hr(hr)}";
+            var masked = *(int*)(info + 24) != 0; // ProtectedContentMaskedOut
+            if (resource != 0) Release(resource);
+            ((delegate* unmanaged[Stdcall]<nint, int>)Slot(dup, 14))(dup); // ReleaseFrame
+            return $"works: first frame after {ms} ms" + (masked ? "; protected content (DRM video) is blacked out in it" : "");
+        }
+        finally
+        {
+            Release(dup);
+        }
+    }
+
+    /// <summary>One picture in which something inside the area changed: when, and how much of the area (0 to 1).</summary>
+    public sealed record Frame(double At, double Share, int Accumulated);
+
+    /// <summary>
+    /// Waits for the pictures Windows composes for a display and keeps those that changed something inside an area (in
+    /// the display's own coordinates). Null with a reason when the display cannot be watched.
+    /// </summary>
+    public static List<Frame>? Watch(string gdiName, RECT area, TimeSpan length, CancellationToken ct, out string problem)
+    {
+        var dup = OpenDuplication(gdiName, out problem);
+        if (dup == 0) return null;
+        try
+        {
+            var frames = new List<Frame>();
+            var info = stackalloc byte[64];
+            var rects = new RECT[256];
+            var moves = new byte[256 * 24]; // DXGI_OUTDUPL_MOVE_RECT: the point it came from, the rectangle it went to
+            var size = Math.Max(1.0, (double)(area.Right - area.Left) * (area.Bottom - area.Top));
+            var start = Stopwatch.GetTimestamp();
+            var first = true;
+            while (Stopwatch.GetElapsedTime(start) < length && !ct.IsCancellationRequested)
+            {
+                nint resource = 0;
+                var hr = ((delegate* unmanaged[Stdcall]<nint, uint, byte*, nint*, int>)Slot(dup, 8))(dup, 100, info, &resource);
+                if (hr == unchecked((int)0x887A0027)) continue; // nothing changed
+                if (hr < 0)
+                {
+                    problem = $"it could not be watched to the end: {Hr(hr)}";
+                    return null;
+                }
+
+                var presented = *(long*)info;
+                if (presented != 0 && !first) // 0: only the mouse pointer moved. The first picture is the whole screen as it was.
+                {
+                    double changed = 0;
+                    void Add(RECT r)
+                    {
+                        var w = Math.Min(r.Right, area.Right) - Math.Max(r.Left, area.Left);
+                        var h = Math.Min(r.Bottom, area.Bottom) - Math.Max(r.Top, area.Top);
+                        if (w > 0 && h > 0) changed += (double)w * h;
+                    }
+
+                    uint bytes;
+                    fixed (RECT* r = rects)
+                        if (((delegate* unmanaged[Stdcall]<nint, uint, RECT*, uint*, int>)Slot(dup, 9))(dup, (uint)(rects.Length * sizeof(RECT)), r, &bytes) >= 0)
+                            for (var i = 0; i < bytes / sizeof(RECT); i++) Add(r[i]);
+                    fixed (byte* m = moves)
+                        if (((delegate* unmanaged[Stdcall]<nint, uint, byte*, uint*, int>)Slot(dup, 10))(dup, (uint)moves.Length, m, &bytes) >= 0)
+                            for (var i = 0; i < bytes / 24; i++) Add(*(RECT*)(m + (i * 24) + 8));
+                    if (changed > 0) frames.Add(new Frame((presented - start) / (double)Stopwatch.Frequency, Math.Min(1, changed / size), *(int*)(info + 16)));
+                }
+
+                first = false;
+                if (resource != 0) Release(resource);
+                ((delegate* unmanaged[Stdcall]<nint, int>)Slot(dup, 14))(dup);
+            }
+
+            return frames;
+        }
+        finally
+        {
+            Release(dup);
+        }
+    }
+
+    /// <summary>IDXGIOutputDuplication for a display, or 0 and why not.</summary>
+    private static nint OpenDuplication(string gdiName, out string problem)
+    {
+        problem = "";
         var iidFactory1 = new Guid("770aae78-f26f-4dba-a829-253c83d1b387");
         var iidOutput1 = new Guid("00cddea8-939b-4b83-a340-a685226666cc");
-        nint factory = 0, adapter = 0, output = 0, output1 = 0, device = 0, dup = 0;
+        nint factory = 0, adapter = 0, output = 0, output1 = 0, device = 0;
         try
         {
             var hr = CreateDXGIFactory1(&iidFactory1, &factory);
-            if (hr < 0) return $"cannot be checked: no DXGI factory ({Hr(hr)})";
+            if (hr < 0) return No($"cannot be checked: no DXGI factory ({Hr(hr)})", out problem);
             var desc = stackalloc byte[96];
             for (uint a = 0; adapter == 0 && a < 16; a++)
             {
@@ -299,35 +391,31 @@ internal static unsafe partial class DisplayInfo
                 if (adapter == 0) Release(candidate);
             }
 
-            if (output == 0) return "cannot be checked: no graphics adapter output drives this display (DXGI lists none for it)";
+            if (output == 0) return No("cannot be checked: no graphics adapter output drives this display (DXGI lists none for it)", out problem);
             hr = ((delegate* unmanaged[Stdcall]<nint, Guid*, nint*, int>)Slot(output, 0))(output, &iidOutput1, &output1);
-            if (hr < 0) return $"cannot be checked: the output has no IDXGIOutput1 ({Hr(hr)})";
+            if (hr < 0) return No($"cannot be checked: the output has no IDXGIOutput1 ({Hr(hr)})", out problem);
             hr = D3D11CreateDevice(adapter, 0, 0, 0, null, 0, 7, &device, null, null);
-            if (hr < 0) return $"cannot be checked: no Direct3D 11 device on its adapter ({Hr(hr)})";
+            if (hr < 0) return No($"cannot be checked: no Direct3D 11 device on its adapter ({Hr(hr)})", out problem);
+            nint dup;
             hr = ((delegate* unmanaged[Stdcall]<nint, nint, nint*, int>)Slot(output1, 22))(output1, device, &dup); // DuplicateOutput
-            if (hr < 0) return "does NOT open: " + Hr(hr);
-            var info = stackalloc byte[64];
-            nint resource = 0;
-            var watch = Stopwatch.StartNew();
-            hr = ((delegate* unmanaged[Stdcall]<nint, uint, byte*, nint*, int>)Slot(dup, 8))(dup, (uint)timeoutMs, info, &resource); // AcquireNextFrame
-            var ms = watch.ElapsedMilliseconds;
-            if (hr == unchecked((int)0x887A0027)) // DXGI_ERROR_WAIT_TIMEOUT
-                return $"opens but gave NO FRAME in {Wait(timeoutMs)} (the first frame normally comes at once: a display that is not really shown, as on a PC without a monitor, gives none)";
-            if (hr < 0) return $"opens, but taking a frame failed: {Hr(hr)}";
-            var masked = *(int*)(info + 24) != 0; // ProtectedContentMaskedOut
-            if (resource != 0) Release(resource);
-            ((delegate* unmanaged[Stdcall]<nint, int>)Slot(dup, 14))(dup); // ReleaseFrame
-            return $"works: first frame after {ms} ms" + (masked ? "; protected content (DRM video) is blacked out in it" : "");
+            if (hr < 0) return No("does NOT open: " + Hr(hr), out problem);
+            return dup;
         }
         catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException)
         {
-            return "cannot be checked: " + ex.Message;
+            return No("cannot be checked: " + ex.Message, out problem);
         }
         finally
         {
-            foreach (var p in new[] { dup, device, output1, output, adapter, factory })
+            foreach (var p in new[] { device, output1, output, adapter, factory })
                 if (p != 0) Release(p);
         }
+    }
+
+    private static nint No(string why, out string problem)
+    {
+        problem = why;
+        return 0;
     }
 
     private static string Wait(int ms) => ms % 1000 == 0 ? $"{ms / 1000} s" : $"{ms} ms";

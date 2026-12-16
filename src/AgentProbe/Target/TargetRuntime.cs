@@ -140,6 +140,18 @@ internal sealed class TargetRuntime
     /// <summary>A recording of what changes on the screen (`record`).</summary>
     public Tools.Recorder? Recorder { get; set; }
 
+    /// <summary>Catches programs that stop responding (`hangs on`).</summary>
+    public Tools.HangWatch? HangWatch { get; set; }
+
+    /// <summary>Notes what a person does in a program (`learn on`).</summary>
+    public Tools.Learner? Learner { get; set; }
+
+    /// <summary>Sees which files change (`changes on`).</summary>
+    public Tools.FolderChanges? FolderChanges { get; set; }
+
+    /// <summary>Keeps the last minutes of the PC (`blackbox on`).</summary>
+    public Tools.Blackbox? Blackbox { get; set; }
+
     public AccessTracer? Tracer { get; set; }
 
     public string? Label { get; set; }
@@ -154,6 +166,9 @@ internal sealed class TargetRuntime
     /// second argument) and restarts sharing from it with the session's approval and workspace. Returns what happens next.
     /// </summary>
     public Func<string, string, string>? UpdateTo { get; set; }
+
+    /// <summary>Asks the person at this PC to let agentprobe go on with administrator rights: whether they did, and what to say.</summary>
+    public Func<TimeSpan, string?, (int code, string text)>? Elevate { get; set; }
 
     /// <summary>Set by the host: ends sharing (optionally deleting the exe).</summary>
     public Action<bool>? RequestEnd { get; set; }
@@ -314,6 +329,10 @@ internal sealed class TargetRuntime
         foreach (var (name, stop) in new (string, Action)[]
                  {
                      ("watch", () => { var w = Watcher; Watcher = null; w?.Dispose(); if (w != null) stopped.Add("watch"); }),
+                     ("hang watch", () => { var h = HangWatch; HangWatch = null; h?.Dispose(); if (h != null) stopped.Add("hang watch"); }),
+                     ("learning", () => { var l = Learner; Learner = null; l?.Dispose(); if (l != null) stopped.Add("learning"); }),
+                     ("file watch", () => { var f = FolderChanges; FolderChanges = null; f?.Dispose(); if (f != null) stopped.Add("file watch"); }),
+                     ("blackbox", () => { var b = Blackbox; Blackbox = null; b?.Dispose(); if (b != null) stopped.Add("blackbox"); }),
                      ("screen recording", () => { var r = Recorder; Recorder = null; r?.Dispose(); if (r != null) stopped.Add("screen recording"); }),
                      ("debug-output capture", () => { var d = DebugCapture; DebugCapture = null; d?.Dispose(); if (d != null) stopped.Add("debug-output capture"); }),
                      ("access trace", () => { var t = Tracer; Tracer = null; t?.Dispose(); if (t != null) stopped.Add("access trace"); }),
@@ -381,6 +400,10 @@ internal sealed class TargetRuntime
                      () => DebugCapture?.Dispose(),
                      () => Watcher?.Dispose(),
                      () => Recorder?.Dispose(),
+                     () => HangWatch?.Dispose(),
+                     () => Blackbox?.Dispose(),
+                     () => FolderChanges?.Dispose(),
+                     () => Learner?.Dispose(),
                      () => Tracer?.Dispose(), // an ETW session left running would outlive this process
                      () =>
                      {

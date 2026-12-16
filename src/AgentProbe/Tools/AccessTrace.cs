@@ -44,8 +44,9 @@ internal sealed unsafe partial class AccessTracer : IDisposable
     /// </summary>
     private readonly ConcurrentDictionary<int, string> _names = new();
 
-    public AccessTracer(List<string> filter, bool files, bool registry, bool network, bool exceptions, bool stacks = false)
+    public AccessTracer(List<string> filter, bool files, bool registry, bool network, bool exceptions, bool stacks = false, bool portsOnly = false)
     {
+        PortsOnly = portsOnly;
         _filter = filter;
         Files = files;
         Registry = registry;
@@ -107,7 +108,7 @@ internal sealed unsafe partial class AccessTracer : IDisposable
         try
         {
             Fill(props, size);
-            var rc = StartTraceW(out _session, SessionName, props);
+            var rc = PortsOnly ? 5 : StartTraceW(out _session, SessionName, props);
             if (rc == 183) // a session from an earlier run that never stopped: take it down and start clean
             {
                 Fill(props, size);
@@ -116,13 +117,25 @@ internal sealed unsafe partial class AccessTracer : IDisposable
                 rc = StartTraceW(out _session, SessionName, props);
             }
 
+            foreach (var p in ProcessSnapshot.Take()) _names[p.Pid] = p.Name;
+            if (rc == 5 && Exceptions)
+            {
+                // No trace session without administrator rights; but a .NET process tells its own user's programs
+                // about its exceptions itself, on its diagnostics port.
+                foreach (var (asked, what) in new[] { (Files, "files"), (Registry, "registry"), (Network, "DNS lookups"), (Network, "TCP connects") })
+                    if (asked) Refused[what] = 5;
+                Ports = true;
+                LookForPorts();
+                _ports = new Timer(_ => LookForPorts(), null, 1000, 1000);
+                return null;
+            }
+
             if (rc == 5) return "needs agentprobe elevated on the target (ETW kernel providers are admin-only). Ask the person there to start it with Run as administrator.";
             if (rc != 0) return $"could not start the trace session (error {rc}).";
 
             // File: FILENAME | OP_END | CREATE. Registry: everything (its volume is modest).
             var file = FileProvider;
             var reg = RegistryProvider;
-            foreach (var p in ProcessSnapshot.Take()) _names[p.Pid] = p.Name;
             var proc = ProcessProvider;
             // Windows may let the session start and then refuse a provider (the kernel ones need administrator
             // rights where the session itself does not): what was refused is not traced, and every answer says so.
@@ -197,6 +210,55 @@ internal sealed unsafe partial class AccessTracer : IDisposable
     /// <summary>What Windows refused to trace, with its error code.</summary>
     public readonly Dictionary<string, uint> Refused = [];
 
+    /// <summary>The exceptions come from the diagnostics port of each .NET process, not from a trace session of Windows.</summary>
+    public bool Ports { get; private set; }
+
+    /// <summary>--ports: use those ports although Windows would allow a trace session.</summary>
+    private bool PortsOnly { get; }
+
+    private Timer? _ports;
+    private readonly ConcurrentDictionary<int, EventPipe?> _portSessions = new(); // null: it refused, not asked again
+
+    /// <summary>The watched processes that have no such port (.NET Framework, or no .NET at all), by name.</summary>
+    public List<string> WithoutPort() => WatchedRunning().Where(p => !_answered.ContainsKey(p.pid)).Select(p => $"{p.name} ({p.pid})").ToList();
+
+    /// <summary>Connects to every watched process that offers its diagnostics port and is not connected yet (also ones started since).</summary>
+    private readonly ConcurrentDictionary<int, bool> _answered = new(); // had a session, also when it is closed by now
+
+    private void LookForPorts()
+    {
+        foreach (var pid in EventPipe.Available())
+        {
+            if (pid == Environment.ProcessId || _portSessions.ContainsKey(pid) || !Watched(pid)) continue;
+            if (!_portSessions.TryAdd(pid, null)) continue;
+            try
+            {
+                // Keyword Exception (with the stack of the throw, which the runtime always adds), level error.
+                _portSessions[pid] = EventPipe.Start(pid, [("Microsoft-Windows-DotNETRuntime", 0x8000, 2)], e => PortEvent(pid, e), why => Stat("port: " + why));
+                _answered[pid] = true;
+            }
+            catch (IOException ex)
+            {
+                Stat("port refused: " + ex.Message);
+            }
+        }
+    }
+
+    private void PortEvent(int pid, EventPipe.Event e)
+    {
+        Interlocked.Increment(ref Events);
+        if (e.Id != 80) return; // ExceptionThrown: type, message, ...
+        FirstException.TryAdd(pid, e.TimeUtc);
+        var type = EventPipe.Text(e.Payload, out var used);
+        var message = EventPipe.Text(e.Payload.AsSpan(used), out _).ReplaceLineEndings(" ");
+        if (type.Length == 0) return;
+        var what = message.Length > 0 ? $"{type}: {message}" : type;
+        _ = Watched(pid); // names the process for the rows
+        Count(pid, ".NET throw", what, 0xE0434352);
+        Burst(pid, what, e.TimeUtc);
+        if (Stacks && e.Stack.Length > 0) _throwStacks.TryAdd((_processes.TryGetValue(pid, out var known) ? known.name : pid.ToString(), what), (pid, e.Stack, true, DateTime.UtcNow));
+    }
+
     private void Enabled(string what, uint rc)
     {
         if (rc != 0) Refused[what] = rc;
@@ -262,6 +324,9 @@ internal sealed unsafe partial class AccessTracer : IDisposable
 
     public void Dispose()
     {
+        _ports?.Dispose();
+        foreach (var p in _portSessions.Values) p?.Dispose();
+        _portSessions.Clear();
         if (_session == 0) return;
         Stop();
         _session = 0;
@@ -751,6 +816,8 @@ internal sealed unsafe partial class AccessTracer : IDisposable
                           " (an exception thrown earlier may not have been seen: a runtime takes the trace a moment after the start)\n");
         }
 
+        if (Ports && WithoutPort() is { Count: > 0 } none && _filter.Count > 0)
+            sb.Append($"no exceptions can be seen of {string.Join(", ", none.Take(6))}{(none.Count > 6 ? $" and {none.Count - 6} more" : "")}: not .NET Core 3 or later (.NET Framework needs agentprobe elevated on the target)\n");
         var lost = QueryLost();
         var lostNote = lost > 0 ? $"[{lost} events/buffers were dropped under load, so accesses may be missing from this report]\n" : "";
         if (all.Count == 0)
@@ -862,13 +929,14 @@ internal sealed unsafe partial class AccessTracer : IDisposable
     }
 
     /// <summary>Names instruction pointers of a live process: a .NET method by its signature, other code as module+offset.</summary>
-    private static Dictionary<ulong, string>? NameFrames(int pid, List<ulong> addresses, out string? problem, out long pausedMs)
+    internal static Dictionary<ulong, string>? NameFrames(int pid, List<ulong> addresses, out string? problem, out long pausedMs)
     {
         problem = null;
         pausedMs = 0;
-        var sw = System.Diagnostics.Stopwatch.StartNew();
         try
         {
+            ManagedThreads.Warm(pid); // what reading needs is loaded while the process still runs
+            var paused = System.Diagnostics.Stopwatch.StartNew();
             using var target = Microsoft.Diagnostics.Runtime.DataTarget.AttachToProcess(pid, true); // paused while it is read
             var modules = target.EnumerateModules().Select(m => (start: m.ImageBase, end: m.ImageBase + (ulong)m.ImageSize, name: Path.GetFileNameWithoutExtension(m.FileName ?? "?"))).ToList();
             using var runtime = target.ClrVersions.FirstOrDefault()?.CreateRuntime();
@@ -885,7 +953,7 @@ internal sealed unsafe partial class AccessTracer : IDisposable
                 names[a] = m.name != null ? $"{m.name}+0x{a - m.start:X}" : $"0x{a:X}";
             }
 
-            pausedMs = sw.ElapsedMilliseconds;
+            pausedMs = paused.ElapsedMilliseconds;
             return names;
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
@@ -931,7 +999,7 @@ internal static class AccessTraceTools
     [
         new("trace", "Capture", "Which file, registry, DNS and connect attempts FAIL for a process (Process Monitor, summarized)",
             """
-            trace start [process names or pids ...] [--files] [--registry] [--network] [--exceptions [--stacks]]
+            trace start [process names or pids ...] [--files] [--registry] [--network] [--exceptions [--stacks] [--ports]]
             trace [--grep TEXT] [--status denied|notfound|dns|refused|thrown] [--max 40]     report so far
             trace stop                                                                 final report and stop
               Start it, reproduce the problem, then read the report: every failed open/create/query grouped by result,
@@ -951,6 +1019,9 @@ internal static class AccessTraceTools
               named by reading the live process (it is paused for a moment, the answer says how long), so they
               must be asked for while it still runs.
               Without --files/--registry/--network/--exceptions all four are traced.
+              Without administrator rights the exceptions of .NET Core 3 and later still come, from the diagnostics
+              port each such process offers to programs of its own user (--ports uses it in any case); .NET
+              Framework needs an elevated target.
               Files and registry need agentprobe elevated on the target; Windows may allow the DNS and TCP part
               without. What Windows refused is named in every answer ("NOT traced: ..."): failures of those kinds
               are missing, not absent. The trace session is stopped when the agentprobe session ends.
@@ -960,7 +1031,7 @@ internal static class AccessTraceTools
 
     private static async Task<int> TraceAsync(ToolContext ctx, string[] args)
     {
-        var a = ArgParser.Parse(args, "files", "registry", "network", "exceptions", "stacks", "debug");
+        var a = ArgParser.Parse(args, "files", "registry", "network", "exceptions", "stacks", "ports", "debug");
         var sub = a.Positionals.Count > 0 ? a.Positionals[0].ToLowerInvariant() : "report";
         var max = a.GetInt("max", 40); // before anything is stopped: a bad value refuses the whole command
         var tracer = ctx.Runtime.Tracer;
@@ -971,7 +1042,8 @@ internal static class AccessTraceTools
                 tracer?.Dispose();
                 var everything = !a.Flag("files") && !a.Flag("registry") && !a.Flag("network") && !a.Flag("exceptions");
                 if (a.Flag("stacks") && !(everything || a.Flag("exceptions"))) return ctx.Fail("trace: --stacks is about .NET exceptions: it goes with --exceptions (or with tracing everything).");
-                tracer = new AccessTracer(a.Positionals.Skip(1).ToList(), everything || a.Flag("files"), everything || a.Flag("registry"), everything || a.Flag("network"), everything || a.Flag("exceptions"), a.Flag("stacks"));
+                if (a.Flag("ports") && !a.Flag("exceptions")) return ctx.Fail("trace: --ports is about .NET exceptions: it goes with --exceptions.");
+                tracer = new AccessTracer(a.Positionals.Skip(1).ToList(), everything || a.Flag("files"), everything || a.Flag("registry"), everything || a.Flag("network"), everything || a.Flag("exceptions"), a.Flag("stacks"), a.Flag("ports"));
                 var error = tracer.Start();
                 if (error != null)
                 {
@@ -995,6 +1067,8 @@ internal static class AccessTraceTools
                 }
 
                 ctx.Out.WriteLine($"tracing what fails ({tracer.Traced}) for {tracer.Description}. Reproduce the problem, then run `agentprobe trace`." +
+                                  (tracer.Ports ? "\n.NET exceptions come from the diagnostics port of each process (agentprobe is not elevated there): .NET Core 3 and later only" +
+                                                  (tracer.WithoutPort() is { Count: > 0 } none && a.Positionals.Count > 1 ? $"; none from {string.Join(", ", none.Take(6))}, which {(none.Count == 1 ? "has" : "have")} no such port" : "") + "." : "") +
                                   (tracer.NotTraced.Length > 0 ? $"\nNOT traced: {tracer.NotTraced}." : "") + ready);
                 return 0;
             }

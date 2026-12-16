@@ -1006,7 +1006,7 @@ internal static partial class Cli
         }
 
         var list = new StringBuilder();
-        foreach (var (name, summary, _) in topics) list.Append("  guide ").Append(name.PadRight(9)).Append(summary).Append('\n');
+        foreach (var (name, summary, _) in topics) list.Append("  guide ").Append(name.PadRight(11)).Append(summary).Append('\n');
         topic = topic?.Trim().ToLowerInvariant();
         if (string.IsNullOrEmpty(topic))
         {
@@ -1047,9 +1047,11 @@ internal static class LocalRunner
         if (tool.Name is "reboot" or "end") return Write(error, $"{tool.Name} is not available for -t local.");
 
         // Every -t local call is a new process, so anything that remembers state between calls cannot work here.
-        var stateful = tool.Name is "watch" or "dbg" or "trace" or "start" or "jobs" or "logs" or "history" or "result" or "crashdumps" or "wpr" or "freeze" or "limit" or "hold" or "follow" or "record" or "report"
+        var stateful = tool.Name is "watch" or "dbg" or "trace" or "start" or "jobs" or "logs" or "history" or "result" or "crashdumps" or "wpr" or "freeze" or "limit" or "hold" or "follow" or "record" or "report" or "hangs" or "blackbox" or "changes" or "fill" or "learn"
                        || (tool.Name == "read" && args.Contains("--new"))
-                       || (tool.Name == "envsnap" && (args.Contains("--save") || args.Contains("--diff")))
+                       || (tool.Name == "devices" && args.FirstOrDefault() is "on" or "off")
+                       || (tool.Name == "display" && args.FirstOrDefault() is "set" or "reset")
+                       || (tool.Name is "envsnap" or "heap" && (args.Contains("--save") || args.Contains("--diff")))
                        || (tool.Name is "ui" or "screenshot" && args.Contains("--diff"))
                        || (tool.LoudWhen?.Invoke(args) == true)
                        || (tool.Name == "firewall" && args.Contains("--auto"))

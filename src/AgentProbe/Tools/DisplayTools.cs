@@ -9,7 +9,7 @@ namespace AgentProbe.Tools;
 /// a screen capture gets frames, and what the window in front does with the screen. One command instead of three
 /// PowerShell queries and a P/Invoke script.
 /// </summary>
-internal static class DisplayTools
+internal static partial class DisplayTools
 {
     private const string MonitorClass = "{4d36e96e-e325-11ce-bfc1-08002be10318}";
 
@@ -18,6 +18,12 @@ internal static class DisplayTools
         new("display", "Desktop", "Displays and monitors: which monitor is connected how, no monitor at all, can the screen be captured, full screen",
             """
             display
+            display modes [N]                                                  what a display can be set to
+            display set [N] [--resolution 1280x720] [--hz 60] [--scale 150] [--for 1m]      display reset
+              `set` changes display N (default: the primary one) for a test: does the app fit a small screen, is it
+              sharp at 150%? It is put back after --for, with `display reset`, and at the end of the session. If
+              agentprobe on the target is killed instead, a resolution stays until the person signs out, and a
+              scale until it is changed in Settings.
               Per display (numbered as `screenshot --display N`): resolution, position, scale, refresh rate, HDR,
               the monitor behind it with its name from the EDID and how it is connected (HDMI, DisplayPort, built
               in, USB, a virtual display driver), the graphics adapter, and whether desktop duplication (what
@@ -26,7 +32,18 @@ internal static class DisplayTools
               the monitors Windows remembers that are not connected now (a dummy plug or capture dongle that was
               there before), Remote Desktop, and the window in front: full screen or not, and whether Windows
               reports an exclusive full-screen Direct3D app. Takes up to a second per display.
-            """, (ctx, _) => Task.FromResult(Display(ctx))) { Quiet = true },
+            """, (ctx, args) =>
+            {
+                var a = ArgParser.Parse(args);
+                return Task.FromResult(a.Positionals.FirstOrDefault()?.ToLowerInvariant() switch
+                {
+                    null => args.Length == 0 ? Display(ctx) : ctx.Fail("display: options belong to `display set`, for example: display set 1 --scale 150 --for 1m."),
+                    "set" => Set(ctx, a),
+                    "reset" => Reset(ctx),
+                    "modes" => ListModes(ctx, a),
+                    var other => ctx.Fail($"display: unknown subcommand '{other}'. Use set, reset, modes, or nothing for what there is."),
+                });
+            }) { Quiet = true, LoudWhen = args => args.FirstOrDefault() is "set" or "reset" },
     ];
 
     private static int Display(ToolContext ctx)

@@ -53,12 +53,21 @@ This is the short guide. Topics to read when you need them are listed at the end
 | Did it restart after its own update? | `wait --restart <name> --timeout 5m` (the same program only, not its setup; says when the old one ended, with its exit code, and the new pid) |
 | What is using the CPU? The GPU? Which thread? | `top` (`--gpu`), `threads <pid>` (`--grep <name>`, `--by-name`) |
 | Is it frozen? Where is it stuck? | `windows` (NOT RESPONDING), `stacks <pid>` (what each thread waits for and who holds it; `! DEADLOCK`; .NET frames), then `dump <pid>` |
+| It hangs sometimes, when nobody looks? | `hangs on MyApp` (stacks and a dump, taken while it hangs), `hangs show 1` |
+| What happened just before it went wrong? | `blackbox on MyApp` (keeps the last 10 minutes; a crash or a hang saves them), `blackbox --at "14:32"`, `blackbox show 1` |
+| Does it make a sound? Does the picture stutter? | `audio MyApp --for 5s` (level, every break), `fps --window MyApp` (new pictures a second, every standstill) |
+| The person there can show how it happens | `learn on MyApp`, they do it, `learn off > steps.txt`, `run steps.txt --repeat 50` |
+| Somebody else has to look at it, or later | `bundle MyApp --logs <folder> --since 2h` (specs, crashes, logs, dumps, stacks, screens in one zip) |
+| It needs administrator rights | `elevate --why "..."` (the person there is asked; the session goes on elevated) |
+| Which files did that write? | `changes on "%LOCALAPPDATA%\MyApp"`, do it, `changes` |
 | Which function and line of MY code is that? | `stacks <pid> --symbols <your build output folder>` (names from the PDBs on this PC; nothing is pushed) |
+| Which function uses the processor? | `stacks <pid> --sample 10s` (share of each function; .NET and native, no administrator rights) |
 | Is it leaking memory / handles / GDI objects? | `watch start <name>` ... run scenario for 2+ minutes ... `watch`; `handles <pid> --names --interval 30s` (which file, key or object); `handles <pid> --gdi` (which GDI kind); `vmmap <pid> --interval 30s` |
 | Is a driver leaking kernel memory? | `mem --pool --interval 60s` (the tag that grows, and the driver file it is in) |
 | .NET app: how many objects of a type are alive, and what holds them? | `heap <name> --windows`, `heap <name> --live --type "A,B"`, `heap <name> --why <Type>`, `heap <name> --show <Type> --fields a,b` |
+| It grows: objects of which type? | `heap <name> --save a`, do the thing 20 times, `heap <name> --diff a` (the type that has 20 more), then `--why <Type>` |
 | Which file or registry access fails? | `trace start <name>` ... reproduce ... `trace` (needs an elevated target) |
-| Nothing happens and nothing is logged (an exception the app swallows)? | `trace start <name> --exceptions --stacks` ... reproduce ... `trace` (every .NET exception thrown, caught or not, and the method that threw it) |
+| Nothing happens and nothing is logged (an exception the app swallows)? | `trace start <name> --exceptions --stacks` ... reproduce ... `trace` (every .NET exception thrown, caught or not, and the method that threw it; .NET Core 3 and later also without administrator rights) |
 | Did it crash? Why? | `crashes`, then `crashes --why [app]` (reads the dump: the exception, its thread and stack, the .NET exception; says first when a newer crash or hang left no dump); `events --level error`, `watch` (exit codes), `crashdumps on` before reproducing |
 | Did the PC itself crash, reset or lose power ("a blue screen sometimes")? | `crashes --system`, `boots`, `events --around unexpected --all-logs` (see `guide system`) |
 | Which driver, which device? Is the card there, at what PCIe link? Too hot? | `drivers`, `devices --grep <VEN_xxxx\|name> --long`, `devices --pcie` (which slot or root port each card is on), `sensors`; what WAS plugged in: `devices --history --grep <name>` |
@@ -69,8 +78,7 @@ This is the short guide. Topics to read when you need them are listed at the end
 | Can this installed build write that log line? | `stat <exe or dll> --strings <regex>` |
 | Who holds this file open? "Already running"? | `locks <file>`, `locks --object Local\MyApp.SingleInstance` |
 | Can it reach the server? Who listens on the port? | `net check host:port`, `net --listen`, `net --name <app>`; `trace start <app>` (failed DNS lookups and connects) |
-| What does the app do when its server hangs, or on a weak PC? | `freeze <pid> --for 30s`, `limit <pid> --cores 1 --memory 300MB` (put back at `--off` and at `end`) |
-| ... when its file is in use, or the network is gone? | `hold <file> --for 30s` (others get a sharing violation), `firewall block <exe>` / `unblock` (elevated target) |
+| What does the app do when its server hangs, its device is unplugged, the disk is full, the line is slow, the file is in use, on a weak PC or a small screen? | `freeze`, `devices off`, `fill`, `limit`, `hold`, `firewall block`, `display set`: each is put back by itself (`guide conditions`) |
 | How long does it take to start? | `start --measure --exe <path>` (first window, ready for input, CPU settled) |
 | What did the installer / update change? | `envsnap --save before` ... `envsnap --diff before` (`--dir`, `--reg`) |
 | What is in this window? Press a button, fill a field | `ui <window>` (controls as text with their state), `ui click <name>`, `ui set <name> <text>`, `ui get <name>`, `ui rclick` / `dblclick` |
@@ -115,7 +123,7 @@ agentprobe kill app            # by force
   deleted at `end`. One file pushed to a name without an extension goes into a folder of that name
   (`push .\pub\Probe.exe probe` gives `probe\Probe.exe`); the answer says where it went. A pushed `.ps1` that is
   UTF-8 with non-ASCII text and no byte-order mark gets one (Windows PowerShell 5.1 reads it wrongly without), and
-  the answer says so. Rights are those of whoever started agentprobe on the target; you cannot elevate remotely.
+  the answer says so. Rights are those of whoever started agentprobe on the target; only the person there can raise them (`elevate` asks).
 - Lengths of time are written 30s, 10m, 2h, 6h30m or 7d.
 
 ## A test as one command
@@ -135,6 +143,9 @@ show ui get "#result" --window MyApp
 `agentprobe run steps.txt` answers `ok: 8 steps in 9.4s` after the output of the `show` step. When a step fails
 it stops there and prints that step's output, the target's `windows` and the path of a screenshot. Fix, run it
 again: one turn each time instead of eight. `try` in front of a step lets it fail; `sleep 500ms` pauses.
+For a bug that comes now and then: `run steps.txt --repeat 200` (or `--for 2h`) stops at the first round that fails,
+with the evidence of that moment; `--keep-going` counts how often; `--watch MyApp` adds whether it leaks.
+`--on LAB-PC01,LAB-PC02` runs it on several PCs at once and puts their answers side by side.
 `agentprobe run --help` has the rest.
 
 ## Exit codes
@@ -374,6 +385,26 @@ Connections to 127.0.0.1 work without an answer; once answered, the rule stays f
 is up, the program it is about may not react to mouse input or to requests to close its windows (seen with the
 firewall prompt; `ui click` still worked), so answer or dismiss it before concluding that the app is broken.
 
+<!-- topic: conditions | making the PC misbehave for a test: no device, a slow line, a full disk, a hung server, a small screen -->
+
+# Conditions for a test
+
+Each of these is put back after its `--for`, with its `--off` (`reset`, `on`), and at the end of the session.
+
+| The app meets | Command |
+|---|---|
+| a server or helper that hangs | `freeze <pid> --for 30s` (it answers nothing; what does the other side do?) |
+| a weak PC, too little memory | `limit <pid> --cores 1 --priority below --memory 300MB` |
+| a slow line | `limit <pid> --upload 100KB`, set BEFORE it connects: connections that are open already are not slowed. Only what it sends; Windows cannot slow what a program receives |
+| no network | `firewall block <exe>`, `firewall unblock <exe>` (administrator rights) |
+| a full disk | `fill D: --leave 10MB --for 2m` (reserves the space, writes nothing). Better a drive only the app uses: on the one Windows runs from everything meets the full disk, so at least 200MB stay free there |
+| a file in use | `hold <file> --for 30s` (others get a sharing violation; `--allow-read`) |
+| a device that is unplugged | `devices off "USB Capture" --for 10s` (administrator rights). It is Device Manager's "Disable": programs are asked first, and one that does not let go of the device prevents it |
+| a small or scaled screen | `display set --resolution 1366x768 --for 1m`, `display set --scale 150 --for 1m`, then `screenshot`; `display modes` lists what there is |
+
+They go well with `run --repeat`: the condition, the action and `expect` in one steps file. Look at the app while the
+condition lasts (`expect --ui`, `windows`), and once more after it: does it recover by itself?
+
 <!-- topic: system | the PC as a whole: blue screens, resets and power loss, drivers and devices, temperatures -->
 ## Blue screens, resets, drivers and devices
 
@@ -442,6 +473,7 @@ agentprobe handles MyApp --interval 30s    # which handle type grows
 agentprobe heap MyApp --windows                    # .NET: window objects per type: COUNT, SHOWN, CLOSED (closed but still referenced)
 agentprobe heap MyApp --live --type EditorWindow   # .NET: how many are still referenced (closed 20, expect 0)
 agentprobe heap MyApp --why EditorWindow           # .NET: what keeps one alive, root first
+agentprobe heap MyApp --save a                     # ... repeat the action 20 times ... heap MyApp --diff a: the types that have more now
 agentprobe dump MyApp --full --keep-remote # native heap, or a 32-bit .NET app: the dump stays on the target
                                            # (it is often gigabytes); without --keep-remote it comes to this PC
 ```
@@ -451,6 +483,7 @@ Frozen window:
 agentprobe windows                        # NOT RESPONDING (a process stopped with `freeze` shows SUSPENDED)
 agentprobe stacks MyApp                   # "> waits for ..." under each stack; "! DEADLOCK:" when threads wait for each other
 agentprobe stacks MyApp --tid 4128 --frames 40   # the UI thread, deeper
+agentprobe stacks MyApp --sample 10s       # where the CPU time goes, by function
 agentprobe dump MyApp --full --keep-remote       # only if that does not say enough
 ```
 

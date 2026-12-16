@@ -76,6 +76,14 @@ internal static class NetTools
     }
 
     /// <summary>True when any process listens on that TCP port, on any address (IPv4 or IPv6). Does not connect to it.</summary>
+    /// <summary>This PC's addresses on agentprobe's own connections to other PCs (not loopback).</summary>
+    public static HashSet<System.Net.IPAddress> OwnRemoteLocalAddresses() => Connections()
+        .Where(c => c.Pid == Environment.ProcessId && c.State == 5 && System.Net.IPAddress.TryParse(c.Local, out var ip) && !System.Net.IPAddress.IsLoopback(ip))
+        .Select(c => System.Net.IPAddress.Parse(c.Local)).ToHashSet();
+
+    /// <summary>How many TCP connections to other PCs a process has open.</summary>
+    public static int OpenToOthers(int pid) => Connections().Count(c => c.Pid == pid && c.State == 5 && System.Net.IPAddress.TryParse(c.Remote, out var ip) && !System.Net.IPAddress.IsLoopback(ip));
+
     public static bool IsListening(int port) => Connections().Any(c => c.Proto.StartsWith("tcp", StringComparison.Ordinal) && c.State == 2 && c.LocalPort == port);
 
     private static string State(int s) => s switch

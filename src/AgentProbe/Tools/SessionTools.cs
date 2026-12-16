@@ -56,6 +56,15 @@ internal static class SessionTools
               settings that tools changed are reverted; commands and background jobs that are running are no longer
               followed, which is why --force is needed while there are any.
             """, SelfUpdateAsync),
+        new("elevate", "Session", "Ask the person at the target to let the session go on with administrator rights",
+            """
+            elevate [--why "to read the driver's log"] [--timeout 2m] [--force]
+              A box on the target says who asks and why; when the person there agrees, Windows asks them too (UAC), and
+              agentprobe goes on there with administrator rights: same approval, workspace and run numbers. Windows'
+              question can only be answered at that PC. What this session changed is put back first, and captures (watch, trace, blackbox ...)
+              end. Commands and jobs that are running are no longer followed, so --force is needed while there are any.
+              Exit 5: refused. Exit 124: nobody answered. Only for an account that is an administrator there.
+            """, ElevateAsync),
         new("end", "Session", "End the session: stop jobs, delete the workspace, close agentprobe on the target",
             """
             end [--remove-exe]
@@ -302,6 +311,43 @@ internal static class SessionTools
         {
             return ctx.Fail("selfupdate: " + ex.Message);
         }
+    }
+
+    private static Task<int> ElevateAsync(ToolContext ctx, string[] args)
+    {
+        var a = ArgParser.Parse(args, "force");
+        if (Environment.IsPrivilegedProcess)
+        {
+            ctx.Out.WriteLine("agentprobe has administrator rights on the target already");
+            return Task.FromResult(0);
+        }
+
+        if (ctx.Runtime.Elevate == null) return Task.FromResult(ctx.Fail("elevate: not available here (only inside a shared session)."));
+        if (!CanElevate()) return Task.FromResult(ctx.Fail($"elevate: {Environment.UserName} is not an administrator on the target (or Windows' account control is off there). Somebody has to start agentprobe there from an administrator's account. Nothing was changed."));
+        var wait = a.GetDuration("timeout") ?? TimeSpan.FromMinutes(2);
+        if (wait < TimeSpan.FromSeconds(1) || wait > TimeSpan.FromMinutes(30)) return Task.FromResult(ctx.Fail("elevate: --timeout is from 1s to 30m."));
+        var jobs = ctx.Runtime.Jobs.List().Count(j => j.ExitCode == null);
+        var runs = ctx.Runtime.History().Count(r => r.ExitCode == null && !r.BeforeReboot && r.Tool != "elevate");
+        if ((jobs > 0 || runs > 0) && !a.Flag("force"))
+        {
+            ctx.Err.WriteLine($"elevate: {runs} command(s) and {jobs} background job(s) are running in this session; they run on, but are no longer followed afterwards. Wait for them or stop them, or pass --force. Nothing was changed.");
+            return Task.FromResult(4);
+        }
+
+        return Task.Run(() =>
+        {
+            var (code, text) = ctx.Runtime.Elevate(wait, a.Get("why"));
+            (code == 0 ? ctx.Out : ctx.Err).WriteLine("elevate: " + text);
+            return code;
+        });
+    }
+
+    /// <summary>An administrator's account whose programs run with the rights taken away (the usual state with account control on).</summary>
+    private static unsafe bool CanElevate()
+    {
+        using var me = System.Security.Principal.WindowsIdentity.GetCurrent();
+        int type;
+        return Native.Win32.GetTokenInformation(me.Token, 18, &type, 4, out _) && type == 3; // TokenElevationType, TokenElevationTypeLimited
     }
 
     private static Task<int> EndAsync(ToolContext ctx, string[] args)

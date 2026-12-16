@@ -854,6 +854,60 @@ Start-Sleep 7200
     Check 'drivers: without --all, the non-Microsoft ones and how many were left out' ($r.Out -match '^(\d+) kernel drivers running as services; (\d+) not from Microsoft .*?, (\d+) from Microsoft left out' -and [int]$Matches[2] + [int]$Matches[3] -eq [int]$Matches[1]) ($r.Out -split "`n" | Select-Object -First 1)
 
     $pnp = @(Get-PnpDevice -PresentOnly)
+    # Pictures a second: a window that draws a new one every 50 ms and stands still for 400 ms after every 40th.
+    if (-not $SkipInput) {
+        $fpsScript = Join-Path $work 'fps.ps1'
+        @"
+Add-Type -ReferencedAssemblies System.Windows.Forms, System.Drawing @'
+using System; using System.Diagnostics; using System.Drawing; using System.Windows.Forms; using System.Threading;
+public class F : Form { int n; public F() { Text = "ApFps"; ClientSize = new Size(400, 300); DoubleBuffered = true; StartPosition = FormStartPosition.Manual; Location = new Point(100, 100); }
+ protected override bool ShowWithoutActivation { get { return true; } }
+ protected override void OnPaint(PaintEventArgs e) { e.Graphics.Clear(Color.FromArgb(n * 37 % 255, n * 91 % 255, 80)); }
+ public static void Go(int seconds, string ready) { var f = new F(); f.TopMost = true; f.Show(); System.IO.File.WriteAllText(ready, "1"); timeBeginPeriod(1); var w = Stopwatch.StartNew(); double next = 0; int round = 0;
+  while (w.Elapsed.TotalSeconds < seconds) { Application.DoEvents(); if (w.Elapsed.TotalMilliseconds >= next) { f.n++; f.Refresh(); next += 50; if (++round % 40 == 0) { Thread.Sleep(400); next = w.Elapsed.TotalMilliseconds; } } Thread.Sleep(1); } }
+ [System.Runtime.InteropServices.DllImport("winmm.dll")] static extern int timeBeginPeriod(int n); }
+'@
+[F]::Go(60, `$args[0])
+"@ | Set-Content $fpsScript -Encoding UTF8
+        $fpsApp = Start-Process powershell -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$fpsScript`"", "`"$work\fps-ready.txt`"" -WindowStyle Hidden -PassThru; $script:extra += $fpsApp
+        1..300 | ForEach-Object { if (-not (Test-Path "$work\fps-ready.txt")) { Start-Sleep -Milliseconds 200 } }
+        $r = AP -t local fps --window 'ApFps' --for 8s
+        if ($r.Out -match 'cannot be watched') { Write-Host "  skipped: $($r.Out.Trim())" -ForegroundColor Yellow }
+        else {
+            $long = @([regex]::Matches($r.Out, '(\d+) ms at [\d.]+s') | ForEach-Object { [int]$_.Groups[1].Value } | Where-Object { $_ -ge 350 })
+            Check 'fps: the time between two pictures of a window that draws every 50 ms, and each time it stood still for 400 ms' ($r.Code -eq 0 -and $r.Out -match 'usually (4\d|5\d|6\d)\.\d ms apart' -and $long.Count -ge 3) $r.Out
+        }
+        Stop-Process -Id $fpsApp.Id -Force -ErrorAction SilentlyContinue
+    }
+    $r = AP -t local fps --window 'NoSuchWindowZz'
+    Check 'fps of a window that is not there: an error' ($r.Code -ne 0 -and $r.Out -match 'no window matches') $r.Out
+
+    # Sound: the playback devices Windows has, and (where there is one and nobody to hear it) a quiet tone with two breaks.
+    $play = @(Get-ChildItem 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render' -ErrorAction SilentlyContinue | Where-Object { $_.GetValue('DeviceState') -eq 1 })   # 1: active (Windows 11 shows a Bluetooth headset's two as one)
+    $r = AP -t local audio --for 500ms
+    if ((Get-Service AudioSrv -ErrorAction SilentlyContinue).Status -ne 'Running') { Check 'audio: no sound service, and it says so' ($r.Code -ne 0 -and $r.Out -match 'sound service|NO playback device') $r.Out }
+    elseif ($play.Count -eq 0) { Check 'audio: no playback device, and it says so' ($r.Out -match 'NO playback device') $r.Out }
+    else { $shownPlay = ([regex]::Matches($r.Out, '(?m)^play   ')).Count; Check 'audio: the playback devices Windows has, and not agentprobe itself' ($shownPlay -ge 1 -and $shownPlay -le $play.Count -and $r.Out -notmatch 'agentprobe\.exe') "Windows: $($play.Count) / $($r.Out)" }
+    $r = AP -t local audio $helper.Id --for 300ms
+    Check 'audio of a program that plays nothing: exit 1' ($r.Code -eq 1) "$($r.Code) $($r.Out)"
+    if (-not $SkipInput -and $play.Count -gt 0) {
+        $toneScript = Join-Path $work 'tone.ps1'
+        @'
+$rate = 48000; $ms = New-Object IO.MemoryStream; $w = New-Object IO.BinaryWriter $ms
+$parts = @(@(1000,1),@(200,0),@(1000,1),@(100,0),@(800,1)); $n = [int](3100 * $rate / 1000)
+$w.Write([Text.Encoding]::ASCII.GetBytes('RIFF')); $w.Write([int](36 + $n*2)); $w.Write([Text.Encoding]::ASCII.GetBytes('WAVEfmt ')); $w.Write([int]16); $w.Write([int16]1); $w.Write([int16]1); $w.Write([int]$rate); $w.Write([int]($rate*2)); $w.Write([int16]2); $w.Write([int16]16); $w.Write([Text.Encoding]::ASCII.GetBytes('data')); $w.Write([int]($n*2))
+$i = 0; foreach ($p in $parts) { for ($k = 0; $k -lt $p[0]*$rate/1000; $k++) { $w.Write([int16]($p[1] * 328 * [Math]::Sin(2*[Math]::PI*440*$i/$rate))); $i++ } }
+$ms.Position = 0; $sp = New-Object Media.SoundPlayer $ms; Set-Content '__WORK__\tone-ready.txt' 1
+while (-not (Test-Path '__WORK__\tone-go.txt')) { Start-Sleep -Milliseconds 20 }; $sp.PlaySync(); Start-Sleep 20
+'@.Replace('__WORK__', $work) | Set-Content $toneScript -Encoding UTF8
+        $toner = Start-Process powershell -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$toneScript`"" -WindowStyle Hidden -PassThru; $script:extra += $toner
+        1..300 | ForEach-Object { if (-not (Test-Path "$work\tone-ready.txt")) { Start-Sleep -Milliseconds 200 } }
+        Start-Process powershell -ArgumentList '-NoProfile', '-Command', "Start-Sleep 1; Set-Content '$work\tone-go.txt' 1" -WindowStyle Hidden
+        $r = AP -t local audio $toner.Id --for 10s
+        Check 'audio: the level of a tone, and both breaks in it with their length' ($r.Code -eq 0 -and $r.Out -match '-(39|40|41) dB; from .* with 2 silences in between: (19\d|20\d) ms at \S+s, (9\d|10\d) ms at ') $r.Out
+        Stop-Process -Id $toner.Id -Force -ErrorAction SilentlyContinue
+    }
+
     $r = AP -t local devices
     if ($r.Out -match '^(\d+) devices present, (\d+) with a problem') {
         Check 'devices: as many present devices as Get-PnpDevice' (Near ([double]$Matches[1]) $pnp.Count 0 2) "got $($Matches[1]), Windows $($pnp.Count)"
@@ -1128,10 +1182,16 @@ Start-Sleep 7200
     Stop-Process -Id $native.Id -Force
     $ps32 = "$env:WINDIR\SysWOW64\WindowsPowerShell\v1.0\powershell.exe"
     if (Test-Path $ps32) {
-        $x86 = Start-Process $ps32 -ArgumentList '-NoProfile', '-Command', 'Start-Sleep 60' -WindowStyle Hidden -PassThru; Start-Sleep 2
+        $x86 = Start-Process $ps32 -ArgumentList '-NoProfile', '-Command', 'Start-Sleep 60' -WindowStyle Hidden -PassThru; Wait-Settled $x86.Id
         $r = AP -t local heap $x86.Id
         Check 'heap: a 32-bit process is refused with the reason, nothing is guessed' ($r.Code -ne 0 -and $r.Out -match 'is a 32-bit process') "$($r.Code) $($r.Out)"
+        $r = AP -t local stacks $x86.Id
+        Check 'stacks of a 32-bit .NET process: its native frames, and that its .NET ones cannot be read from a 64-bit program' ($r.Code -eq 0 -and $r.Out -match '(?m)^\s+ntdll!(Nt|Zw)\w+' -and $r.Out -match '32-bit runtime') $r.Out
         Stop-Process -Id $x86.Id -Force
+        $ping32 = Start-Process "$env:WINDIR\SysWOW64\PING.EXE" -ArgumentList '-n', '60', '127.0.0.1' -WindowStyle Hidden -PassThru; $script:extra += $ping32
+        $r = $null; 1..50 | ForEach-Object { if (-not $r -or $r.Out -notmatch 'SleepEx') { if ($r) { Start-Sleep -Milliseconds 200 }; $r = AP -t local stacks $ping32.Id } }
+        Check 'stacks of a 32-bit process: from the system call through KERNELBASE and the program down to the start of the thread' ($r.Code -eq 0 -and $r.Out -match '(?s)ntdll!(Nt|Zw)DelayExecution\+0x\w+\s+KERNELBASE!SleepEx\+0x\w+.*PING\+0x.*KERNEL32!BaseThreadInitThunk') $r.Out
+        Stop-Process -Id $ping32.Id -Force -ErrorAction SilentlyContinue
     }
 
     # A click must not land outside the desktop, and the coordinates `ui` prints can be passed as they are.
@@ -1284,7 +1344,7 @@ public static class CredPrompt {
     $second = Get-Process apwait -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($second) {
         $script:extra += $second
-        $swapper = Start-Process powershell -ArgumentList '-NoProfile', '-Command', "Start-Sleep 3; Stop-Process -Id $($second.Id) -Force; Start-Process '$work\apwait.exe' -ArgumentList '-n','40','127.0.0.1' -WindowStyle Hidden" -WindowStyle Hidden -PassThru
+        $swapper = Start-Process powershell -ArgumentList '-NoProfile', '-Command', "Start-Sleep 3; Start-Process '$work\apwait.exe' -ArgumentList '-n','40','127.0.0.1' -WindowStyle Hidden; Start-Sleep 2; Stop-Process -Id $($second.Id) -Force" -WindowStyle Hidden -PassThru
         $script:extra += $swapper
         $r = AP -t local wait --exit apwait --timeout 30s
         Check 'wait --exit by name: ends when the ones that ran have ended, though a new one of that name started; the answer names it' ($r.Code -eq 0 -and $r.Out -match "apwait\.exe pid $($second.Id) ended at" -and $r.Out -match 'meanwhile a new apwait\.exe pid \d+ started') "$($r.Code) $($r.Out)"
@@ -1549,6 +1609,18 @@ Add-Type -ReferencedAssemblies PresentationFramework, PresentationCore, WindowsB
     $r = AP -t local run $stepsFile
     Start-Sleep -Milliseconds 300
     Check 'run: a line that is not a command means nothing is run' ($r.Code -eq 2 -and $r.Out -match "line 2: 'nosuchcommandzz' is not a command" -and $r.Out -match 'Nothing was run' -and -not (Test-Path $clickFile)) "$($r.Code) $($r.Out)"
+    # The list again and again: where it stops, what it says of the round that failed, {n}, and a step that gets slower.
+    $rep = Join-Path $work 'repeat.txt'
+    Set-Content $rep "exec -- 'if ({n} -eq 4) { Write-Output `"broke in round {n}`"; exit 9 }'`nshow expect --file `"$file`"" -Encoding UTF8
+    (Get-Content $rep -Raw).Replace('exec -- ', 'exec ') | Set-Content $rep -Encoding UTF8
+    $r = AP -t local run $rep --repeat 3
+    Check 'run --repeat: all rounds good: the last round''s show output, one ok line and how long a round took' ($r.Code -eq 0 -and $r.Out -match '(?m)^ok: 3 rounds of 2 steps in ' -and $r.Out -match '(?m)^a round took \S+ \(median; ' -and ([regex]::Matches($r.Out, '(?m)^> ')).Count -eq 1) $r.Out
+    $r = AP -t local run $rep --repeat 9 --no-evidence
+    Check 'run --repeat: stops at the first round that fails, with its number, its output and its exit code' ($r.Code -eq 9 -and $r.Out -match '(?m)^round 4 FAILED after ' -and $r.Out -match '(?m)^broke in round 4' -and $r.Out -match '(?m)^3 of 4 rounds passed, 1 failed') "$($r.Code) $($r.Out)"
+    $r = AP -t local run $rep --repeat 6 --keep-going --no-evidence
+    Check 'run --repeat --keep-going: the rounds after it run too' ($r.Code -eq 9 -and $r.Out -match '(?m)^5 of 6 rounds passed, 1 failed') "$($r.Code) $($r.Out)"
+    $r = AP -t local run $rep --keep-going
+    Check 'run --keep-going without --repeat: refused, nothing run' ($r.Code -eq 2 -and $r.Out -match 'Nothing was run') "$($r.Code) $($r.Out)"
     [void](AP -t local ui set '#inputBox' 'hello ui' --window 'AP Verify Window')
     $r = AP -t local ui click 'NoSuchControlZz' --window 'AP Verify Window'
     Check 'ui: "no such control" names the window that was looked in' ($r.Code -ne 0 -and $r.Out -match "no control 'NoSuchControlZz' in window `"AP Verify Window`"") $r.Out
@@ -1566,6 +1638,8 @@ Add-Type -ReferencedAssemblies PresentationFramework, PresentationCore, WindowsB
     Check 'ui click invoked the button (app saw the text)' ((Test-Path $clickFile) -and ((Get-Content $clickFile -Raw -Encoding UTF8) -eq 'clicked:hello ui')) "$($c.Out) / file: $(if (Test-Path $clickFile) { Get-Content $clickFile -Raw -Encoding UTF8 })"
 
     # An action says what it changed on the screen, so that no second command is needed to find out.
+    # What another program shows meanwhile (the person's browser and its link preview) is listed with its name, rightly: once more then.
+    1..6 | ForEach-Object { if ($c.Out -match ' pid (\d+)\)' -and [int]$Matches[1] -ne $form.Id) { Start-Sleep 1; $c = AP -t local ui click 'Press me' --window 'AP Verify Window' } }
     Check 'ui click says so when nothing changed on the screen' ($c.Out -match '(?m)^no change seen within \d+(\.\d+)?s \(windows, and this window''s controls\)') $c.Out
     $s = AP -t local ui click 'Check me' --window 'AP Verify Window'
     Check 'ui click says which control reads differently afterwards, and what it read before' ($s.Out -match '(?m)^changed within \d' -and $s.Out -match '(?m)^\s+~ CheckBox "Check me" #checkBox \((un)?checked\)\s+\(was \((un)?checked\)\)\s*$') $s.Out
@@ -2412,9 +2486,15 @@ Write-Output 'script-done'
                     $third = AP -t verify ui 'AP Verify Window' --diff
                     Check 'ui --diff: the first look is the whole listing and says why; then only what changed; then nothing' ($first.Out -match 'nothing to compare with' -and $first.Out -match 'Button "Press me"' -and $second.Out -match '1 change since the last `ui` of it' -and $second.Out -match '(?m)^~ Edit.* #inputBox =diff me' -and $second.Out -notmatch 'Press me' -and $third.Out -match 'nothing changed among its \d+ listed controls') "$($first.Out)`n$($second.Out)`n$($third.Out)"
                     $d1 = Join-Path $work 'd1.png'; $d2 = Join-Path $work 'd2.png'; $d3 = Join-Path $work 'd3.png'
-                    $whole = AP -t verify screenshot --window 'AP Verify Window' -o $d1
-                    [void](AP -t verify ui set '#inputBox' 'other pixels' --window 'AP Verify Window' --no-watch); Start-Sleep -Milliseconds 400
-                    $changed = AP -t verify screenshot --window 'AP Verify Window' --diff -o $d2
+                    # When the person at the PC changes the window in front meanwhile, the title bar is drawn in another
+                    # colour and is rightly part of what changed (the region then starts at 0,0): once more then.
+                    $changed = $null
+                    foreach ($i in 1..5) {
+                        if ($changed -and $changed.Out -notmatch 'ago: 0,0 ') { break }
+                        $whole = AP -t verify screenshot --window 'AP Verify Window' -o $d1
+                        [void](AP -t verify ui set '#inputBox' "other pixels $i" --window 'AP Verify Window' --no-watch); Start-Sleep -Milliseconds 400
+                        $changed = AP -t verify screenshot --window 'AP Verify Window' --diff -o $d2
+                    }
                     $wholeSize = if ($whole.Out -match '(\d+)x(\d+) PNG') { @([int]$Matches[1], [int]$Matches[2]) } else { @(0, 0) }
                     Check 'screenshot --diff: after a change, the picture is only the part that changed' ((Test-Path $d2) -and $changed.Out -match 'only the part that changed' -and $changed.Out -match '(\d+)x(\d+) PNG' -and [int]$Matches[1] -lt $wholeSize[0] -and [int]$Matches[2] -lt ($wholeSize[1] / 2)) "$($whole.Out)`n$($changed.Out)"
                     [void](AP -t verify ui click 'Show cover' --window 'AP Verify Window' --no-watch)
@@ -2574,7 +2654,7 @@ while (`$true) {
     if (Test-Path '$work\victim-allocate.txt') {
         Remove-Item '$work\victim-allocate.txt'
         try { 1..40 | ForEach-Object { [void]`$chunks.Add((New-Object byte[] (20MB))) }; Set-Content '$work\victim-result.txt' "allocated `$(`$chunks.Count)" }
-        catch { Set-Content '$work\victim-result.txt' "out of memory after `$(`$chunks.Count)" }
+        catch { `$n = `$chunks.Count; `$chunks.Clear(); [GC]::Collect(); Set-Content '$work\victim-result.txt' "out of memory after `$n" }   # freed first: at its limit the next allocation of PowerShell itself would end it
         `$chunks.Clear(); [GC]::Collect()
     }
 }
@@ -2677,6 +2757,7 @@ public static class ApHang {
                 $r = AP -t verify ps $helper.Id
                 Check 'a window that responds is not called hung' ($hangHandle -and $r.Out -notmatch 'ApVerify Hang') "$hangWindow`n$($r.Out)"
                 if ($hangHandle) {
+                    $caught = AP -t verify hangs on $hang.Id --after 1s
                     Set-Content "$work\hang-go.txt" 'go'
                     $windowsSaysHung = $false
                     1..60 | ForEach-Object { if (-not $windowsSaysHung) { Start-Sleep -Milliseconds 500; $windowsSaysHung = [ApVerify.Hung]::IsHungAppWindow([IntPtr][Convert]::ToInt64($hangHandle, 16)) } }
@@ -2684,12 +2765,282 @@ public static class ApHang {
                         Write-Host '  skipped: Windows did not call the blocked window hung within 30 seconds here.' -ForegroundColor Yellow
                     } else {
                         $r = AP -t verify ps $helper.Id
-                        Check 'a window that stopped responding is told with the next answer, with what its thread waits for' ($r.Code -eq 0 -and $r.Out -match "\[powershell\.exe \(pid $($hang.Id)\) window `"ApVerify Hang`" is NOT RESPONDING\." -and $r.Out -match 'critical ?section' -and $r.Out.Contains("stacks $($hang.Id)")) $r.Out
+                        Check 'a window that stopped responding is told with the next answer, with what its thread waits for' ($r.Code -eq 0 -and $r.Out -match "\[powershell\.exe \(pid $($hang.Id)\) window `"ApVerify Hang`" is NOT RESPONDING\." -and $r.Out -match 'critical ?section[^\r\n]*(`hangs show 1`|stacks \d+)') $r.Out
                         $r = AP -t verify ps $helper.Id
                         Check 'it is told once, not with every answer' ($r.Out -notmatch 'ApVerify Hang') $r.Out
                     }
+                    # The same hang, caught by itself while nobody asked: the program's method it is stuck in, and a dump.
+                    $list = ''; 1..30 | ForEach-Object { if ($list -notmatch '(?m)^\s+(no )?dump') { Start-Sleep -Milliseconds 500; $list = (AP -t verify hangs).Out } }
+                    $dumpFile = [regex]::Match($list, '(?m)^\s+dump (.+\.dmp)\s*$').Groups[1].Value
+                    Check 'hangs: a program that stopped responding was caught, with the method it is stuck in and a dump' ($caught.Code -eq 0 -and $list -match "(?m)^#1 .* powershell\.exe \(pid $($hang.Id)\) `"ApVerify Hang`": still not responding\." -and $dumpFile -and (Test-Path $dumpFile) -and (Get-Item $dumpFile).Length -gt 1MB) $list
+                    $shown = (AP -t verify hangs show 1).Out
+                    Check 'hangs show: every thread, and that the window thread was in the same place a moment later' ($shown -match 'UI thread' -and $shown -match 'RtlEnterCriticalSection' -and $shown -match '1\.5s later \(the same place: stuck there\)') $shown
+                    Stop-Process -Id $hang.Id -Force -ErrorAction SilentlyContinue; Start-Sleep 2
+                    $off = (AP -t verify hangs off).Out
+                    Check 'hangs: how the hang ended' ($off -match '(?m)^#1 .*: ended \S+ later, still hanging' -and $off -match 'no longer catching hangs') $off
                 }
                 Stop-Process -Id $hang.Id -Force -ErrorAction SilentlyContinue
+
+                # ------------------------------------------------------------------ blackbox: the minutes before
+                # A program that ran for a while ends with an access violation's code: the stretch before is kept, with
+                # its start in it, and the next answer says so, once.
+                $r = AP -t verify blackbox show
+                Check 'blackbox show when it is not on: says so' ($r.Code -ne 0 -and $r.Out -match 'not on') $r.Out
+                $r = AP -t verify blackbox on --interval 500ms
+                Wait-Until { (AP -t verify blackbox).Out -match '\d+ looks' }
+                $doomed = Start-Process powershell -ArgumentList '-NoProfile', '-Command', 'Start-Sleep 5; exit -1073741819' -WindowStyle Hidden -PassThru; $script:extra += $doomed
+                $said = ''; 1..60 | ForEach-Object { if ($said -notmatch '\[blackbox kept ') { Start-Sleep -Milliseconds 500; $said = (AP -t verify ps $helper.Id).Out } }
+                Check 'blackbox: a program that ended with a crash code: the next answer says that the time before was kept' ($r.Code -eq 0 -and $said -match "\[blackbox kept what came before this: .*powershell\.exe\($($doomed.Id)\) ended with .*0xC0000005.*``blackbox show \d+``\]") $said
+                $no = [regex]::Match($said, 'blackbox show (\d+)').Groups[1].Value
+                $again = (AP -t verify ps $helper.Id).Out
+                Check 'blackbox: that is said once' ($again -notmatch "ended with .*``blackbox show $no``") $again
+                $r = AP -t verify blackbox show $no --all-events
+                Check 'blackbox show: the program''s start and its exit in order, between lines of load' ($r.Code -eq 0 -and $r.Out -match "(?s)\d\d:\d\d:\d\d\s+\d+%.*start powershell\.exe\($($doomed.Id)\).*\d\d:\d\d:\d\d\s+\d+%.*exit  powershell\.exe\($($doomed.Id)\) code .*0xC0000005") $r.Out
+                $killed = Start-Process powershell -ArgumentList '-NoProfile', '-Command', 'Start-Sleep 60' -WindowStyle Hidden -PassThru
+                Wait-Until { (AP -t verify blackbox --all-events).Out -match "start powershell\.exe\($($killed.Id)\)" }
+                Stop-Process -Id $killed.Id -Force
+                Wait-Until { (AP -t verify blackbox --all-events).Out -match "exit  powershell\.exe\($($killed.Id)\)" }
+                $r = AP -t verify blackbox --all-events
+                Check 'blackbox: a program that somebody ended (exit code -1) is no crash' ($r.Out -match "exit  powershell\.exe\($($killed.Id)\)" -and $r.Out -notmatch "\($($killed.Id)\) ended with") $r.Out
+                $r = AP -t verify blackbox --at (Get-Date).AddHours(-3).ToString('yyyy-MM-dd HH:mm:ss')
+                Check 'blackbox --at a time before it was on: an error, not an empty answer' ($r.Code -ne 0 -and $r.Out -match 'is not in what is kept') $r.Out
+                [void](AP -t verify blackbox off)
+
+                # ------------------------------------------------------------------ push again: only what differs; changes
+                $tree = Join-Path $work 'push-tree'; New-Item -ItemType Directory "$tree\sub" | Out-Null
+                1..4 | ForEach-Object { Set-Content "$tree\sub\f$_.txt" "file $_" }
+                Set-Content "$tree\set.json" 'one'
+                $r = AP -t verify push $tree again
+                Check 'push a folder: all of it, the first time' ($r.Code -eq 0 -and $r.Out -match '\(5 files, ') $r.Out
+                $there = [regex]::Match($r.Out, 'pushed folder -> (.+?) \(').Groups[1].Value
+                $on = AP -t verify changes on $there
+                $r = AP -t verify push $tree again
+                Check 'push it again unchanged: nothing is sent' ($r.Code -eq 0 -and $r.Out -match 'nothing to push: all 5 files are there already') $r.Out
+                Set-Content "$tree\set.json" 'another text'; Remove-Item "$tree\sub\f1.txt"; Set-Content "$tree\sub\new.txt" 'new'
+                $r = AP -t verify push $tree again
+                Check 'push it again after a change: only the files that differ are sent, and one that is only there is said to stay' ($r.Code -eq 0 -and $r.Out -match '3 of 5 files are there already' -and $r.Out -match '1 other file is only in the folder there' -and $r.Out -match '\(2 files sent, ' -and (Get-Content "$there\set.json") -eq 'another text' -and (Test-Path "$there\sub\f1.txt")) $r.Out
+                Remove-Item "$there\sub\f2.txt"; Rename-Item "$there\sub\f3.txt" 'f33.txt'; Set-Content "$there\passing.tmp" 'x'; Start-Sleep 1; Remove-Item "$there\passing.tmp"
+                Wait-Until { (AP -t verify changes).Out -match '1 made and deleted again' } 20
+                $r = AP -t verify changes
+                Check 'changes: one new, one changed, one renamed, one deleted, and one that came and went is only counted' ($on.Code -eq 0 -and $r.Out -match ': 1 new, 1 changed, 1 renamed, 1 deleted; 1 made and deleted again' -and $r.Out -match '(?m)^\+ .*sub\\new\.txt\s*$' -and $r.Out -match '(?m)^~ .*set\.json\s*$' -and $r.Out -match '(?m)^> .*f33\.txt  \(was sub\\f3\.txt\)' -and $r.Out -match '(?m)^- .*f2\.txt\s*$' -and $r.Out -notmatch 'passing') $r.Out
+                $r = AP -t verify changes off; $r = AP -t verify changes
+                Check 'changes when it is off: says so' ($r.Code -ne 0 -and $r.Out -match 'not on') $r.Out
+
+                # ------------------------------------------------------------------ elevate (the box itself needs a person at the PC)
+                $r = AP -t verify elevate --timeout 0s
+                if (([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+                    Check 'elevate with administrator rights: says that it has them, asks nobody' ($r.Code -eq 0 -and $r.Out -match 'has administrator rights on the target already') $r.Out
+                } else { Check 'elevate: a time that makes no sense, or an account that cannot: an error, nobody is asked' ($r.Code -eq 2 -and $r.Out -match '--timeout is from|is not an administrator') "$($r.Code) $($r.Out)" }
+
+                # ------------------------------------------------------------------ run --on: the same steps on several PCs
+                # One PC under its two names stands for two: what a process says of itself differs, the rest is the same.
+                $several = Join-Path $work 'several.txt'
+                Set-Content $several @("exec 'Start-Sleep 2'", "show exec 'Write-Output same'", "show exec 'Write-Output `$PID'") -Encoding UTF8
+                $r = AP run $several --on "verify,$env:COMPUTERNAME"
+                Check 'run --on: a line for each PC, the answers that are the same once, the others side by side' ($r.Code -eq 0 -and $r.Out -match '(?m)^verify\s+ok\s' -and $r.Out -match "(?m)^$env:COMPUTERNAME\s+ok\s" -and $r.Out -match 'the same on 2 PCs\]\s+same' -and $r.Out -match 'DIFFERENT:' -and $r.Out -match 'ok on all 2 PCs') $r.Out
+                $r = AP run $several --on 'verify,no-such-pc' --no-evidence
+                Check 'run --on: a PC that is not there fails, the other one''s result stands' ($r.Code -ne 0 -and $r.Out -match '(?m)^verify\s+ok\s' -and $r.Out -match '(?m)^no-such-pc\s+FAILED' -and $r.Out -match '1 of 2 PCs passed') "$($r.Code) $($r.Out)"
+
+                # ------------------------------------------------------------------ fill: a full disk, and limit --upload
+                $r = AP -t verify fill $env:SystemDrive --leave 1MB --for 1m
+                Check 'fill: the drive Windows runs from is not filled to the brim' ($r.Code -ne 0 -and $r.Out -match 'Nothing was changed') $r.Out
+                if ($isElevated = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+                    # A small disk of its own: filled for real, and a program that writes to it meets the full disk.
+                    $mount = Join-Path $work 'small'; New-Item -ItemType Directory $mount | Out-Null
+                    @("create vdisk file=`"$work\small.vhdx`" maximum=200", "select vdisk file=`"$work\small.vhdx`"", 'attach vdisk', 'create partition primary', 'format fs=ntfs quick label=apv', 'assign') | Set-Content "$work\vd.txt" -Encoding ASCII
+                    $dp = (diskpart /s "$work\vd.txt" | Out-String)
+                    $vol = Get-Volume -ErrorAction SilentlyContinue | Where-Object { $_.FileSystemLabel -eq 'apv' -and $_.DriveLetter } | Select-Object -First 1
+                    if (-not $vol) { Write-Host "  skipped: no small disk could be made here. $dp" -ForegroundColor Yellow }
+                    else {
+                        $drive = "$($vol.DriveLetter):"
+                        $r = AP -t verify fill $drive --leave 5MB
+                        $free = (New-Object IO.DriveInfo $drive).AvailableFreeSpace / 1MB
+                        $why = ''; try { [IO.File]::WriteAllBytes("$drive\big.bin", (New-Object byte[] (20MB))) } catch { $why = '0x{0:X8}' -f $_.Exception.InnerException.HResult }
+                        Check 'fill: what was to stay free is free, and writing more than that meets a full disk' ($r.Code -eq 0 -and $free -gt 3 -and $free -lt 7 -and $why -eq '0x80070070') "free $free MB, error $why / $($r.Out)"
+                        Remove-Item "$drive\big.bin" -ErrorAction SilentlyContinue
+                        $r = AP -t verify fill --off
+                        Check 'fill --off: the space is back and no file is left' ($r.Code -eq 0 -and (New-Object IO.DriveInfo $drive).AvailableFreeSpace -gt 100MB -and -not (Get-ChildItem "$drive\" -Filter 'agentprobe-fill*')) $r.Out
+                    }
+                    "select vdisk file=`"$work\small.vhdx`"`r`ndetach vdisk" | Set-Content "$work\vd2.txt" -Encoding ASCII; [void](diskpart /s "$work\vd2.txt")
+                }
+                if (-not $SkipInput) {
+                    # A program that sends to the gateway as fast as it can, slowed before it opens its socket. The network card's own counter tells.
+                    $gateway = (Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Sort-Object RouteMetric | Select-Object -First 1)
+                    $sender = Join-Path $work 'sender.ps1'
+                    @'
+param($to, $work)
+Set-Content "$work\sender-ready.txt" 1; while (-not (Test-Path "$work\sender-go.txt")) { Start-Sleep -Milliseconds 50 }
+$b = New-Object byte[] 1400; $u = New-Object Net.Sockets.UdpClient; $u.Connect($to, 9); $w = [Diagnostics.Stopwatch]::StartNew()
+while ($w.Elapsed.TotalSeconds -lt 12) { for ($i = 0; $i -lt 10; $i++) { try { [void]$u.Send($b, $b.Length) } catch { } }; [Threading.Thread]::Sleep(1) }
+'@ | Set-Content $sender -Encoding UTF8
+                    if ($gateway -and $gateway.NextHop -ne '0.0.0.0') {
+                        $sp = Start-Process powershell -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$sender`"", $gateway.NextHop, "`"$work`"" -WindowStyle Hidden -PassThru; $script:extra += $sp
+                        1..300 | ForEach-Object { if (-not (Test-Path "$work\sender-ready.txt")) { Start-Sleep -Milliseconds 100 } }
+                        $rate = { $n = Get-NetAdapterStatistics -Name (Get-NetAdapter -InterfaceIndex $gateway.ifIndex).Name; $a = $n.SentBytes; $w = [Diagnostics.Stopwatch]::StartNew(); Start-Sleep 2; ((Get-NetAdapterStatistics -Name $n.Name).SentBytes - $a) / 1MB / $w.Elapsed.TotalSeconds }
+                        $r = AP -t verify limit $sp.Id --upload 300KB
+                        Set-Content "$work\sender-go.txt" 1; Start-Sleep 1
+                        $slow = & $rate; $r2 = AP -t verify limit $sp.Id --off; $fast = & $rate
+                        if ($fast -lt 1.5) { Write-Host "  skipped: the sender gets only $([Math]::Round($fast, 2)) MB/s out here without a limit." -ForegroundColor Yellow }
+                        else { Check 'limit --upload: a program sends no more than that, and as before when it is lifted' ($r.Code -eq 0 -and $r2.Code -eq 0 -and $slow -lt 0.8 -and $slow -lt $fast / 2) "limited $slow MB/s, then $fast MB/s / $($r.Out) $($r2.Out)" }
+                        Stop-Process -Id $sp.Id -Force -ErrorAction SilentlyContinue
+                    }
+                }
+
+                # ------------------------------------------------------------------ learn: what somebody does, as steps
+                # A form is filled in with mouse and keyboard; the steps that come back do the same to a fresh one. What
+                # went into the password field must not be in them.
+                if (-not $SkipInput) {
+                    $learnForm = Join-Path $work 'learn-form.ps1'
+                    @'
+Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+$f = New-Object Windows.Forms.Form; $f.Text = 'Learn Test'; $f.Width = 420; $f.Height = 360; $f.StartPosition = 'Manual'; $f.Left = 200; $f.Top = 200; $f.TopMost = $true
+$t = New-Object Windows.Forms.TextBox; $t.Name = 'customer'; $t.Left = 20; $t.Top = 20; $t.Width = 200
+$p = New-Object Windows.Forms.TextBox; $p.Name = 'secret'; $p.Left = 20; $p.Top = 60; $p.Width = 200; $p.UseSystemPasswordChar = $true
+$b = New-Object Windows.Forms.Button; $b.Name = 'save'; $b.Text = 'Save it'; $b.Left = 20; $b.Top = 100
+$l = New-Object Windows.Forms.ListBox; $l.Name = 'list'; $l.Left = 20; $l.Top = 140; $l.Height = 90; [void]$l.Items.AddRange(@('one','two','three'))
+$s = New-Object Windows.Forms.Label; $s.Name = 'status'; $s.Text = 'nothing'; $s.Left = 20; $s.Top = 250; $s.Width = 350
+$b.Add_Click({ $s.Text = "saved $($t.Text) / $($l.SelectedItem)" })
+$f.Controls.AddRange(@($t, $p, $b, $l, $s)); [void]$f.ShowDialog()
+'@ | Set-Content $learnForm -Encoding UTF8
+                    $newForm = { $p = Start-Process powershell -ArgumentList '-NoProfile', '-STA', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-File', "`"$learnForm`"" -PassThru; [void](AP -t local wait --window 'Learn Test' --timeout 60s); Start-Sleep 1; $p }
+                    $click = { param($name) $o = (AP -t local ui get $name --window 'Learn Test').Out; if ($o -match '@(\d+),(\d+)') { [void](AP -t local click $Matches[1] $Matches[2] --screen) }; Start-Sleep 1 }
+                    $lf = & $newForm; $script:extra += $lf
+                    $on = AP -t verify learn on $lf.Id
+                    & $click '#customer'; [void](AP -t local type 'Kim Co'); Start-Sleep 1
+                    & $click '#secret'; [void](AP -t local type 'topsecret'); Start-Sleep 1
+                    & $click 'two'; & $click '#save'
+                    $first = (AP -t local ui get '#status' --window 'Learn Test').Out
+                    $learned = AP -t verify learn off
+                    Stop-Process -Id $lf.Id -Force; Start-Sleep 1
+                    Check 'learn: the clicks by name, the text of a field, and not the password' ($on.Code -eq 0 -and $learned.Out -match '(?m)^ui set "#customer" "Kim Co" --window "Learn Test"' -and $learned.Out -match '(?m)^ui click two ' -and $learned.Out -match '(?m)^ui click "#save" ' -and $learned.Out -notmatch 'topsecret' -and $learned.Out -match '# a password field') $learned.Out
+                    Set-Content "$work\learned.txt" $learned.Out -Encoding UTF8
+                    $lf = & $newForm; $script:extra += $lf
+                    $r = AP -t verify run "$work\learned.txt"
+                    $again = (AP -t local ui get '#status' --window 'Learn Test').Out
+                    Check 'learn: run with those steps does the same again' ($r.Code -eq 0 -and $first -match '"saved Kim Co / two"' -and $again -match '"saved Kim Co / two"') "first: $first / again: $again / $($r.Out)"
+                    Stop-Process -Id $lf.Id -Force -ErrorAction SilentlyContinue
+                }
+                $r = AP -t verify learn
+                Check 'learn when it is off: says so' ($r.Code -ne 0 -and $r.Out -match 'not on') $r.Out
+
+                # ------------------------------------------------------------------ bundle
+                $blogs = Join-Path $work 'blogs'; New-Item -ItemType Directory $blogs | Out-Null
+                Set-Content "$blogs\new.log" 'written now'; Set-Content "$blogs\old.log" 'written long ago'; (Get-Item "$blogs\old.log").LastWriteTime = (Get-Date).AddDays(-3)
+                $r = AP -t verify bundle $helper.Id --logs $blogs --since 1h --no-screens -o "$work\bundle.zip"
+                $un = Join-Path $work 'bundle'; if (Test-Path "$work\bundle.zip") { Expand-Archive "$work\bundle.zip" $un }
+                $empty = @(Get-ChildItem $un -Recurse -File -ErrorAction SilentlyContinue | Where-Object Length -lt 5)
+                Check 'bundle: one zip with the facts about the PC and the program, the log of that time and not the old one, and an index' ($r.Code -eq 0 -and $empty.Count -eq 0 -and (Test-Path "$un\triage.txt") -and (Test-Path "$un\events.txt") -and (Get-Content "$un\program.txt" -Raw) -match "pid $($helper.Id)" -and (Get-Content "$un\logs\new.log") -eq 'written now' -and -not (Test-Path "$un\logs\old.log") -and (Get-Content "$un\index.txt" -Raw) -match 'new\.log') "$($r.Out) / empty: $($empty.Name)"
+                $r = AP -t verify bundle --logs "$work\no-such-folder"
+                Check 'bundle with a log folder that is not there: an error, nothing collected' ($r.Code -ne 0 -and $r.Out -match 'does not exist' -and $r.Out -match 'Nothing was collected') $r.Out
+
+                # ------------------------------------------------------------------ display set
+                # Another resolution for a moment (not on a PC somebody is using); a program started then sees it, and the old one after.
+                $r = AP -t verify display set --resolution 1234x567
+                Check 'display set to a resolution the display does not have: refused, with the nearest ones' ($r.Code -ne 0 -and $r.Out -match '1234x567' -and $r.Out -match '\d+x\d+, ' -and $r.Out -match 'Nothing was changed') $r.Out
+                $r = AP -t verify display reset
+                Check 'display reset with nothing changed: an error' ($r.Code -ne 0 -and $r.Out -match 'changed no display') $r.Out
+                if (-not $SkipInput) {
+                    $seen = { (powershell -NoProfile -Command 'Add-Type -AssemblyName System.Windows.Forms; $b = [Windows.Forms.Screen]::PrimaryScreen.Bounds; "$($b.Width)x$($b.Height)"' | Out-String).Trim() }
+                    $was = & $seen
+                    $modes = AP -t verify display modes
+                    $other = [regex]::Matches(($modes.Out -split "`n" | Select-Object -First 1), '\d{3,5}x\d{3,5}') | ForEach-Object Value | Where-Object { $_ -ne $was -and [int]($_ -split 'x')[0] -ge 800 } | Select-Object -First 1
+                    if (-not $other) { Write-Host "  skipped: the display offers one resolution only ($($modes.Out))." -ForegroundColor Yellow }
+                    else {
+                        $r = AP -t verify display set --resolution $other --for 8s
+                        $now = & $seen
+                        Check 'display set --resolution: a program started now sees the new resolution' ($r.Code -eq 0 -and $now -eq $other) "was $was, asked $other, seen $now / $($r.Out)"
+                        Wait-Until { (& $seen) -eq $was } 40
+                        $now = & $seen
+                        Check 'display set --for: the display is put back by itself' ($now -eq $was) "was $was, seen $now"
+                        $r = AP -t verify display set --resolution $other; $r2 = AP -t verify display reset
+                        $now = & $seen
+                        Check 'display reset: as it was' ($r.Code -eq 0 -and $r2.Code -eq 0 -and $now -eq $was) "was $was, seen $now / $($r.Out) $($r2.Out)"
+                    }
+                    # The scale: what `display` then reads is the DPI Windows gives the monitor, not what was asked for.
+                    $scaleNow = { [int]([regex]::Match((AP -t local display).Out, '(?m)^display 1 .*scale (\d+)%').Groups[1].Value) }
+                    $scaleWas = & $scaleNow
+                    $offered = [regex]::Match($modes.Out, 'scale ([\d, ]+) \(now').Groups[1].Value -split ', ' | Where-Object { $_ } | ForEach-Object { [int]$_ }
+                    $otherScale = $offered | Where-Object { $_ -ne $scaleWas } | Select-Object -First 1
+                    if (-not $otherScale) { Write-Host "  skipped: the display offers one scale only ($($modes.Out))." -ForegroundColor Yellow }
+                    else {
+                        $r = AP -t verify display set --scale $otherScale --for 8s
+                        $scaleThen = & $scaleNow
+                        Check 'display set --scale: the display has the new scale' ($r.Code -eq 0 -and $scaleThen -eq $otherScale) "was $scaleWas, asked $otherScale, read $scaleThen / $($r.Out)"
+                        Wait-Until { (& $scaleNow) -eq $scaleWas } 40
+                        $scaleThen = & $scaleNow
+                        Check 'display set --scale --for: put back by itself' ($scaleThen -eq $scaleWas) "was $scaleWas, read $scaleThen"
+                    }
+                }
+
+                # ------------------------------------------------------------------ devices off / on
+                # A device nobody needs (a software synthesizer, a dial-up protocol) is switched off and comes back by itself; Windows' own list says both.
+                $isElevated = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+                $spare = Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -match '^(SWD\\MMDEVAPI\\MICROSOFTGSWAVETABLESYNTH|SWD\\MSRRAS\\MS_(PPTP|PPPOE)MINIPORT)$' -and $_.Status -eq 'OK' } | Select-Object -First 1
+                if (-not $isElevated) {
+                    $r = AP -t verify devices off 'PPTP'
+                    Check 'devices off without administrator rights: refused, and says what it needs' ($r.Code -ne 0 -and $r.Out -match 'needs administrator rights' -and $r.Out -match 'Nothing was changed') $r.Out
+                } elseif (-not $spare) { Write-Host '  skipped: no device here that can be switched off without harm.' -ForegroundColor Yellow }
+                else {
+                    $r = AP -t verify devices off $spare.InstanceId --for 6s
+                    $then = (Get-PnpDevice -InstanceId $spare.InstanceId).Problem
+                    Check 'devices off: Windows has the device as disabled' ($r.Code -eq 0 -and $r.Out -match '(?m)^off: .*On again by itself at ' -and "$then" -match 'DISABLED|^22$') "$then / $($r.Out)"
+                    Wait-Until { (Get-PnpDevice -InstanceId $spare.InstanceId).Status -eq 'OK' } 40
+                    $after = (Get-PnpDevice -InstanceId $spare.InstanceId).Status
+                    $r = AP -t verify ps $helper.Id
+                    Check 'devices off --for: on again by itself, and the next answer says so' ("$after" -eq 'OK' -and $r.Out -match '\[device ".*" is on again since ') "$after / $($r.Out)"
+                    $r = AP -t verify devices off $spare.InstanceId; $r2 = AP -t verify devices on $spare.InstanceId
+                    $after = (Get-PnpDevice -InstanceId $spare.InstanceId).Status
+                    Check 'devices on: back at once' ($r.Code -eq 0 -and $r2.Code -eq 0 -and $r2.Out -match '(?m)^on again: ' -and "$after" -eq 'OK') "$after / $($r.Out) $($r2.Out)"
+                    $r = AP -t verify devices on $spare.InstanceId
+                    Check 'devices on for a device this session did not switch off: refused' ($r.Code -ne 0 -and $r.Out -match 'was not switched off by this session') $r.Out
+                    $systemDisk = Get-PnpDevice -PresentOnly -Class DiskDrive -ErrorAction SilentlyContinue | Select-Object -First 1
+                    if ($systemDisk) {
+                        $r = AP -t verify devices off $systemDisk.InstanceId --for 2s
+                        Check 'devices off for a built-in disk: refused' ($r.Code -ne 0 -and $r.Out -match 'cannot be disabled|built-in disk') $r.Out
+                        $bus = Get-PnpDevice -PresentOnly -Class System | Where-Object InstanceId -match '^ROOT\\(UMBUS|COMPOSITEBUS)' | Select-Object -First 1
+                        $r = AP -t verify devices off $bus.InstanceId --for 2s
+                        Check 'devices off for a part of the PC itself: refused' ($r.Code -ne 0 -and $r.Out -match 'cannot be disabled|a part of the PC itself') $r.Out
+                    }
+                }
+
+                # ------------------------------------------------------------------ .NET exceptions without administrator rights
+                # A .NET Core program throws a known number of exceptions and catches them all; its own diagnostics port
+                # tells of them (--ports, which is also what a target without administrator rights uses).
+                if (Get-Command dotnet -ErrorAction SilentlyContinue) {
+                    $td = Join-Path $work 'thrower'; New-Item -ItemType Directory $td | Out-Null
+                    $tfm = "net$((dotnet --version) -replace '^(\d+)\..*$', '$1').0"
+                    Set-Content "$td\ApThrower.csproj" "<Project Sdk=`"Microsoft.NET.Sdk`"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>$tfm</TargetFramework></PropertyGroup></Project>"
+                    Set-Content "$td\Program.cs" 'using System; using System.IO; using System.Threading; if (args.Length > 1) while (true) { Shop.Heavy(); Shop.Light(); Shop.Keep(); Thread.Sleep(5); } while (!File.Exists(args[0])) Thread.Sleep(100); for (var i = 0; i < 7; i++) { try { Shop.Place("A-17"); } catch (InvalidOperationException) { } Thread.Sleep(250); } Thread.Sleep(90000); static class Shop { static double X; static readonly System.Collections.Generic.List<Order> Kept = new(); [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)] public static void Heavy() { for (var i = 0; i < 3000000; i++) X += Math.Sqrt(i); } [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)] public static void Light() { for (var i = 0; i < 1000000; i++) X += Math.Sqrt(i); } public static void Keep() => Kept.Add(new Order()); [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)] public static void Place(string id) => throw new InvalidOperationException($"the order {id} has no customer"); } class Order { public byte[] Data = new byte[2000]; }'
+                    $built = (& dotnet build $td -c Release -o "$td\out" 2>&1 | Out-String)
+                    if (-not (Test-Path "$td\out\ApThrower.exe")) { Check 'a .NET program that throws could be built' $false $built }
+                    else {
+                        $thrower = Start-Process "$td\out\ApThrower.exe" -ArgumentList "`"$work\throw-go.txt`"" -WindowStyle Hidden -PassThru; $script:extra += $thrower
+                        Wait-Until { [IO.Directory]::GetFiles('\\.\pipe\') -match "dotnet-diagnostic-$($thrower.Id)\b" }
+                        $r = AP -t verify trace start ApThrower --exceptions --stacks --ports
+                        Check 'trace --exceptions --ports: says that they come from the processes'' own ports' ($r.Code -eq 0 -and $r.Out -match 'diagnostics port of each process' -and $r.Out -notmatch 'none from') $r.Out
+                        Set-Content "$work\throw-go.txt" 1
+                        Wait-Until { (AP -t verify trace).Out -match 'EXCEPTION THROWN x[7-9]' } 30
+                        $r = AP -t verify trace stop
+                        Check 'trace --exceptions --ports: every throw is counted, with its message and the method that threw' ($r.Out -match '(?m)^EXCEPTION THROWN\s+7\s+(7\s+)?ApThrower\.exe\s.*System\.InvalidOperationException: the order A-17 has no customer' -and $r.Out -notmatch 'no exceptions can be seen' -and $r.Out -match '(?m)^\s+at Shop\.Place\(System\.String\)') $r.Out
+                        Stop-Process -Id $thrower.Id -Force -ErrorAction SilentlyContinue
+
+                        # The same program, burning: three parts of its time in Heavy, one in Light, and it keeps one more Order each round.
+                        $burner = Start-Process "$td\out\ApThrower.exe" -ArgumentList 'x burn' -WindowStyle Hidden -PassThru; $script:extra += $burner
+                        Wait-Until { (Get-Process -Id $burner.Id).TotalProcessorTime.TotalSeconds -gt 1 }
+                        $r = AP -t verify stacks $burner.Id --sample 4s
+                        $cpuShare = @{}; foreach ($m in [regex]::Matches($r.Out, '(?m)^\s*([\d.]+)%\s+[\d.]+%\s+Shop\.(Heavy|Light)\(\)')) { $cpuShare[$m.Groups[2].Value] = [double]$m.Groups[1].Value }
+                        Check 'stacks --sample: a method that does three times the work of another has about three times its share' ($r.Code -eq 0 -and $cpuShare.Heavy -gt 60 -and $cpuShare.Heavy -lt 85 -and $cpuShare.Light -gt 12 -and $cpuShare.Light -lt 37) $r.Out
+                        $r = AP -t verify stacks $burner.Id --sample 3s --native
+                        Check 'stacks --sample --native: a thread that waits again is not counted for its wait' ($r.Code -eq 0 -and $r.Out -notmatch '(?m)^\s*[\d.]+%\s+[\d.]+%\s+ntdll!Nt(DelayExecution|Wait)') $r.Out
+                        $r = AP -t verify heap $burner.Id --save verify; Start-Sleep 3
+                        $r2 = AP -t verify heap $burner.Id --diff verify
+                        $grew = [regex]::Match($r2.Out, '(?m)^\s*\+([\d,]+)\s+[\d,]+\s+\S+\s+Order\s*$')
+                        Check 'heap --save / --diff: names the type that grew' ($r.Code -eq 0 -and $r2.Code -eq 0 -and $grew.Success -and [int]($grew.Groups[1].Value -replace ',') -gt 5) "$($r.Out) $($r2.Out)"
+                        $r = AP -t verify heap $burner.Id --diff nosuch
+                        Check 'heap --diff with a name nothing was saved as: says so' ($r.Code -ne 0 -and $r.Out -match "nothing was saved as 'nosuch'") $r.Out
+                        Stop-Process -Id $burner.Id -Force -ErrorAction SilentlyContinue
+                    }
+                } else { Write-Host '  skipped: no dotnet SDK here to build a program that throws' -ForegroundColor Yellow }
 
                 # ------------------------------------------------------------------ hold: a file nothing else can open (checked by opening it)
                 $canOpen = { param([string]$path, [string]$access) try { $s = [IO.File]::Open($path, 'Open', $access, 'ReadWrite'); $s.Close(); $true } catch { $false } }

@@ -771,7 +771,7 @@ internal sealed partial class Daemon
     private sealed record RunSink(Func<string, Task> Out, Func<string, Task> Err, Func<int, Task> Started, Func<string, Task> Saved);
 
     /// <summary>The only commands that may send a file back. A file offered in reply to anything else is refused.</summary>
-    private static readonly HashSet<string> FileSendingTools = new(StringComparer.OrdinalIgnoreCase) { "screenshot", "dump", "pull", "wpr", "record" };
+    private static readonly HashSet<string> FileSendingTools = new(StringComparer.OrdinalIgnoreCase) { "screenshot", "dump", "pull", "wpr", "record", "bundle" };
 
     private async Task<int> RunOneAsync(TargetConnection t, PipeMsg req, RunSink sink, CancellationToken ct, string? blobPrefix = null)
     {
@@ -797,7 +797,29 @@ internal sealed partial class Daemon
                 if (isFolder)
                 {
                     tempZip = Path.Combine(Path.GetTempPath(), $"{AppInfo.Name}-push-{Guid.NewGuid():N}.zip");
-                    ZipFile.CreateFromDirectory(local, tempZip, CompressionLevel.Fastest, includeBaseDirectory: false);
+                    if (await OnTargetAsync(t, req, ct) is { Count: > 0 } there)
+                    {
+                        var here = FolderHashes.Of(local, ct);
+                        var all = Directory.EnumerateFiles(local, "*", SearchOption.AllDirectories).Select(f => Path.GetRelativePath(local, f)).ToList();
+                        var differ = all.Where(f => !here.TryGetValue(f, out var h) || !there.TryGetValue(f, out var h2) || h != h2).ToList();
+                        var same = all.Count - differ.Count;
+                        var names = all.ToHashSet(StringComparer.OrdinalIgnoreCase);
+                        var others = there.Keys.Count(f => !names.Contains(f));
+                        var left = others > 0 ? $"; {others} other file{(others == 1 ? " is" : "s are")} only in the folder there, and {(others == 1 ? "stays" : "stay")}" : "";
+                        if (same > 0 && differ.Count == 0)
+                        {
+                            await sink.Out($"nothing to push: all {all.Count} files are there already with the same content{left}\n");
+                            return 0;
+                        }
+
+                        if (same > 0)
+                        {
+                            await sink.Out($"{same} of {all.Count} files are there already with the same content and are not sent again{left}\n");
+                            FolderHashes.Zip(local, differ, tempZip);
+                        }
+                    }
+
+                    if (!File.Exists(tempZip)) ZipFile.CreateFromDirectory(local, tempZip, CompressionLevel.Fastest, includeBaseDirectory: false);
                 }
 
                 source = new FileStream(tempZip ?? local, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 16, true);
@@ -923,6 +945,15 @@ internal sealed partial class Daemon
             if (source != null) await source.DisposeAsync();
             if (tempZip != null) TryDelete(tempZip);
         }
+    }
+
+    /// <summary>What the target has in the folder a push goes to, by content; null when there is none, or an older agentprobe cannot say.</summary>
+    private async Task<Dictionary<string, string>?> OnTargetAsync(TargetConnection t, PipeMsg push, CancellationToken ct)
+    {
+        var text = new StringBuilder();
+        var quiet = new RunSink(s => { text.Append(s); return Task.CompletedTask; }, _ => Task.CompletedTask, _ => Task.CompletedTask, _ => Task.CompletedTask);
+        var code = await RunOneAsync(t, new PipeMsg { Op = "run", Tool = "stat", Args = [push.RemotePath ?? "", "--hashes"] }, quiet, ct);
+        return code == 0 ? FolderHashes.Parse(text.ToString()) : null;
     }
 
     /// <summary>
