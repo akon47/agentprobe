@@ -34,6 +34,12 @@ tests\verify.ps1 -Session                                # the test suite, about
 - After changing the dashboard or the start screen, look at screenshots: the dashboard in both themes and languages,
   the start screen in Windows Terminal and the classic console at a small and a large size.
 
+- Before anything goes to `main`, push it to a branch `ci/<name>`: `candidate.yml` runs the suite on three fresh
+  machines. Push `main` only when all three pass, then tag. A check that fails on one of them has a cause to find, in
+  the check or in the product: no retry until it is green.
+- A check must not depend on how long the suite has run, on the PC's language, rights or other programs, nor take the
+  focus from the person at the PC (`Start-Minimized`). Helpers that other checks need later live longer than the suite.
+
 ## Rules
 
 - **It must not lie.** A wrong number, a guess shown as a fact, a truncated search reported as "no matches" or an

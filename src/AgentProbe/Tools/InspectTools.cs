@@ -94,6 +94,7 @@ internal static partial class InspectTools
             var dotnet = modules.Any(m => Path.GetFileName(m.path) is var f && (f.Equals("coreclr.dll", StringComparison.OrdinalIgnoreCase) || f.Equals("clr.dll", StringComparison.OrdinalIgnoreCase)));
             ManagedThreads? managed = null;
             string? managedProblem = null;
+            if (dotnet && !a.Flag("native")) ManagedThreads.Warm(p.Pid); // loads what reading needs, before the process is paused
             var pause = System.Diagnostics.Stopwatch.StartNew();
             var paused = false;
             var suspender = dotnet && !a.Flag("native") ? Win32.OpenProcess(PROCESS_SUSPEND_RESUME, false, p.Pid) : 0;
@@ -334,7 +335,15 @@ internal static partial class InspectTools
                 var recursion = *(int*)(section + 12);
                 var owner = (long)*(nint*)(section + 16);
                 if (debugInfo == 0 || (lockCount & 1) != 0 || recursion is < 1 or > 100000 || owner <= 0 || owner > int.MaxValue) continue;
-                if ((int)owner != tid && threads.Contains((int)owner)) owners.Add((int)owner);
+                if ((int)owner == tid || !threads.Contains((int)owner)) continue;
+
+                // Threads that wait on an address are chained by its hash, so a register can also hold the wait block
+                // of another waiter: an address, then that waiter's thread id where a critical section has its owner.
+                // There the lock count and the recursion are the two halves of a pointer into this process.
+                var halves = *(nint*)(section + 8);
+                long probe;
+                if (ReadProcessMemory(process, halves, (byte*)&probe, 8, out var there) && there == 8) continue;
+                owners.Add((int)owner);
             }
 
             return owners;

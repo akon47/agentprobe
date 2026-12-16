@@ -220,17 +220,17 @@ internal static partial class Updater
     public static void Replace(string newExe, string exePath)
     {
         var aside = exePath + ".old-" + DateTime.UtcNow.Ticks.ToString("x");
-        File.Move(exePath, aside);
+        MoveWhenFree(exePath, aside);
         try
         {
-            File.Move(newExe, exePath);
+            MoveWhenFree(newExe, exePath);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             // Put the working exe back: never leave the PC without one. If even that fails, say exactly where it is.
             try
             {
-                File.Move(aside, exePath);
+                MoveWhenFree(aside, exePath);
             }
             catch (Exception back) when (back is IOException or UnauthorizedAccessException)
             {
@@ -240,6 +240,27 @@ internal static partial class Updater
             }
 
             throw;
+        }
+    }
+
+    /// <summary>
+    /// Moves a file, trying again for up to ten seconds while something else has it open: a virus scanner reads an exe
+    /// that was just written or just started, and a move fails for as long as it does.
+    /// </summary>
+    private static void MoveWhenFree(string from, string to)
+    {
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        while (true)
+        {
+            try
+            {
+                File.Move(from, to);
+                return;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException && sw.Elapsed < TimeSpan.FromSeconds(10) && File.Exists(from) && !File.Exists(to))
+            {
+                Thread.Sleep(200);
+            }
         }
     }
 

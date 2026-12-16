@@ -85,6 +85,24 @@ internal static class Shell
     }
 
     /// <summary>
+    /// How many items the last statement of a PowerShell script takes with <c>Select-Object -First N</c> (or
+    /// <c>select -f N</c>), or null when it does not end in such a pipeline (or N is not a plain number). Select-Object
+    /// stops the program in front of it once it has N items, and PowerShell then reports -1 as that program's exit
+    /// code: it was ended, it did not fail.
+    /// </summary>
+    internal static int? SelectFirstAtEnd(string script)
+    {
+        var lines = script.Replace("\r\n", "\n").Split('\n').Select(l => l.TrimEnd()).ToList();
+        var i = lines.Count - 1;
+        while (i >= 0 && (lines[i].Length == 0 || lines[i].TrimStart().StartsWith('#'))) i--;
+        if (i < 0) return null;
+        var statement = lines[i];
+        while (i > 0 && (lines[i - 1].EndsWith('|') || lines[i - 1].EndsWith('`') || statement.TrimStart().StartsWith('|'))) statement = lines[--i] + " " + statement; // a pipeline over several lines
+        var m = System.Text.RegularExpressions.Regex.Match(statement, @"\|\s*(select-object|select)\b[^|;]*?\s-f(i(r(st?)?)?)?(\s+|:)(\d+)\b[^|;]*(\|[^;]*)?$", System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+        return m.Success && int.TryParse(m.Groups[6].Value, out var n) && n > 0 ? n : null;
+    }
+
+    /// <summary>
     /// One argument for a script, as PowerShell source: parameter names (-Port), numbers and $true/$false/$null go in
     /// as they are, everything else as a literal string, so spaces and quotes in a value cannot change the command.
     /// </summary>
@@ -435,7 +453,7 @@ internal static class ExecTools
     [
         new("exec", "Run", "Run a command (PowerShell by default) and wait for it",
             """
-            exec [--shell powershell|pwsh|ps32|cmd] [--cwd DIR] [--timeout 60s] [--quiet-ok] [--no-fold] <command>
+            exec [--shell powershell|pwsh|ps32|cmd] [--cwd DIR] [--timeout 60s] [--quiet-ok] [--no-fold] [--reattach 5m] <command>
             exec -f local-script.ps1 [args] send a local script file and run it; what follows the file name goes
                                             to the script (its param block works): exec -f t.ps1 -Port 8080 -Fast
                                             Put --shell/--cwd/--timeout before -f; write -- before script arguments
@@ -453,6 +471,12 @@ internal static class ExecTools
               --quiet-ok   for a command whose output only matters when it fails (a build, an installer, a test
                            run): exit code 0 prints its last 5 lines and where the whole output was saved on
                            the developer PC; any other exit code prints the output as usual.
+              --reattach 5m  when the connection drops while the command runs (it goes on there), wait that
+                           long for the target to connect again and for the command to end, then answer with
+                           the rest of its output and its exit code, instead of exit 75 and `result <#>` later.
+              A PowerShell script whose last command ends in `| Select-Object -First N` stops the program in
+              front of it once it has N lines, and PowerShell gives that program -1 for an exit code: with N
+              lines out, the answer is exit 0 and says so.
             """, ExecAsync),
         new("start", "Run", "Start a long-running command in the background",
             """
@@ -498,8 +522,8 @@ internal static class ExecTools
             logs <job> [--all] [--tail N] [--grep REGEX] [--no-fold]
               Without --all, returns only output produced since the previous `logs` call for that job.
               Four or more lines in a row that differ only in their numbers (a retry loop, a progress counter)
-              are printed as the first one and a line that says how many followed and gives the last;
-              --no-fold prints them all.
+              are printed as the first one and a line that says how many followed and gives the last, and so is
+              the same PowerShell error from the same place of a script; --no-fold prints them all.
             """, LogsAsync) { Quiet = true },
         new("kill", "Run", "Stop a background job, or any process by pid/name",
             """
@@ -507,6 +531,25 @@ internal static class ExecTools
             kill --pid 1234 [--tree]       terminate one process (--tree: also everything it started)
             kill --name foo.exe [--tree]   terminate every process with that image name
             """, KillAsync),
+        new("close", "Run", "Ask a program to end as a person does, by closing its window, and wait for it",
+            """
+            close <job|name> [--timeout 15s]
+            close --pid N [--timeout 15s]
+            close --window TITLE|HWND [--timeout 15s]     one window only, whatever its program does then
+              Closes the program's windows as their X button does (WM_CLOSE) and waits until it has ended: it can
+              save its settings and ask about unsaved work on the way, which `kill` does not let it do. A name is
+              the program's file name (MyApp or MyApp.exe; every instance in this logon session), a job is one
+              started with `start --exe`.
+              The answer says when it ended and with what exit code. When it has not ended, it says why as far as
+              it can be seen: a question it opened (its text and buttons; the wait stops early for one), windows
+              it hid while it keeps running (an app that goes to the notification area), or a window that is still
+              open. Nothing is killed: `kill` does that.
+              A program whose window is disabled under a dialog is not asked (the answer gives what the dialog
+              says): answer or close the dialog first. One without a window cannot be closed this way; of several
+              processes of one name (a browser, an Electron app) the ones with a window are asked, and the answer
+              says when others are left. The window of a Store app (Calculator, Settings) belongs to a process of
+              Windows, not to the app's: use --window for it.
+            """, CloseAsync),
     ];
 
     private static async Task<int> ExecAsync(ToolContext ctx, string[] args)
@@ -535,6 +578,7 @@ internal static class ExecTools
             var squeeze = new Squeezer();
             var stderr = new StringBuilder();
             var notes = new StringBuilder();
+            var outLines = 0L;
             var code = await Shell.RunAsync(psi, (text, err) =>
             {
                 if (err)
@@ -544,12 +588,25 @@ internal static class ExecTools
                         if (stderr.Length < 2_000_000) stderr.Append(text); // decoded as a whole once the command ends
                     }
                 }
-                else ctx.Out.Write(squeeze.Apply(text));
+                else
+                {
+                    outLines += text.Count(ch => ch == '\n'); // as written, before blank lines are squeezed
+                    ctx.Out.Write(squeeze.Apply(text));
+                }
             }, a.GetDuration("timeout"), ctx.Ct, onStarted: process => started = process.Id, onNote: n => notes.Append(n));
             var errorText = PsErrors.ToPlainText(stderr.ToString());
             if (!a.Flag("no-fold")) errorText = PsErrors.FoldRepeats(errorText);
             if (errorText.Length > 0) ctx.Err.Write(new Squeezer().Apply(errorText));
             if (notes.Length > 0) ctx.Out.Write(notes.ToString()); // a note about the output, not an error of the command
+
+            // `program | Select-Object -First 15` at the end: once Select-Object has its 15 lines it stops the
+            // program, PowerShell gives that program -1 for an exit code, and the script would end with it. With
+            // fewer lines than that the program ended by itself, and its -1 is its own.
+            if (code == -1 && !(a.Get("shell") ?? "powershell").Equals("cmd", StringComparison.OrdinalIgnoreCase) && Shell.SelectFirstAtEnd(command) is { } first && outLines >= first)
+            {
+                ctx.Out.WriteLine($"[exit 0, not -1: the last command ends in Select-Object -First {first}, which stops the program in front of it once it has {first} lines (the output has {outLines}), and PowerShell reports -1 for a program it stopped. Without -First you get that program's own exit code]");
+                code = 0;
+            }
 
             // A crash exit code reads better with its meaning next to it.
             if (Native.ProcessDetails.IsFailureCode((uint)code)) ctx.Err.WriteLine($"[exit code {Native.ProcessDetails.ExitCodeName((uint)code)}]");
@@ -662,6 +719,7 @@ internal static class ExecTools
         }
 
         var promptsBefore = a.Flag("dismiss-firewall") ? FirewallTools.PromptPids() : null;
+        var windowsBefore = UiTools.EnumerateWindows().Where(w => w.Visible && !UiTools.Cloaked(w.Hwnd)).Select(w => w.Hwnd).ToHashSet();
         var envNote = env.Count > 0 ? "  env: " + string.Join(' ', env.Select(e => $"{e.name}={Format.Clip(e.value, 60)}")) : "";
         try
         {
@@ -745,6 +803,7 @@ internal static class ExecTools
                     ctx.Out.WriteLine(direct
                         ? job.Process.ExitCode == 0 ? "]" : "  If that explains nothing: `deps <exe>`, and `deps <exe> --run` for a .NET app.]"
                         : "  If it launched an app with a window, the app is NOT this job: start it with `start --exe <path> [args]` to track the app itself.]");
+                if (direct && job.Process.ExitCode == 0) await HandoverAsync(ctx, job, windowsBefore);
             }
 
             SystemPrompts.Warn(ctx.Out);
@@ -753,6 +812,38 @@ internal static class ExecTools
         catch (Exception ex) when (ex is ArgumentException or System.ComponentModel.Win32Exception or IOException or UnauthorizedAccessException)
         {
             return ctx.Fail("start: " + ex.Message);
+        }
+    }
+
+    /// <summary>
+    /// A program with a window that ends at once with exit 0 often handed over to another one: calc.exe and
+    /// notepad.exe of Windows 11 start the Store app, an app that runs already brings its window up. The window that
+    /// opened meanwhile is named, with its title (Notepad opens the files it had open last time, not an empty page).
+    /// </summary>
+    private static async Task HandoverAsync(ToolContext ctx, Job job, HashSet<nint> before)
+    {
+        try
+        {
+            using var image = new System.Reflection.PortableExecutable.PEReader(File.OpenRead(job.Process.StartInfo.FileName));
+            if (image.PEHeaders.PEHeader?.Subsystem != System.Reflection.PortableExecutable.Subsystem.WindowsGui) return;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or BadImageFormatException)
+        {
+            return;
+        }
+
+        var sw = Stopwatch.StartNew();
+        while (sw.Elapsed < TimeSpan.FromSeconds(3))
+        {
+            var opened = UiTools.EnumerateWindows().Where(w => w.Visible && w.Title.Length > 0 && w.Rect.Width > 1 && !before.Contains(w.Hwnd) && !UiTools.Cloaked(w.Hwnd)).ToList();
+            if (opened.Count > 0)
+            {
+                foreach (var w in opened.Take(2))
+                    ctx.Out.WriteLine($"  a window opened since: 0x{(long)w.Hwnd:X} {UiTools.Describe(w.Hwnd)}. The program most likely handed over to it: work with that window (`close --window 0x{(long)w.Hwnd:X}` ends it); it is not this job");
+                return;
+            }
+
+            await Task.Delay(150, ctx.Ct);
         }
     }
 
@@ -865,7 +956,7 @@ internal static class ExecTools
 
         var text = job.Read(a.Flag("all") || a.Has("tail"));
         text = TextFilter.Apply(text, a.Get("grep"), null, a.Has("tail") ? a.GetInt("tail", 50) : null, ctx.Err);
-        if (!a.Flag("no-fold")) text = LineFold.Text(text);
+        if (!a.Flag("no-fold")) text = LineFold.Text(PsErrors.FoldRepeats(text));
         ctx.Out.Write(text);
         if (text.Length > 0 && !text.EndsWith('\n')) ctx.Out.WriteLine();
         var state = job.ExitCode is { } code ? "exited " + Native.ProcessDetails.ExitCodeName((uint)code) : "still running";
@@ -916,6 +1007,237 @@ internal static class ExecTools
         catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception or AggregateException)
         {
             return ctx.Fail($"kill: pid {pid}: {ex.GetBaseException().Message}");
+        }
+    }
+
+    /// <summary>`close --window`: one window by its title or handle, until it is gone from the screen.</summary>
+    private static async Task<int> CloseWindowAsync(ToolContext ctx, string spec, TimeSpan timeout)
+    {
+        if (spec.Length == 0) return ctx.Fail("close --window: which window? Give its title or handle.");
+        if (UiTools.FindWindow(spec, false, out var choice) is not { } w) return ctx.Fail($"close --window: no window matches '{spec}' (see `windows`)." + UiTools.UntitledHint());
+        if (UiTools.IsOwnWindow(w.Hwnd)) return ctx.Fail("close --window: that is agentprobe's own window on the target, which is not closed remotely.");
+        if (choice != null) ctx.Out.WriteLine(choice);
+        var name = $"window 0x{(long)w.Hwnd:X} {UiTools.Describe(w.Hwnd)}";
+        if (w.Disabled)
+        {
+            ctx.Out.WriteLine("close: nothing was sent, it waits at a dialog:");
+            foreach (var line in AppDialogs.Over(w) ?? []) ctx.Out.WriteLine("  " + line);
+            return 1;
+        }
+
+        ctx.Runtime.Audit.Write($"close --window: asking {name} to close");
+        if (!UiTools.Close(w.Hwnd)) return ctx.Fail($"close --window: Windows did not let agentprobe ask {name} to close: it runs with higher rights than agentprobe on the target.");
+        var sw = Stopwatch.StartNew();
+        var blockedSince = (TimeSpan?)null;
+        while (sw.Elapsed < timeout)
+        {
+            await Task.Delay(100, ctx.Ct);
+            if (!Native.Win32.IsWindowVisible(w.Hwnd) || UiTools.Cloaked(w.Hwnd)) // closed, hidden, or (a Store app) put away
+            {
+                var runs = Native.ProcessSnapshot.Take().Any(p => p.Pid == w.Pid);
+                ctx.Out.WriteLine($"{name} is gone from the screen, {Format.Duration(sw.Elapsed)} after it was asked to close; its process {(runs ? "still runs" : "has ended")}");
+                return 0;
+            }
+
+            blockedSince = Native.Win32.IsWindowEnabled(w.Hwnd) ? null : blockedSince ?? sw.Elapsed;
+            if (blockedSince is { } since && sw.Elapsed - since >= TimeSpan.FromSeconds(1)) break; // it asks a question
+        }
+
+        ctx.Out.WriteLine($"{name} is still open {Format.Duration(sw.Elapsed)} after it was asked to close.");
+        if (UiTools.EnumerateWindows().FirstOrDefault(x => x.Hwnd == w.Hwnd) is { Disabled: true } now)
+            foreach (var line in AppDialogs.Over(now) ?? []) ctx.Out.WriteLine("  " + line);
+        return 1;
+    }
+
+    /// <summary>
+    /// `close`: what the X button does, then the wait for the program to end. When it does not end, what can be
+    /// seen of why: a question it opened, windows it hid while it keeps running, a window that is still open.
+    /// </summary>
+    private static async Task<int> CloseAsync(ToolContext ctx, string[] args)
+    {
+        var a = ArgParser.Parse(args);
+        var timeout = a.GetDuration("timeout") ?? TimeSpan.FromSeconds(15);
+        if (timeout < TimeSpan.FromSeconds(1) || timeout > TimeSpan.FromMinutes(10)) return ctx.Fail("close: --timeout is from 1s to 10m.");
+        if (a.Has("window")) return await CloseWindowAsync(ctx, string.Join(' ', new[] { a.Get("window") }.Concat(a.Positionals).Where(x => !string.IsNullOrEmpty(x))), timeout);
+        var snapshot = Native.ProcessSnapshot.Take();
+        List<Native.ProcessEntry> targets;
+        string asked;
+        if (a.Get("pid") is { } pidText)
+        {
+            if (!int.TryParse(pidText, out var pid)) return ctx.Fail("close: --pid needs a number.");
+            targets = snapshot.Where(p => p.Pid == pid).ToList();
+            asked = $"pid {pid}";
+        }
+        else if (a.Positionals.Count == 1)
+        {
+            var spec = a.Positionals[0];
+            if (ctx.Runtime.Jobs.Find(spec) is { } job)
+            {
+                if (job.Process.HasExited) return ctx.Fail($"close: job {job.Id} has already ended (exit {Native.ProcessDetails.ExitCodeName((uint)job.Process.ExitCode)}).");
+                targets = snapshot.Where(p => p.Pid == job.Pid).ToList();
+                asked = $"job {job.Id}";
+            }
+            else if (int.TryParse(spec, out var pid))
+            {
+                targets = snapshot.Where(p => p.Pid == pid).ToList();
+                asked = $"pid {pid}";
+            }
+            else
+            {
+                // The program by its file name only: a name that merely contains it (its setup, a helper) is not it.
+                var bare = spec.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? spec[..^4] : spec;
+                targets = snapshot.Where(p => p.Name.Equals(bare + ".exe", StringComparison.OrdinalIgnoreCase) && p.Pid != Environment.ProcessId).ToList();
+                asked = bare + ".exe";
+                if (targets.Count == 0)
+                {
+                    var like = snapshot.Where(p => p.Name.Contains(bare, StringComparison.OrdinalIgnoreCase) && p.Pid != Environment.ProcessId).Take(3).ToList();
+                    return ctx.Fail($"close: no process is named {bare}.exe." + (like.Count > 0 ? $" Named like it: {string.Join(", ", like.Select(p => $"{p.Name} (pid {p.Pid})"))}; give the whole name or --pid." : ""));
+                }
+            }
+        }
+        else
+        {
+            return ctx.Fail("close: which program? Give a job, a program name (MyApp.exe), --pid N or --window TITLE.");
+        }
+
+        if (targets.Count == 0) return ctx.Fail($"close: no process with {asked} is running.");
+        if (targets.Any(p => p.Pid == Environment.ProcessId)) return ctx.Fail("close: that is agentprobe itself. `end` closes the session.");
+
+        // The instances on this desktop: one in another logon session (a service, another user) has no window here.
+        int session;
+        using (var self = Process.GetCurrentProcess()) session = self.SessionId;
+        var elsewhere = targets.Count(p => p.SessionId != session);
+        targets = targets.Where(p => p.SessionId == session).ToList();
+        if (targets.Count == 0) return ctx.Fail($"close: {asked} runs in another logon session (a service, another user): it has no window on this desktop to close. `kill` ends it.");
+
+        var foreground = Native.Win32.GetForegroundWindow();
+        var all = UiTools.EnumerateWindows();
+        var pids = targets.Select(p => p.Pid).ToHashSet();
+        var shown = all.Where(w => pids.Contains(w.Pid) && w.Visible && (w.Title.Length > 0 || UiTools.Shown(w, foreground))).ToList();
+        if (shown.Any(w => UiTools.IsOwnWindow(w.Hwnd))) return ctx.Fail("close: that program shows agentprobe's own window on the target, which is not closed remotely.");
+        var toClose = shown.Where(w => Native.Win32.GetWindow(w.Hwnd, 4) == 0).ToList(); // GW_OWNER: its main windows; a dialog goes with its owner
+        if (toClose.Count == 0) toClose = shown;
+        var windowless = targets.Where(p => toClose.All(w => w.Pid != p.Pid)).ToList();
+        if (windowless.Count == targets.Count)
+            return ctx.Fail($"close: {string.Join(", ", windowless.Take(4).Select(p => $"{p.Name} pid {p.Pid}"))}{(windowless.Count > 4 ? $" and {windowless.Count - 4} more" : "")} {(windowless.Count == 1 ? "has" : "have")} no window to close, so it cannot be asked to end as a person would; `kill --pid {windowless[0].Pid}` ends it by force. (The window of a Store app: `close --window <title>`.)");
+
+        // A browser or an Electron app is one process with the window and several helpers of the same name without
+        // one, which end with it: only the ones with a window are asked, and what is left is said at the end.
+        targets = targets.Where(p => !windowless.Contains(p)).ToList();
+        pids = targets.Select(p => p.Pid).ToHashSet();
+
+        // A window under a dialog does not close (and .NET's CloseMainWindow gives up on one): the dialog is the
+        // thing to answer first.
+        if (toClose.FirstOrDefault(w => w.Disabled) is { } blocked)
+        {
+            ctx.Out.WriteLine($"close: nothing was sent. {Format.Clip(targets.First(p => p.Pid == blocked.Pid).Name, 60)} pid {blocked.Pid} waits at a dialog:");
+            foreach (var line in AppDialogs.Over(blocked) ?? []) ctx.Out.WriteLine("  " + line);
+            return 1;
+        }
+
+        var processes = new List<(Native.ProcessEntry entry, Process? process)>();
+        foreach (var p in targets)
+        {
+            Process? held = null;
+            try
+            {
+                held = Process.GetProcessById(p.Pid);
+                _ = held.SafeHandle; // opened now, so that its exit code can be read after it has ended
+            }
+            catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception)
+            {
+                held?.Dispose();
+                held = null; // higher rights: its end shows by its disappearance only
+            }
+
+            processes.Add((p, held));
+        }
+
+        try
+        {
+            var names = string.Join(", ", toClose.Take(3).Select(w => UiTools.Label(w, 50)));
+            ctx.Runtime.Audit.Write($"close: asking {asked} (pid {string.Join(", ", pids)}) to end by closing its window{(toClose.Count == 1 ? "" : "s")} {names}");
+            var postedAt = DateTime.Now;
+            var refused = toClose.Where(w => !UiTools.Close(w.Hwnd)).Select(w => w.Pid).Distinct().ToList();
+            if (refused.Count > 0)
+                return ctx.Fail($"close: Windows did not let agentprobe ask pid {string.Join(", ", refused)} to close: it runs with higher rights than agentprobe on the target (run agentprobe elevated there).");
+
+            var sw = Stopwatch.StartNew();
+            var blockedSince = TimeSpan.Zero;
+            bool Ended((Native.ProcessEntry entry, Process? process) x)
+            {
+                try
+                {
+                    return x.process?.HasExited ?? Native.ProcessSnapshot.Take().All(p => p.Pid != x.entry.Pid || p.CreateTime != x.entry.CreateTime);
+                }
+                catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception)
+                {
+                    return false;
+                }
+            }
+
+            while (sw.Elapsed < timeout && !processes.All(Ended))
+            {
+                await Task.Delay(200, ctx.Ct);
+
+                // A question it opened ("save changes?") is not answered by waiting: report it once it has been up a moment.
+                var disabled = UiTools.EnumerateWindows().Any(w => pids.Contains(w.Pid) && w.Visible && w.Disabled && !UiTools.IsPopup(w));
+                blockedSince = disabled ? (blockedSince == TimeSpan.Zero ? sw.Elapsed : blockedSince) : TimeSpan.Zero;
+                if (disabled && sw.Elapsed - blockedSince >= TimeSpan.FromSeconds(1)) break;
+            }
+
+            var code = 0;
+            foreach (var x in processes)
+            {
+                if (Ended(x))
+                {
+                    var exit = x.process is { } held ? $", exit code {Native.ProcessDetails.ExitCodeName((uint)held.ExitCode)}" : " (its exit code could not be read)";
+                    var after = x.process is { } p && p.ExitTime is var at && at >= postedAt ? $"{Format.Duration(at - postedAt)} after" : $"within {Format.Duration(sw.Elapsed)} of";
+                    ctx.Out.WriteLine($"{x.entry.Name} pid {x.entry.Pid} ended {after} its window was asked to close{exit}");
+                    continue;
+                }
+
+                code = 1;
+                var now = UiTools.EnumerateWindows().Where(w => w.Pid == x.entry.Pid && w.Visible && !UiTools.Cloaked(w.Hwnd)).ToList();
+                var mine = toClose.Where(w => w.Pid == x.entry.Pid).ToList();
+                ctx.Out.WriteLine($"{x.entry.Name} pid {x.entry.Pid} is still running {Format.Duration(sw.Elapsed)} after its window was asked to close; nothing was killed (`kill --pid {x.entry.Pid}` ends it by force).");
+                var question = AppDialogs.OfProcess(x.entry.Pid);
+                if (question != null)
+                {
+                    foreach (var line in question) ctx.Out.WriteLine("  " + line);
+                }
+                else if (mine.All(w => now.All(n => n.Hwnd != w.Hwnd)))
+                {
+                    ctx.Out.WriteLine($"  its window{(mine.Count == 1 ? " is" : "s are")} no longer shown, and it keeps running: a program that goes on in the background or the notification area when closed (`windows --pid {x.entry.Pid} --all` lists what it has).");
+                }
+                else
+                {
+                    ctx.Out.WriteLine($"  its window {string.Join(", ", mine.Where(w => now.Any(n => n.Hwnd == w.Hwnd)).Take(2).Select(w => $"0x{(long)w.Hwnd:X} {UiTools.Label(w, 50)}"))} is still open and takes input: the program did not act on the request, or is still busy with it (--timeout waits longer).");
+                }
+
+                foreach (var w in question != null ? [] : now.Where(n => all.All(b => b.Hwnd != n.Hwnd) && (n.Title.Length > 0 || UiTools.Shown(n, Native.Win32.GetForegroundWindow()))).Take(2))
+                {
+                    ctx.Out.WriteLine($"  + window 0x{(long)w.Hwnd:X} {UiTools.Describe(w.Hwnd)} opened meanwhile, {w.Rect.Width}x{w.Rect.Height}");
+                    foreach (var line in UiaTools.Brief(w.Hwnd, 6, out _) ?? []) ctx.Out.WriteLine("      " + Format.Clip(line, 120));
+                }
+            }
+
+            if (windowless.Count > 0)
+            {
+                bool Left(Native.ProcessEntry p) => Native.ProcessSnapshot.Take().Any(x => x.Pid == p.Pid && x.CreateTime == p.CreateTime);
+                for (var i = 0; code == 0 && i < 8 && windowless.Any(Left); i++) await Task.Delay(250, ctx.Ct); // its helpers end a moment after it
+                var left = windowless.Where(Left).ToList();
+                ctx.Out.WriteLine(left.Count == 0
+                    ? $"({windowless.Count} more of that name had no window; {(windowless.Count == 1 ? "it has" : "they have")} ended too)"
+                    : $"({left.Count} more of that name {(left.Count == 1 ? "has" : "have")} no window, {(left.Count == 1 ? "was" : "were")} not asked and still run{(left.Count == 1 ? "s" : "")}: pid {string.Join(", ", left.Take(6).Select(p => p.Pid))}{(left.Count > 6 ? ", ..." : "")})");
+            }
+
+            if (elsewhere > 0) ctx.Out.WriteLine($"({elsewhere} more with that name run in another logon session and were left alone)");
+            return code;
+        }
+        finally
+        {
+            foreach (var (_, process) in processes) process?.Dispose();
         }
     }
 }
@@ -1018,7 +1340,7 @@ internal static class PsErrors
         {
             foreach (var r in list.Skip(1))
                 for (var i = r.from; i <= r.to; i++) drop.Add(i);
-            after[list[0].to] = $"[the same error from the same place came {list.Count - 1} more times (x{list.Count} in all); the last one: {Util.Format.Clip(list[^1].message, 200).TrimEnd('.')}. exec --no-fold prints each]";
+            after[list[0].to] = $"[the same error from the same place came {list.Count - 1} more times (x{list.Count} in all); the last one: {Util.Format.Clip(list[^1].message, 200).TrimEnd('.')}. --no-fold prints each]";
         }
 
         var sb = new StringBuilder();

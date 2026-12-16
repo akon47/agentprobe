@@ -16,17 +16,25 @@ internal static partial class NetReach
     /// <summary>The name Windows' own internet check looks up.</summary>
     public const string ProbeName = "www.msftconnecttest.com";
 
+    /// <summary>How long each check waits. `sys` and `triage` both use it, so they agree about the same server.</summary>
+    public static readonly TimeSpan Limit = TimeSpan.FromSeconds(3);
+
+    /// <summary>A DNS server that has not answered by then is asked again; an answer after it is marked slow.</summary>
+    private static readonly TimeSpan AskAgainAfter = TimeSpan.FromSeconds(1);
+
     /// <param name="Answers">true: it answered; false: no answer within the time limit; null: not checked.</param>
-    public sealed record Probe(string Address, bool? Answers, string How);
+    /// <param name="Slow">It answered, later than <see cref="AskAgainAfter"/> (How says when).</param>
+    public sealed record Probe(string Address, bool? Answers, string How, bool Slow = false);
 
     public sealed record Adapter(string Name, string Addresses, Probe? Gateway, List<Probe> Dns);
 
     public sealed record Report(List<Adapter> Adapters, string? Lookup, bool? LookupOk, string? WindowsSays);
 
-    /// <summary>Checks every adapter that is up, in parallel, within about <paramref name="limit"/>.</summary>
+    /// <summary>Checks every adapter that is up, in parallel, within about <see cref="Limit"/>.</summary>
     /// <param name="lookup">Also resolve <see cref="ProbeName"/> through the system resolver.</param>
-    public static async Task<Report> CheckAsync(TimeSpan limit, bool lookup, CancellationToken ct)
+    public static async Task<Report> CheckAsync(bool lookup, CancellationToken ct)
     {
+        var limit = Limit;
         var adapters = new List<(string name, string addresses, IPAddress? gateway, List<IPAddress> dns, int index)>();
         try
         {
@@ -86,7 +94,11 @@ internal static partial class NetReach
         return Task.WhenAny(work, Task.Delay(limit)).ContinueWith(t => t.Result == work ? work.Result : new Probe(gateway.ToString(), false, $"ARP, no answer in {limit.TotalSeconds:0.#}s"), TaskScheduler.Default);
     }
 
-    /// <summary>Sends one DNS query (an A record of <see cref="ProbeName"/>) to the server itself: any answer, even "no such name", is an answer.</summary>
+    /// <summary>
+    /// Sends a DNS query (an A record of <see cref="ProbeName"/>) to the server itself, and once more when no answer
+    /// came within <see cref="AskAgainAfter"/>: a server that has to forward a name it has not cached can take longer
+    /// than that, and a UDP packet can be lost. Any answer, even "no such name", is an answer; a late one is marked slow.
+    /// </summary>
     private static async Task<Probe> DnsServerAsync(IPAddress server, TimeSpan limit, CancellationToken ct)
     {
         var sw = Stopwatch.StartNew();
@@ -102,12 +114,34 @@ internal static partial class NetReach
             }
 
             query.AddRange([0, 0, 1, 0, 1]); // end of name, type A, class IN
-            await udp.SendAsync(query.ToArray(), new IPEndPoint(server, 53), ct);
+            var packet = query.ToArray();
+            var to = new IPEndPoint(server, 53);
+            await udp.SendAsync(packet, to, ct);
+            var askedAgain = false;
+            var receive = udp.ReceiveAsync(ct).AsTask();
             while (true)
             {
-                var reply = await udp.ReceiveAsync(ct);
+                if (!askedAgain)
+                {
+                    var wait = AskAgainAfter - sw.Elapsed;
+                    if (wait > TimeSpan.Zero && await Task.WhenAny(receive, Task.Delay(wait, ct)) != receive) ct.ThrowIfCancellationRequested();
+                    if (!receive.IsCompleted)
+                    {
+                        await udp.SendAsync(packet, to, ct);
+                        askedAgain = true;
+                        continue;
+                    }
+                }
+
+                var reply = await receive;
                 if (reply.Buffer.Length >= 2 && ((reply.Buffer[0] << 8) | reply.Buffer[1]) == id && reply.RemoteEndPoint.Address.Equals(server))
-                    return new Probe(server.ToString(), true, $"{sw.ElapsedMilliseconds}ms");
+                {
+                    return sw.Elapsed <= AskAgainAfter
+                        ? new Probe(server.ToString(), true, $"{sw.ElapsedMilliseconds}ms")
+                        : new Probe(server.ToString(), true, $"{sw.Elapsed.TotalSeconds.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture)}s{(askedAgain ? ", asked twice" : "")}", Slow: true);
+                }
+
+                receive = udp.ReceiveAsync(ct).AsTask();
             }
         }
         catch (OperationCanceledException)

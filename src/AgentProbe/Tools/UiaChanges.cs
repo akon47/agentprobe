@@ -81,8 +81,9 @@ internal static unsafe partial class UiaTools
             var list = new List<UiEntry>();
             var deadline = Stopwatch.GetTimestamp() + (long)(2.5 * Stopwatch.Frequency);
             var titleBar = -1; // the depth of a title bar being skipped: its buttons are the same in every window
-            foreach (var n in nodes)
+            for (var i = 0; i < nodes.Count; i++)
             {
+                var n = nodes[i];
                 if (titleBar >= 0)
                 {
                     if (n.Depth > titleBar) continue;
@@ -95,7 +96,7 @@ internal static unsafe partial class UiaTools
                     continue;
                 }
 
-                if ((n.Offscreen && n.Depth > 0) || Structural(n)) continue;
+                if ((n.Offscreen && n.Depth > 0) || Structural(n) || OwnLabel(nodes, i)) continue;
                 if (list.Count >= WatchEntries || Stopwatch.GetTimestamp() > deadline)
                 {
                     cut = true;
@@ -233,16 +234,26 @@ internal static unsafe partial class UiaTools
         {
             Thread.Sleep(90);
             now = Noticeable();
+            var read = false;
             foreach (var w in now)
             {
                 if (appeared.ContainsKey(w.Hwnd) || watch.Windows.Any(b => b.Hwnd == w.Hwnd)) continue;
                 List<UiEntry>? early = null;
                 var earlyCut = false;
                 var tried = automation != 0 && !w.Hung && !w.Minimized && appeared.Count < 3;
-                if (tried) early = Snapshot(automation, w.Hwnd, 150, out earlyCut);
+                if (tried)
+                {
+                    early = Snapshot(automation, w.Hwnd, 150, out earlyCut);
+                    read = true;
+                    if (early is { Count: <= 1 } && !Win32.IsWindow(w.Hwnd)) early = null; // it closed while it was read: not "it held no text"
+                }
+
                 appeared[w.Hwnd] = (w, UiTools.IsPopup(w), early, earlyCut, tried); // what kind of window it is: asked while it exists
             }
 
+            // Reading a window can take seconds when its program is busy. What was there before is then no answer to
+            // what is there now: a window that closed meanwhile would be reported as open.
+            if (read) now = Noticeable();
             var current = Signature(now);
             if (current != signature) (signature, stableSince) = (current, sw.Elapsed);
             if (sw.ElapsedMilliseconds >= 450 && sw.Elapsed - stableSince >= TimeSpan.FromMilliseconds(250)) break;
@@ -261,6 +272,14 @@ internal static unsafe partial class UiaTools
         // Only the acted-on program's: other programs show and hide their own small windows all the time (a
         // browser's link preview, a tooltip), and one that came and went meanwhile is not this action's doing.
         var flashed = appeared.Values.Where(x => now.All(w => w.Hwnd != x.window.Hwnd) && (watch.Pid == 0 || x.window.Pid == watch.Pid)).Select(x => x.window).ToList();
+
+        // The key tips of a menu opened by keyboard (a small window for each letter) and the like say nothing: they are
+        // counted, and the window that matters (the menu itself) is listed first.
+        static bool Tiny(WindowInfo w) => w.Rect.Width < 60 && w.Rect.Height < 60;
+        var tiny = opened.Count(Tiny);
+        if (tiny > 1 && tiny < opened.Count) opened.RemoveAll(Tiny);
+        else tiny = 0;
+        opened = [.. opened.OrderByDescending(w => (long)w.Rect.Width * w.Rect.Height)];
         var inOpened = new HashSet<string>(); // what the opened windows hold: a dialog is also listed among its owner's controls
         foreach (var w in opened.Concat(flashed).Take(3))
         {
@@ -289,7 +308,13 @@ internal static unsafe partial class UiaTools
         }
 
         if (opened.Count + flashed.Count > 3) lines.Add($"+ {opened.Count + flashed.Count - 3} more windows opened, not listed here (`windows` lists the ones still open)");
-        foreach (var w in watch.Windows.Where(b => now.All(x => x.Hwnd != b.Hwnd)).Take(4)) lines.Add($"- {Named(w)} closed");
+        if (tiny > 0) lines.Add($"+ {tiny} tiny windows opened too (the key tips of a menu, most likely)");
+        var closed = watch.Windows.Where(b => now.All(x => x.Hwnd != b.Hwnd)).ToList();
+        var tinyClosed = closed.Count(Tiny);
+        if (tinyClosed > 1) closed.RemoveAll(Tiny);
+        foreach (var w in closed.Take(4)) lines.Add($"- {Named(w)} closed");
+        if (closed.Count > 4) lines.Add($"- {closed.Count - 4} more windows closed");
+        if (tinyClosed > 1) lines.Add($"- {tinyClosed} tiny windows closed");
         foreach (var w in now)
         {
             if (watch.Windows.FirstOrDefault(b => b.Hwnd == w.Hwnd) is not { } was) continue;
@@ -396,7 +421,7 @@ internal static unsafe partial class UiaTools
     private static string Reworded(string was, string now)
     {
         // One is the other with more at its end: a state that came or went ("(disabled)", a scroll position).
-        if (now.StartsWith(was + " ", StringComparison.Ordinal)) return $"{now}  (new: {now[(was.Length + 1)..]})";
+        if (now.StartsWith(was + " ", StringComparison.Ordinal)) return $"{(now.Length - was.Length > 40 ? was : now)}  (new: {now[(was.Length + 1)..]})"; // a long addition (a document's text) is not printed twice
         if (was.StartsWith(now + " ", StringComparison.Ordinal)) return $"{now}  (no longer: {was[(now.Length + 1)..]})";
         var limit = Math.Min(was.Length, now.Length);
         var prefix = 0;
@@ -405,6 +430,16 @@ internal static unsafe partial class UiaTools
         var suffix = 0;
         while (suffix < limit - prefix && was[^(suffix + 1)] == now[^(suffix + 1)]) suffix++;
         while (suffix > 0 && was[^suffix] != ' ') suffix--; // forward to the start of a word
+
+        // Inside a quoted name or a bracketed state: the whole of it, not a piece with one quote or bracket ("(was 64")").
+        foreach (var (open, close) in new[] { ('"', '"'), ('(', ')') })
+        {
+            var start = now.LastIndexOf(open, Math.Max(0, Math.Min(prefix, now.Length - 1)));
+            var piece = was[prefix..(was.Length - suffix)];
+            if (start < 0 || start >= prefix || was[start] != open || piece.Count(c => c == open || c == close) % 2 == 0) continue;
+            prefix = start;
+        }
+
         var wasPart = was[prefix..(was.Length - suffix)].Trim();
         var nowPart = now[prefix..(now.Length - suffix)].Trim();
         return wasPart.Length > 0 ? $"{now}  (was {wasPart})" : $"{now}  (new: {nowPart})";

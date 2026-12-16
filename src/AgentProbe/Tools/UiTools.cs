@@ -27,16 +27,19 @@ internal static partial class UiTools
     [
         new("windows", "Desktop", "Top-level windows: title, process, position, and whether they are hung",
             """
-            windows [filter] [--all] [--class]
+            windows [filter] [--grep REGEX] [--pid N] [--all] [--class]
             windows --hwnd <TITLE>           only the handle of that window (0x...), for a script that needs one
               The windows on the screen: titled ones, and ones without a title that are shown all the same (the
               window in front, or a top-level window of 32x32 or more on the screen: a WPF dialog, a login or
               splash screen), named [by their class]. --all includes hidden ones and helper windows. A filter
-              matches the title, the process name, and the class of a window without a title.
+              matches the title, the process name, and the class of a window without a title; --grep does the
+              same with a regular expression (case ignored), --pid keeps the windows of that process.
               "NOT RESPONDING" marks a hung UI thread.
               "popup" marks an open menu or drop-down (untitled, shown as [its class]): the cheap way to ask "is the
               menu up?". "console" marks a console window, whose title is often an exe path that matches the app's
               name. --class adds each window's class.
+              "not shown" marks a window that exists but is not on the screen at all: a Store app Windows keeps
+              suspended in the background, or a window on another virtual desktop.
               "covered" marks a window that is mostly behind other windows: a screenshot of the screen, or a click
               there, gets what is in front (`focus` brings it forward; `screenshot --window` shows it anyway).
               "fullscreen" marks a window that covers its whole display without a title bar (":2" says which
@@ -284,6 +287,20 @@ internal static partial class UiTools
     private static Task<int> WindowsAsync(ToolContext ctx, string[] args)
     {
         var a = ArgParser.Parse(args, "all", "class");
+        System.Text.RegularExpressions.Regex? grep = null;
+        if (a.Get("grep") is { } pattern)
+        {
+            try
+            {
+                grep = new System.Text.RegularExpressions.Regex(pattern, System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+            }
+            catch (ArgumentException ex)
+            {
+                return Task.FromResult(ctx.Fail("windows: bad --grep pattern: " + ex.Message));
+            }
+        }
+
+        int? onlyPid = a.Has("pid") ? a.GetInt("pid", 0) : null;
         if (a.Has("hwnd"))
         {
             // One handle and nothing else, by the rule `focus` and `screenshot --window` use: the visible window
@@ -316,6 +333,7 @@ internal static partial class UiTools
         var anyCovered = false;
         var anyFullScreen = false;
         var anyScaled = false;
+        var anyNotShown = false;
         var displays = DisplayInfo.GdiDisplays();
         var scaledDisplay = displays.Any(d => d.ScalePercent != 100); // only then can Windows enlarge a window for its display
 
@@ -339,11 +357,19 @@ internal static partial class UiTools
             var process = names.GetValueOrDefault(w.Pid, "?");
             if (a.Positionals.Count > 0 && !w.Title.Contains(a.Positionals[0], StringComparison.OrdinalIgnoreCase) && !process.Contains(a.Positionals[0], StringComparison.OrdinalIgnoreCase)
                 && !(w.Title.Length == 0 && w.Class.Contains(a.Positionals[0], StringComparison.OrdinalIgnoreCase))) continue;
+            if (grep != null && !grep.IsMatch(w.Title) && !grep.IsMatch(process) && !(w.Title.Length == 0 && grep.IsMatch(w.Class))) continue;
+            if (onlyPid is { } pidWanted && w.Pid != pidWanted) continue;
             var state = w.Hung ? "NOT RESPONDING" : !w.Visible ? "hidden" : w.Minimized ? "minimized" : popup ? "popup" : w.Hwnd == foreground ? "foreground" : "";
             if (suspended.Contains(w.Pid))
             {
                 state = ("SUSPENDED " + state).TrimEnd();
                 anySuspended = true;
+            }
+
+            if (w.Visible && !w.Minimized && Cloaked(w.Hwnd))
+            {
+                state = (state + " not shown").TrimStart();
+                anyNotShown = true;
             }
 
             if (w.Class is "ConsoleWindowClass" or "CASCADIA_HOSTING_WINDOW_CLASS" or "PseudoConsoleWindow") state = (state + " console").TrimStart();
@@ -393,7 +419,8 @@ internal static partial class UiTools
 
         ctx.Out.Write(t.Count > 0 ? t.ToString() : "no matching windows\n");
         if (prompts.Count > 0) ctx.Out.WriteLine("SYSTEM PROMPT = a dialog of Windows itself (see its title) is waiting for the person at this PC; whatever caused it waits until they answer. " + SystemPrompts.Effect);
-        if (anySuspended) ctx.Out.WriteLine("SUSPENDED = every thread of that process is suspended (agentprobe's `freeze`, or a debugger): its windows take no input and answer nothing. Windows does not mark them NOT RESPONDING.");
+        if (anySuspended) ctx.Out.WriteLine("SUSPENDED = every thread of that process is suspended (agentprobe's `freeze`, a debugger, or Windows itself for a Store app in the background): its windows take no input and answer nothing. Windows does not mark them NOT RESPONDING.");
+        if (anyNotShown) ctx.Out.WriteLine("not shown = the window exists but is not on the screen: a Store app that Windows keeps in the background, or a window on another virtual desktop. Nobody at the PC sees it.");
         if (anyDisabled) ctx.Out.WriteLine("disabled = that window takes no mouse or keyboard input now, usually because a dialog that belongs to it is open: close the dialog first; `ui click` goes through UI Automation instead of the mouse where the control allows it, and may still work.");
         if (anyCovered) ctx.Out.WriteLine("covered = most of that window is behind other windows on the screen: a screenshot of the screen or a click there gets what is in front. `focus <title>` brings it forward; `screenshot --window <title>` shows the window itself all the same.");
         if (anyFullScreen)
@@ -586,8 +613,14 @@ internal static partial class UiTools
     {
         if (Win32.IsIconic(hwnd)) Win32.ShowWindow(hwnd, 9); // SW_RESTORE
 
+        if (Win32.GetForegroundWindow() == hwnd) return true; // nothing to do, and no key sent into the app for it
+
         // Windows only lets the foreground process change the foreground window; a synthetic Alt tap lifts that lock.
+        // An Alt by itself also puts the window in front into its menu, where the next keys typed would go: with a key
+        // that means nothing (an unassigned one) between its down and up it does not.
         Key(0x12, 0, 0);
+        Key(0xE8, 0, 0);
+        Key(0xE8, 0, 2);
         Key(0x12, 0, 2);
         var ok = Win32.SetForegroundWindow(hwnd);
         Thread.Sleep(150);

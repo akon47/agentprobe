@@ -35,6 +35,11 @@ internal static class CommandLine
                     options.Insert(0, word); // first, where the caller takes it out again: it is not sent to the target
                     i++;
                 }
+                else if (tool.Name == "exec" && word == "--reattach" && i + 1 < tokens.Count)
+                {
+                    options.InsertRange(0, [word, tokens[i + 1].text]); // likewise
+                    i += 2;
+                }
                 else if (i + 1 < tokens.Count && (word is "--shell" or "--cwd" or "--timeout" or "--name" || (tool.Name == "start" && word is "--env" or "--replace" or "--replace-wait")))
                 {
                     options.Add(word);
@@ -358,9 +363,28 @@ internal static class McpServer
                 }
 
                 // Files a command sends back (dump, pull, wpr stop) land in the agent's working folder, like the CLI does.
-                var quietOk = parsed.Name == "exec" && toolArgs.Length > 0 && toolArgs[0] == "--quiet-ok";
-                if (quietOk) toolArgs = toolArgs[1..];
-                var (code, text) = await DaemonAsync(new PipeMsg { Op = "run", Target = Arg(args, "target") ?? Cli.DefaultTarget(), Tool = parsed.Name, Args = toolArgs, LocalPath = Environment.CurrentDirectory });
+                var quietOk = false;
+                var reattach = 0;
+                while (parsed.Name == "exec" && toolArgs.Length > 0 && toolArgs[0] is "--quiet-ok" or "--reattach")
+                {
+                    if (toolArgs[0] == "--quiet-ok")
+                    {
+                        quietOk = true;
+                        toolArgs = toolArgs[1..];
+                        continue;
+                    }
+
+                    if (toolArgs.Length < 2 || Util.ArgParser.ParseDuration(toolArgs[1]) is not { } wait || wait < TimeSpan.FromSeconds(1) || wait > TimeSpan.FromDays(1))
+                    {
+                        await TextAsync(id, "exec: --reattach wants a length of time like 5m or 1h (at most 1d). Nothing was run.", true);
+                        return;
+                    }
+
+                    reattach = (int)wait.TotalSeconds;
+                    toolArgs = toolArgs[2..];
+                }
+
+                var (code, text) = await DaemonAsync(new PipeMsg { Op = "run", Target = Arg(args, "target") ?? Cli.DefaultTarget(), Tool = parsed.Name, Args = toolArgs, LocalPath = Environment.CurrentDirectory, ReattachSec = reattach });
                 text = OutputLimiter.Cut(text, parsed.Name, quietOk, code);
                 if (code != 0) text = text.TrimEnd() + $"\n[exit {code}]";
                 // For exec/start a non-zero code is the remote program's own result, not a failure of this tool.

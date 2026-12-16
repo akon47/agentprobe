@@ -219,6 +219,12 @@ internal static partial class Cli
         if (UnknownOption(tool, args) is { } unknownOption)
             return Fail($"{tool.Name}: unknown option '{unknownOption}'. Nothing was run. `agentprobe help {tool.Name}` lists what it takes. (A value that itself starts with -- is given as --option=value.)");
 
+        // Git Bash rewrites an argument that begins with / into a Windows path before this program sees it: /c arrives
+        // as C:/, /quiet as C:/Program Files/Git/quiet. Said, not refused: such a path can be meant.
+        if (Environment.GetEnvironmentVariable("MSYSTEM") is { Length: > 0 } && Environment.GetEnvironmentVariable("MSYS_NO_PATHCONV") == null
+            && args.FirstOrDefault(x => (tool.Name == "start" && x.Length == 3 && char.IsAsciiLetter(x[0]) && x.EndsWith(":/", StringComparison.Ordinal)) || x.Contains("/Program Files/Git/", StringComparison.OrdinalIgnoreCase)) is { } converted)
+            Console.Error.WriteLine($"[{tool.Name}: the argument '{converted}' looks like one that Git Bash made out of a word beginning with / (/c, /quiet). If so, write it with two slashes (//c) or set MSYS_NO_PATHCONV=1 for the command]");
+
         // What happens on this PC (a baseline picture to compare with) rather than on the target.
         if (await ClientSide.TryRunAsync(target, tool, args, outPath) is { } here)
         {
@@ -227,7 +233,8 @@ internal static partial class Cli
         }
 
         var quietOk = false;
-        var toolArgs = ExecLikeTools.Contains(tool.Name) ? BuildExecArgs(tool.Name, args, out quietOk) : args;
+        TimeSpan? reattach = null;
+        var toolArgs = ExecLikeTools.Contains(tool.Name) ? BuildExecArgs(tool.Name, args, out quietOk, out reattach) : args;
         if (toolArgs == null) return 2;
 
         // `pull` takes the local destination as its optional second argument.
@@ -267,6 +274,7 @@ internal static partial class Cli
             Tool = tool.Name,
             Args = toolArgs,
             LocalPath = Path.GetFullPath(outPath ?? "."),
+            ReattachSec = (int)(reattach?.TotalSeconds ?? 0),
         };
         if (tool.Name == "reboot")
         {
@@ -317,9 +325,11 @@ internal static partial class Cli
     /// exec/start: options are only read up to the first word of the command, so
     /// <c>exec Get-Process -Name foo</c> reaches PowerShell intact. -f and - (stdin) are read here, on the developer PC.
     /// </summary>
-    private static string[]? BuildExecArgs(string tool, string[] args, out bool quietOk)
+    /// <param name="reattach">exec --reattach: how long to wait for a dropped connection to come back with the result.</param>
+    private static string[]? BuildExecArgs(string tool, string[] args, out bool quietOk, out TimeSpan? reattach)
     {
         quietOk = false;
+        reattach = null;
         var options = new List<string>();
         string? script = null;
         var wholeScript = false; // -f or stdin: a script of its own, with its own arguments after it
@@ -340,6 +350,20 @@ internal static partial class Cli
             if (a == "--quiet-ok" && tool == "exec")
             {
                 quietOk = true; // read here, on the developer PC: it is about what is printed, not about what runs
+                continue;
+            }
+
+            if (a == "--reattach" && tool == "exec")
+            {
+                // Read here too: it is about what this PC does when the connection drops, not about what runs there.
+                if (i + 1 >= args.Length || Util.ArgParser.ParseDuration(args[i + 1]) is not { } wait || wait < TimeSpan.FromSeconds(1) || wait > TimeSpan.FromDays(1))
+                {
+                    Console.Error.WriteLine($"exec: --reattach wants a length of time like 5m or 1h (at most 1d){(i + 1 < args.Length ? $"; '{args[i + 1]}' is not one" : "")}. Nothing was run.");
+                    return null;
+                }
+
+                reattach = wait;
+                i++;
                 continue;
             }
 
@@ -447,7 +471,7 @@ internal static partial class Cli
         // (Only the options that are hardly anything but agentprobe's: --name, --out or -t after a quoted
         // command are as likely the program's own.)
         if (args.Length - i >= 2 && args[i].Any(char.IsWhiteSpace) &&
-            args[(i + 1)..].FirstOrDefault(x => x is "--full" or "--timeout" or "--shell" or "--cwd" or "--target" or "--quiet-ok" ||
+            args[(i + 1)..].FirstOrDefault(x => x is "--full" or "--timeout" or "--shell" or "--cwd" or "--target" or "--quiet-ok" or "--reattach" ||
                                                 x.StartsWith("--timeout=", StringComparison.Ordinal) || x.StartsWith("--shell=", StringComparison.Ordinal) || x.StartsWith("--cwd=", StringComparison.Ordinal) || x.StartsWith("--target=", StringComparison.Ordinal)) is { } late)
         {
             Console.Error.WriteLine($"{tool}: '{late}' comes after the command, where it would be sent to the target as part of the command. Nothing was run. " +

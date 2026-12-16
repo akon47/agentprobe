@@ -814,6 +814,7 @@ internal sealed partial class Daemon
         Download? download = null;
         var localFailure = false;
         var runNo = 0;
+        var shown = req.ReattachSec > 0 ? new StringBuilder() : null; // what was passed on, so that a reattach does not repeat it
         try
         {
             if (source != null)
@@ -840,6 +841,7 @@ internal sealed partial class Daemon
                             await sink.Started(m.Code);
                             break;
                         case "out":
+                            if (shown is { Length: < 300_000 }) shown.Append(m.Text);
                             await (m.Err ? sink.Err(m.Text ?? "") : sink.Out(m.Text ?? ""));
                             break;
                         case "blob":
@@ -889,6 +891,7 @@ internal sealed partial class Daemon
             }
 
             // The reply stream ended without an exit message: the connection dropped.
+            if (shown != null && runNo > 0) return await ReattachAsync(t, runNo, shown.ToString(), TimeSpan.FromSeconds(req.ReattachSec), sink, ct);
             await sink.Err(runNo > 0
                 ? $"[connection to {t.DisplayName} lost. The command keeps running there as run #{runNo}; when it reconnects: agentprobe result {runNo}]"
                 : $"[connection to {t.DisplayName} lost]");
@@ -909,6 +912,7 @@ internal sealed partial class Daemon
         }
         catch (Exception ex) when (ex is IOException or ObjectDisposedException or SocketException or System.Threading.Channels.ChannelClosedException)
         {
+            if (shown != null && runNo > 0) return await ReattachAsync(t, runNo, shown.ToString(), TimeSpan.FromSeconds(req.ReattachSec), sink, ct);
             await sink.Err($"[connection to {t.DisplayName} lost: {ex.Message}]");
             return 75;
         }
@@ -918,6 +922,77 @@ internal sealed partial class Daemon
             download?.Abort();
             if (source != null) await source.DisposeAsync();
             if (tempZip != null) TryDelete(tempZip);
+        }
+    }
+
+    /// <summary>
+    /// exec --reattach: the connection dropped while the command ran, and the command goes on there. Waits for the
+    /// target to connect again, then for that run to end (`result N --wait`), and answers with what it wrote after
+    /// what was already passed on, and its exit code: the rest of the answer, in the same command, instead of
+    /// `list`, `history` and `result` afterwards.
+    /// </summary>
+    private async Task<int> ReattachAsync(TargetConnection before, int runNo, string shown, TimeSpan limit, RunSink sink, CancellationToken ct)
+    {
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        await sink.Out($"\n[connection to {before.DisplayName} lost; run #{runNo} goes on there. Waiting up to {Format.Duration(limit)} for it to connect again (--reattach)]\n");
+        var lost = before;
+        while (true)
+        {
+            TargetConnection? back = null;
+            while (sw.Elapsed < limit)
+            {
+                if (_targets.TryGetValue(lost.RecordKey, out var r) && r.Online && r.Connection is { Alive: true } c && c != lost)
+                {
+                    back = c;
+                    break;
+                }
+
+                await Task.Delay(1000, ct);
+            }
+
+            if (back == null)
+            {
+                await sink.Err($"[{before.DisplayName} did not connect again within {Format.Duration(limit)}. When it does: agentprobe result {runNo}]");
+                return 75;
+            }
+
+            // One question that waits there for the run to end, rather than one every few seconds: each would be a
+            // run of its own in the target's history.
+            var left = limit - sw.Elapsed;
+            var answer = new StringBuilder();
+            Task Keep(string text)
+            {
+                answer.Append(text);
+                return Task.CompletedTask;
+            }
+
+            var request = new PipeMsg { Op = "run", Tool = "result", Args = [runNo.ToString(CultureInfo.InvariantCulture), "--wait", $"{Math.Max(1, (int)left.TotalSeconds)}s"] };
+            var code = await RunOneAsync(back, request, new RunSink(Keep, Keep, _ => Task.CompletedTask, _ => Task.CompletedTask), ct);
+            var text = answer.ToString();
+            if (code == 75)
+            {
+                lost = back; // lost again while it waited: wait for the next connection, within the same time
+                continue;
+            }
+
+            var end = System.Text.RegularExpressions.Regex.Match(text, @"\[run #\d+: (still running|exit (-?\d+) after [^;\]]+)[^\]]*\]\s*$");
+            var body = end.Success ? text[..end.Index] : text;
+            var repeated = shown.Length > 0 && !body.StartsWith(shown, StringComparison.Ordinal);
+            if (!repeated) body = body[shown.Length..];
+            await sink.Out($"[connected again after {Format.Duration(sw.Elapsed)}; " + (repeated
+                ? "what run #" + runNo + " wrote follows in whole, the part shown before the connection dropped included (its output was cut or kept by its end there)]\n"
+                : "what run #" + runNo + " wrote after the connection dropped follows]\n"));
+            if (body.Length > 0) await sink.Out(body);
+            if (end.Success && end.Groups[2].Success && int.TryParse(end.Groups[2].Value, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var exit))
+            {
+                await sink.Out(end.Value.Trim() + "\n");
+                return exit;
+            }
+
+            await sink.Err(end.Success
+                ? $"[run #{runNo} is still running after {Format.Duration(limit)} (--reattach): `agentprobe result {runNo} --wait 10m` waits for it again]"
+                : $"[run #{runNo} could not be followed: {Format.Clip(text.Trim(), 300)}]");
+            return end.Success ? 124 : 75;
         }
     }
 

@@ -1,0 +1,33 @@
+name: candidate
+
+# What is about to go to main, on three fresh machines at once, before it goes there: push it to a branch ci/<name>.
+# A new check often fails on its first machine that is not the author's (another Windows build, language, elevation),
+# and one that depends on timing fails on one machine in several: both show here, not on main or on a release tag.
+on:
+  push:
+    branches: ['ci/**']
+
+permissions:
+  contents: read
+
+jobs:
+  suite:
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: [1, 2, 3]
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Publish native exe
+        run: dotnet publish src/AgentProbe -c Release -o publish
+
+      - name: Test suite
+        shell: pwsh
+        run: ./tests/verify.ps1 -Exe publish/agentprobe.exe -Session

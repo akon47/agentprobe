@@ -64,6 +64,9 @@ internal sealed class PipeMsg
 
     public int TimeoutSec { get; set; }
 
+    /// <summary>exec --reattach: when the connection drops, how long to wait for the target to come back and the run to end (0: not at all).</summary>
+    public int ReattachSec { get; set; }
+
     /// <summary>"ko" when a person on a Korean Windows asked: the daemon's own guidance and errors are then in Korean.</summary>
     public string? Lang { get; set; }
 

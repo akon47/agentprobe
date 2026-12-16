@@ -46,6 +46,7 @@ This is the short guide. Topics to read when you need them are listed at the end
 |---|---|
 | What is wrong right now? | `triage [app]` (with the app: its windows and what they say; always: does the PC reach its gateway, DNS and the internet) |
 | What machine is this (OS build, runtimes, locale, GPU driver)? | `sys` |
+| Which parts: board, memory modules, disks, VRAM (a part to replace)? | `sys --hw` |
 | Why does it work on my PC but not there? | `compare <target> local` (add `--dir <app folder>`) |
 | Why does the app not start? | `triage <app>` (where it is installed), `start --exe <path>` or `start --lnk <shortcut>` (the exit code, named), `deps <exe>`, `deps <exe> --run` (.NET host), then `stat <exe>`, `crashes`, `events` |
 | Is it running? How big? | `ps <name>`, `proc <name>` |
@@ -58,9 +59,9 @@ This is the short guide. Topics to read when you need them are listed at the end
 | .NET app: how many objects of a type are alive, and what holds them? | `heap <name> --windows`, `heap <name> --live --type "A,B"`, `heap <name> --why <Type>`, `heap <name> --show <Type> --fields a,b` |
 | Which file or registry access fails? | `trace start <name>` ... reproduce ... `trace` (needs an elevated target) |
 | Nothing happens and nothing is logged (an exception the app swallows)? | `trace start <name> --exceptions --stacks` ... reproduce ... `trace` (every .NET exception thrown, caught or not, and the method that threw it) |
-| Did it crash? Why? | `crashes`, then `crashes --why [app]` (reads the dump: the exception, its thread and stack, the .NET exception); `events --level error`, `watch` (exit codes), `crashdumps on` before reproducing |
+| Did it crash? Why? | `crashes`, then `crashes --why [app]` (reads the dump: the exception, its thread and stack, the .NET exception; says first when a newer crash or hang left no dump); `events --level error`, `watch` (exit codes), `crashdumps on` before reproducing |
 | Did the PC itself crash, reset or lose power ("a blue screen sometimes")? | `crashes --system`, `boots`, `events --around unexpected --all-logs` (see `guide system`) |
-| Which driver, which device? Is the card there, at what PCIe link? Too hot? | `drivers`, `devices --grep <VEN_xxxx\|name> --long`, `sensors`; what WAS plugged in: `devices --history --grep <name>` |
+| Which driver, which device? Is the card there, at what PCIe link? Too hot? | `drivers`, `devices --grep <VEN_xxxx\|name> --long`, `devices --pcie` (which slot or root port each card is on), `sensors`; what WAS plugged in: `devices --history --grep <name>` |
 | What does the app log? | `read <file> --new` / `--grep` / `--between 12:02 12:05`, `follow <file> --grep ERROR` (new lines come with your next answers), `dbg` (OutputDebugString), `logs <job>` |
 | Which DLL version did it load, from where? | `modules <pid> --grep <name>` |
 | Which server, path or setting is it really using? | `proc <pid> --env --grep <name>`, `vmmap <pid> --strings 'https?://\S+'`, `net --name <app>` (with host names) |
@@ -96,7 +97,8 @@ agentprobe start --name app --exe 'C:\App\MyApp.exe' --verbose      # an app wit
 agentprobe start --replace MyApp.exe --exe app\MyApp.exe             # close the running one, start the build under test
 agentprobe logs app            # only output that is new since the last call
 agentprobe wait --window "MyApp" --timeout 30s
-agentprobe kill app
+agentprobe close app           # as its X button does: it saves its settings; says what it asks, if it asks
+agentprobe kill app            # by force
 ```
 
 - agentprobe's own options go BEFORE the command (`exec --timeout 5m '<command>'`). Quote the command with single
@@ -140,7 +142,7 @@ again: one turn each time instead of eight. `try` in front of a step lets it fai
 The remote command's own exit code for `exec`; `0` success; `1` a tool's "no" (`expect` failed); `2` usage;
 `3` no such target; `4` an update held back; `5` paused by the person at the target (ask the user); `6` refused: the
 PC is shared read-only; `75` connection
-lost (the command may still be running: see `history`); `124` timeout; `130` cancelled. Crash codes are decoded,
+lost (the command may still be running: see `history`; `exec --reattach 5m` waits for it instead); `124` timeout; `130` cancelled. Crash codes are decoded,
 e.g. `0xC0000005 access violation`, `0xC0000135 DLL not found`, `0xE0434352 .NET exception`; `0x80008081` to
 `0x800080A7` come from the .NET host (`deps <exe>` says why).
 
@@ -155,7 +157,7 @@ Prefer names over pixels. `ui "<window title>"` lists the controls; `ui click "S
 `(checked)`/`(unchecked)`, `(expanded)`/`(collapsed)`, and `(maximized)`/`(minimized)`/`(normal)` on the window's
 line, which also has the window's position and size; a list says `(scroll v=52.8%)`, a slider `=0.739 (0..1)`.
 `ui --grep` searches the whole tree. When several controls have the same name the first is taken and the answer says
-so: `--nth 2` picks. A control with neither name nor id is named by its kind and number (`Edit:1` is the first edit
+so: `--nth 2` picks (the text inside a button or list item that is its own label is not counted). A control with neither name nor id is named by its kind and number (`Edit:1` is the first edit
 field `ui` lists, `Button:2` the second button) or by where it is (`ui get '@512,294'`, the innermost control at
 that point). `ui get` gives a control's name and value as long as they are; a listing cuts long ones with `…` and
 its first line says so.
@@ -172,6 +174,7 @@ What `ui` leaves out, to keep it short:
   and so does a control that has neither name nor id. You need them only for `click`, `touch`, `drag`, `scroll`.
 - a long run of list, tree or grid items: the first 8 and any selected one are listed, with a line that says how
   many are not. `--items` lists them all, `--grep` finds one.
+- the text inside a button, menu item or list item that only repeats its name (`--all` has it).
 - what did not change: `ui <window> --diff` prints only the controls that appeared, went or read differently since
   your last `ui` of that window.
 
@@ -222,6 +225,9 @@ shows with a finger needs `touch`, not `click`: the mouse does not reproduce it.
 item (reorder a list, tear off a tab) only after the finger rests a moment, and scroll when it moves at once:
 `touch drag x1 y1 x2 y2 --hold 600ms` rests that long before it moves. `windows --hwnd <title>` gives a
 window's handle for a script that needs one.
+
+A window that `windows` marks `not shown` exists but is not on the screen (a Store app Windows keeps in the
+background, another virtual desktop): nobody sees it, and `wait --window` does not count it.
 
 A window that `windows` marks `disabled` takes no mouse or keyboard input: a dialog that belongs to it is open
 (its own, or one of Windows). `click` on such a window says so instead of silently doing nothing. Close the
@@ -301,14 +307,35 @@ agentprobe wait --idle MyApp --below 25                              # "finished
   push only what changed over it: `exec 'Copy-Item -Recurse "C:\Program Files\MyApp" app'`, then
   `push .\fixed app` (a push into an existing folder merges), then `start --exe app\MyApp.exe`.
 - The script files `exec -f` runs from are removed from the workspace when the command has ended.
+- A command that takes minutes can outlive the connection (a VPN that changes the address, a network blip): it goes
+  on there, and `exec` ends with exit 75. `exec --reattach 5m` waits that long for the target to connect again and
+  for the command to end, and then answers with the rest of its output and its exit code: no `list`, `history` and
+  `result` afterwards. `result <#> --wait 5m` does the same for a run that is already cut off.
+- `close <app>` ends an app as its X button does, so it can save its settings, and waits for it: the answer gives
+  its exit code, or what keeps it from ending (the question it asks, with its text and buttons; a window it hid
+  while it runs on). An app whose window is disabled under a dialog is not asked at all: answer the dialog first.
+  `close --window <title>` closes one window, and is the way for a Store app (Calculator), whose window belongs to a
+  process of Windows.
+  `kill` ends a program by force, without either.
+- `program | Select-Object -First 15` as the last command of a script: Select-Object stops the program once it has
+  its 15 lines, and PowerShell reports -1 for a program it stopped. With that many lines out, `exec` answers exit 0
+  and says so; with fewer the program ended by itself, and its -1 stays.
 - A test window that a script opens from a process started hidden (`Start-Process -WindowStyle Hidden`) stays
   hidden: Windows applies "hidden" to the first window that process shows. Start the helper with `start --exe`, or
   call `Show()` on the window a second time.
+- `start --exe` of a program that only hands over (notepad.exe and calc.exe of Windows 11 start the Store app) ends at
+  once with exit 0; the answer names the window that opened since. Read its title before typing into it: Notepad
+  opens the files it had open last time, not an empty page.
+- In Git Bash a word beginning with / is turned into a Windows path before agentprobe sees it (`/c` arrives as
+  `C:/`): write `//c`, or set `MSYS_NO_PATHCONV=1`.
 - A job that ends within moments of `start` answers with the last lines it wrote (a script that does not parse
   says why right there). Windows PowerShell writes its error records as CLIXML when its output is redirected:
   `logs` gives them as the messages a person would read.
 - `wait --exit <name>` waits for the processes of that name that run when the wait begins; one that starts
-  meanwhile (an app that restarts itself after an update) is named in the answer, not waited for.
+  meanwhile (an app that restarts itself after an update) is named in the answer, not waited for. A program that
+  does not end in time is often waiting at a dialog: the timeout answer names it with its text.
+- `wait --window <title>` succeeds once the window is there, and adds when it is disabled under a dialog of its
+  program (an update notice, a sign-in) or another window of the program is in front, with what that one says.
   `wait --restart <name>` waits for both: the old ones ended and a new one of the same program running (a file of
   the same name: the app's setup program, MyApp_Setup.exe, is not it; one from another folder is, and the answer
   says which folder).
@@ -384,7 +411,20 @@ agentprobe crashdumps --no-autoreboot       # (elevated target) a bugcheck stays
   `--history` (with `--grep` or `--class`) adds the devices Windows remembers that are not present, marked "not
   present" with when each last arrived and was removed: the monitor or dongle that was there last week.
 - `crashes` gives a HANG with its pid, how long the process had run, and the hang type Windows recorded
-  ("Cross-process": it was waiting for another process). The event does not record who closed the app.
+  (its own label; "Cross-process": it was waiting for another process). The event does not record who closed the app (usually the person at the PC) nor where it was
+  stuck: `stacks <app>` while it hangs says that. Windows keeps no dump of a hang. `crashes --why` says first when
+  the newest crash or hang left no dump and the dump it reads is older (that dump is about another failure), and for
+  a hang gives the hang signature from Windows' error report, and how many other hangs of the program have the same
+  one: most likely stuck in the same place.
+- `sys` names the board and the BIOS date, and the VRAM of each card; `sys --hw` lists each memory slot (empty, or
+  size, type, speed, maker and part number) and each physical disk (model, NVMe/SATA/USB, size, its drive letters),
+  as the firmware and the disks report them.
+- `devices` explains a PCIe link below what the card can do where it can be seen: a root port that shares its
+  controller's lanes with another one in use (x8/x8 when two slots are filled, most likely normal), a graphics card that lowers
+  its speed while idle. Windows does not report what a root port itself can give, so a narrower link with nothing
+  sharing the lanes is either a slot wired for less (the board's manual) or one that trained narrower (reseat the
+  card). `devices --pcie` is the tree: each root port with the board's name for it (which lanes are the
+  processor's and which the chipset's differs by board: its manual says) and what is connected below it, with each link.
 - `sensors` reads what Windows can read without a vendor driver. An ACPI thermal zone is a firmware value and often
   not the CPU's temperature; voltages and fan speeds are not readable, and the answer says so.
 - Event messages come in English where Windows has the English text (Event Viewer may show the PC's language);
@@ -516,7 +556,8 @@ time the answer gives (usually well under a second); `--native` does not.
 `handles --names` copies each handle into agentprobe for a moment to ask its name; a pipe or console with a read
 waiting on it would make that question wait too, so it is given up on after half a second and counted as not looked at.
 `handles --gdi` reads the GDI handle table Windows shares with the process; the table keeps only the low 16 bits of a
-process id and the answer names any process that shares them. Host names in `net` come from this PC's DNS cache: a
+process id and the answer names any process that shares them. `sys` and `triage` ask each DNS server the same way: one query, sent again after a second, and an answer within 3s;
+one later than a second is marked slow. Host names in `net` come from this PC's DNS cache: a
 name looked up recently that resolved to that address, not a reverse lookup. In `mem --pool` the driver files of a tag
 are the running drivers whose file contains those four bytes: the likely owner, not proof. `freeze` suspends every
 thread; Windows does not mark such a window NOT RESPONDING (`windows` says SUSPENDED). `kill --pid` ends that one process; add

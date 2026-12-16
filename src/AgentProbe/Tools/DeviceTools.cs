@@ -57,6 +57,9 @@ internal sealed class Device
 
     public uint? MaxLinkWidth { get; set; }
 
+    /// <summary>DEVPKEY_PciDevice_DeviceType: 2 an endpoint, 3 a legacy endpoint, 8 a root port, 9 and 10 switch ports...</summary>
+    public uint? PciType { get; set; }
+
     /// <summary>False for a device Windows remembers but that is not plugged in or not found now (a "phantom").</summary>
     public bool Present { get; set; } = true;
 
@@ -80,6 +83,7 @@ internal static unsafe partial class DeviceTools
         new("devices", "System", "Plug and Play devices: problem codes, driver, PCIe link speed, when they came and went",
             """
             devices [--grep REGEX] [--class NAME] [--long] [--all] [--history]
+            devices --pcie
               Without options: the devices that have a problem (Device Manager's yellow mark), with its code
               explained, and how many devices are present.
               --grep   devices whose name, instance id, hardware id, class, driver or service matches (VEN_10EE, capture)
@@ -90,6 +94,13 @@ internal static unsafe partial class DeviceTools
               --history  also the devices Windows remembers that are NOT present now (unplugged, or not found at
                        the last start), marked "not present" with when each last arrived and was removed: what
                        was plugged in before (a monitor, a USB dongle, a capture card). With --grep or --class.
+              --pcie   the PCI Express tree: each root port (where a slot, a socket or a chip of the board connects;
+                       with the board's own name for it, such as PC00.PEG1) with what is
+                       connected below it and each link now and the most the device can do.
+              A link below what the device can do is explained where it can be: a root port that shares its
+              lanes with another one in use, or a card that lowers its speed while idle. Windows does not
+              report what a root port itself can give, so a narrower link with nothing sharing the lanes is
+              said to be either a slot wired for less (the board's manual) or a link that trained narrower.
             """, DevicesAsync) { Quiet = true },
     ];
 
@@ -188,6 +199,7 @@ internal static unsafe partial class DeviceTools
             d.LinkWidth = Number(node, Pci, 10);
             d.MaxLinkSpeed = Number(node, Pci, 11);
             d.MaxLinkWidth = Number(node, Pci, 12);
+            d.PciType = Number(node, Pci, 1);
             list.Add(d);
         }
 
@@ -272,14 +284,99 @@ internal static unsafe partial class DeviceTools
         _ => $"speed code {speed}",
     };
 
-    private static string? Link(Device d)
+    /// <param name="all">The present devices, to look at the port above it; without them the link is only compared with the device's own maximum.</param>
+    private static string? Link(Device d, IReadOnlyList<Device>? all = null)
     {
         if (d.LinkSpeed == null && d.LinkWidth == null) return null;
         var now = $"PCIe {Gen(d.LinkSpeed)} x{d.LinkWidth?.ToString(CultureInfo.InvariantCulture) ?? "?"}";
         if (d.MaxLinkSpeed == null && d.MaxLinkWidth == null) return now;
         var max = $"{Gen(d.MaxLinkSpeed)} x{d.MaxLinkWidth?.ToString(CultureInfo.InvariantCulture) ?? "?"}";
-        var slower = (d.LinkSpeed < d.MaxLinkSpeed) || (d.LinkWidth < d.MaxLinkWidth);
-        return slower ? $"{now}, below the {max} the device can do" : $"{now}, the most the device can do";
+        var narrower = d.LinkWidth < d.MaxLinkWidth;
+        var slower = d.LinkSpeed < d.MaxLinkSpeed;
+        if (!narrower && !slower) return $"{now}, the most the device can do";
+        var text = $"{now}, below the {max} the device can do";
+        if (all == null) return text;
+
+        // Why, as far as Windows shows it. It gives no link capability for a root port, so what the slot can give is
+        // not known; another root port of the same controller in use means the controller split its lanes.
+        var reasons = new List<string>();
+        if (narrower)
+        {
+            var port = all.FirstOrDefault(x => x.Id.Equals(d.Parent, StringComparison.OrdinalIgnoreCase));
+            var sharing = port is { PciType: 8 } ? Siblings(port, all).Where(s => Below(s, all).Count > 0).ToList() : [];
+            reasons.Add(sharing.Count > 0
+                ? $"its root port {PciPath(port!)} shares its controller's lanes with {string.Join(", ", sharing.Select(s => $"{PciPath(s)} ({Format.Clip(Below(s, all)[0].Name, 40)} below it)"))}: a controller usually splits its lanes (x16 into x8/x8) when both are in use, so this is most likely normal"
+                : $"Windows does not say what the slot gives{(port is { PciType: 8 } ? "; no other root port shares its lanes" : "")}: a slot wired or shared for x{d.LinkWidth} (the board's manual says), or a link that trained narrower (reseat the card, check a riser)");
+        }
+
+        if (slower)
+            reasons.Add(d.Class.Equals("Display", StringComparison.OrdinalIgnoreCase)
+                ? $"a graphics card lowers its link speed while idle and raises it under load: {Gen(d.LinkSpeed)} at rest is normal"
+                : $"the slot or the chipset may give no more than {Gen(d.LinkSpeed)}, or the link trained slower: what the port gives is not reported");
+        return text + "; " + string.Join("; ", reasons);
+    }
+
+    /// <summary>"PCI(0100)": a PCI device's place on its bus, from its location path (bus device and function).</summary>
+    private static string PciPath(Device d) => d.LocationPaths.FirstOrDefault(p => p.StartsWith("PCIROOT", StringComparison.OrdinalIgnoreCase)) is { } p ? p[(p.LastIndexOf('#') + 1)..] : d.Location;
+
+    /// <summary>"PC00.PEG1": the firmware's (ACPI) name of a device's place, which often says the processor's lanes (PC00) from the chipset's.</summary>
+    private static string AcpiPath(Device d) => d.LocationPaths.FirstOrDefault(p => p.StartsWith("ACPI(", StringComparison.OrdinalIgnoreCase)) is { } p
+        ? string.Join('.', p.Split('#').Select(x => x.Replace("ACPI(", "").TrimEnd(')')).Where(x => x != "_SB_"))
+        : "";
+
+    /// <summary>The other present root ports that are functions of the same PCI device as <paramref name="port"/>: one controller, whose lanes they share.</summary>
+    private static List<Device> Siblings(Device port, IReadOnlyList<Device> all)
+    {
+        var mine = port.LocationPaths.FirstOrDefault(p => p.StartsWith("PCIROOT", StringComparison.OrdinalIgnoreCase));
+        if (mine == null || mine.Length < 6 || !mine.EndsWith(')')) return [];
+        var device = mine[..^3]; // "PCIROOT(0)#PCI(01" of "PCIROOT(0)#PCI(0100)": the same device, any function
+        return all.Where(x => x != port && x.Present && x.PciType == 8 && x.LocationPaths.Any(p => p.Length == mine.Length && p.StartsWith(device, StringComparison.OrdinalIgnoreCase))).ToList();
+    }
+
+    /// <summary>The PCI devices right below a device (a root port's: what is in its slot).</summary>
+    private static List<Device> Below(Device parent, IReadOnlyList<Device> all) => all.Where(x => x.Present && x.Id.StartsWith(@"PCI\", StringComparison.OrdinalIgnoreCase) && x.Parent.Equals(parent.Id, StringComparison.OrdinalIgnoreCase)).ToList();
+
+    /// <summary>`devices --pcie`: each root port, what is connected below it, and each link.</summary>
+    private static void PcieTree(TextWriter o, List<Device> present)
+    {
+        var ports = present.Where(d => d.PciType == 8).OrderBy(PciPath, StringComparer.OrdinalIgnoreCase).ToList();
+        if (ports.Count == 0)
+        {
+            o.WriteLine("no PCI Express root port is present (or Windows did not say which devices are root ports)");
+            return;
+        }
+
+        var empty = new List<Device>();
+        var used = ports.Where(p => Below(p, present).Count > 0).ToList();
+        o.WriteLine($"{ports.Count} PCI Express root ports, {used.Count} with something connected. LINK is now, against the most the device can do; Windows does not report what a root port itself can give.");
+        foreach (var port in ports)
+        {
+            var below = Below(port, present);
+            if (below.Count == 0)
+            {
+                empty.Add(port);
+                continue;
+            }
+
+            var acpi = AcpiPath(port);
+            o.WriteLine($"{PciPath(port)}{(acpi.Length > 0 ? $" {acpi}" : "")}  {port.Name}");
+            Tree(port, below, 1);
+        }
+
+        if (empty.Count > 0) o.WriteLine($"nothing connected below {empty.Count}: {string.Join(", ", empty.Select(p => PciPath(p) + (AcpiPath(p) is { Length: > 0 } a ? " " + a : "")))} (an empty slot or socket, or a port the board does not use)");
+
+        void Tree(Device parent, List<Device> children, int depth)
+        {
+            string? above = null; // the link of the function before: the functions of one card (graphics and its audio) share it
+            foreach (var c in children.OrderBy(PciPath, StringComparer.OrdinalIgnoreCase))
+            {
+                var link = c.PciType is 9 or 10 ? "" : Link(c, present) ?? "no link reported";
+                if (link.Length > 0 && link == above) link = "the same link";
+                else above = link;
+                o.WriteLine($"{new string(' ', depth * 2)}{c.Name} [{c.Class}]{(c.HasProblem ? $" PROBLEM {c.Problem}" : "")}  {(c.PciType is 9 or 10 ? "(a PCIe switch port)" : link)}");
+                if (depth < 6) Tree(c, Below(c, present), depth + 1);
+            }
+        }
     }
 
     private static string State(Device d) => !d.Present ? $"not present (last arrived {When(d.LastArrival)}, last removed {When(d.LastRemoval)})" : d.HasProblem ? $"PROBLEM {d.Problem}: {ProblemText(d.Problem)}" : d.Started ? "ok" : "not started";
@@ -301,7 +398,15 @@ internal static unsafe partial class DeviceTools
 
     private static Task<int> DevicesAsync(ToolContext ctx, string[] args)
     {
-        var a = ArgParser.Parse(args, "long", "all", "history");
+        var a = ArgParser.Parse(args, "long", "all", "history", "pcie");
+        if (a.Flag("pcie"))
+        {
+            var present = Devices(false, out var listError);
+            if (listError != null) return Task.FromResult(ctx.Fail("devices: " + listError));
+            PcieTree(ctx.Out, present);
+            return Task.FromResult(0);
+        }
+
         var history = a.Flag("history");
         if (history && !a.Has("grep") && !a.Has("class"))
             return Task.FromResult(ctx.Fail("devices --history: say which devices with --grep or --class (Windows remembers hundreds that are not present), e.g. devices --history --class Monitor"));
@@ -344,11 +449,11 @@ internal static unsafe partial class DeviceTools
         {
             if (a.Flag("long"))
             {
-                Long(o, d);
+                Long(o, d, devices);
                 continue;
             }
 
-            var link = Link(d);
+            var link = Link(d, devices);
             o.WriteLine($"{d.Name}  [{d.Class}]  {State(d)}  {DriverText(d)}" + (link != null && d.Present ? $"  {link}" : ""));
             if (filtered || d.HasProblem) o.WriteLine($"  {d.Id}" + (d.Location.Length > 0 ? $"  at {d.Location}" : ""));
         }
@@ -357,14 +462,14 @@ internal static unsafe partial class DeviceTools
         return Task.FromResult(0);
     }
 
-    private static void Long(TextWriter o, Device d)
+    private static void Long(TextWriter o, Device d, IReadOnlyList<Device> present)
     {
         o.WriteLine($"{d.Name}  [{d.Class}]  {State(d)}");
         o.WriteLine($"  id        {d.Id}");
         if (d.HardwareIds.Length > 0) o.WriteLine($"  hardware  {Format.Clip(string.Join("; ", d.HardwareIds), 300)}");
         if (d.Location.Length > 0 || d.LocationPaths.Length > 0) o.WriteLine($"  location  {d.Location}{(d.LocationPaths.Length > 0 ? $"; paths {string.Join(", ", d.LocationPaths)}" : "")}");
         if (d.Parent.Length > 0) o.WriteLine($"  parent    {d.Parent}");
-        if (d.Present && Link(d) is { } link) o.WriteLine($"  link      {link}");
+        if (d.Present && Link(d, present) is { } link) o.WriteLine($"  link      {link}");
         o.WriteLine($"  driver    {(d.Service.Length > 0 ? $"service {d.Service}, " : "")}{(d.DriverProvider.Length > 0 ? d.DriverProvider + " " : "")}{(d.DriverVersion.Length > 0 ? d.DriverVersion : "no driver installed")}" +
                     (d.DriverDate != null ? $" dated {Day(d.DriverDate)}" : "") + (d.DriverInf.Length > 0 ? $", {d.DriverInf}" : "") + (d.Manufacturer.Length > 0 ? $"; made by {d.Manufacturer}" : ""));
         o.WriteLine($"  dates     installed {Day(d.Installed)}, first installed {Day(d.FirstInstalled)}, last arrived {(d.LastArrival is { } la ? Format.Time(la) : "?")}, last removed {(d.LastRemoval is { } lr ? Format.Time(lr) : "never recorded")}");

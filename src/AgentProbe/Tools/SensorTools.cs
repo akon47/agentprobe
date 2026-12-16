@@ -75,6 +75,58 @@ internal static partial class SensorTools
         return result;
     }
 
+    /// <summary>
+    /// The physical disks: number (PhysicalDriveN), model with its bus (NVMe, SATA, USB...), size, and the drive
+    /// letters whose volumes lie on it. For `sys --hw`.
+    /// </summary>
+    internal static unsafe List<(int number, string model, long size, List<string> volumes)> PhysicalDisks()
+    {
+        // Which disk each lettered volume lies on (a volume that spans disks is listed on each).
+        var onDisk = new Dictionary<int, List<string>>();
+        var extents = stackalloc byte[8 + (24 * 8)]; // VOLUME_DISK_EXTENTS with room for 8 extents
+        foreach (var drive in DriveInfo.GetDrives().Where(d => d.DriveType is DriveType.Fixed or DriveType.Removable))
+        {
+            var letter = drive.Name.TrimEnd('\\');
+            var v = CreateFileW($@"\\.\{letter}", 0, 3, 0, 3, 0, 0);
+            if (v == -1) continue;
+            try
+            {
+                if (!DeviceIoControl(v, 0x560000, null, 0, extents, 8 + (24 * 8), out _, 0)) continue; // IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS
+                var count = Math.Min(*(uint*)extents, 8u);
+                for (var i = 0; i < count; i++)
+                {
+                    var disk = (int)*(uint*)(extents + 8 + (i * 24)); // DISK_EXTENT: DiskNumber, then offset and length
+                    if (!onDisk.TryGetValue(disk, out var list)) onDisk[disk] = list = [];
+                    if (!list.Contains(letter)) list.Add(letter);
+                }
+            }
+            finally
+            {
+                CloseHandle(v);
+            }
+        }
+
+        var result = new List<(int, string, long, List<string>)>();
+        var geometry = stackalloc byte[256];
+        for (var n = 0; n < 32; n++)
+        {
+            var h = CreateFileW($@"\\.\PhysicalDrive{n}", 0, 3, 0, 3, 0, 0); // no access needed for these queries
+            if (h == -1) continue;
+            try
+            {
+                // IOCTL_DISK_GET_DRIVE_GEOMETRY_EX: DISK_GEOMETRY (24 bytes), then the disk's size in bytes.
+                var size = DeviceIoControl(h, 0x700A0, null, 0, geometry, 256, out var got, 0) && got >= 32 ? *(long*)(geometry + 24) : 0;
+                result.Add((n, Model(h), size, onDisk.GetValueOrDefault(n) ?? []));
+            }
+            finally
+            {
+                CloseHandle(h);
+            }
+        }
+
+        return result;
+    }
+
     private const uint IoctlStorageQueryProperty = 0x2D1400;
 
     private static unsafe byte[]? Query(nint h, int property, int size)

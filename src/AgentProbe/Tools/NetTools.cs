@@ -102,7 +102,8 @@ internal static class NetTools
         if (a.Get("name") is { } name) conns = conns.Where(c => names.GetValueOrDefault(c.Pid, "").Contains(name.Replace(".exe", ""), StringComparison.OrdinalIgnoreCase));
         if (a.Get("port") is { } portText && int.TryParse(portText, out var port)) conns = conns.Where(c => c.LocalPort == port || c.RemotePort == port);
         var all = conns.ToList();
-        string Owner(Conn c) => $"{names.GetValueOrDefault(c.Pid, "?")}({c.Pid})";
+        // A connection that is closed and only waited out (time-wait) belongs to no process any more: Windows gives pid 0.
+        string Owner(Conn c) => c.Pid == 0 ? "(closed, time-wait)" : $"{names.GetValueOrDefault(c.Pid, "?")}({c.Pid})";
         Dictionary<string, List<string>>? dns = null;
         var named = false;
         string Remote(Conn c)

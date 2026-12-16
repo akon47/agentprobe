@@ -22,9 +22,15 @@ internal static partial class SystemTools
             """, TriageAsync) { Quiet = true },
         new("sys", "System", "What this PC is: OS build, hardware, locale, displays, network, installed runtimes",
             """
-            sys
+            sys [--hw]
+              --hw adds the parts, for a question about the hardware (a part to replace, a slot, a disk): each
+              memory slot with what is in it (size, type, speed, maker, part number), each physical disk with its
+              model, bus (NVMe, SATA, USB) and size and the drive letters on it. Board, BIOS and each card's VRAM
+              are in `sys` itself. From the firmware's table (SMBIOS) and the disks themselves, as the board
+              maker filled them in.
               The net lines give each adapter's addresses, gateway and DNS servers; a gateway or DNS server that did
-              not answer within 1.5s (ARP for the gateway, one DNS query for a server) is marked (no answer).
+              not answer within 3s (ARP for the gateway; for a server a DNS query, sent again after 1s) is marked
+              (no answer), a server that answered after more than 1s (slow: 1.4s). triage asks the same way.
             """, SysAsync) { Quiet = true },
         new("mem", "System", "Memory: physical, commit, kernel pools, standby lists, biggest consumers (RAMMap-style)",
             """
@@ -149,6 +155,29 @@ internal static partial class SystemTools
         return list;
     }
 
+    /// <summary>
+    /// "VC++ 2015-2022 runtime not installed", unless its DLLs are in the system folder all the same: something other
+    /// than its installer put them there (Windows itself, a driver, an app's setup), and programs do load them.
+    /// </summary>
+    private static string VcRedistText(List<string> installed)
+    {
+        if (installed.Count > 0) return string.Join("; ", installed);
+        var found = new List<string>();
+        foreach (var (arch, folder) in new[] { ("x64", Environment.SpecialFolder.System), ("x86", Environment.SpecialFolder.SystemX86) })
+        {
+            var dlls = new[] { "msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll" }.Where(d => arch == "x64" || d != "vcruntime140_1.dll").ToList(); // the last is x64 only
+            var folderPath = Environment.GetFolderPath(folder);
+            var there = dlls.Where(d => File.Exists(Path.Combine(folderPath, d))).ToList();
+            if (there.Count == 0) continue;
+            var version = System.Diagnostics.FileVersionInfo.GetVersionInfo(Path.Combine(folderPath, there[0]));
+            var missing = dlls.Except(there).ToList();
+            found.Add($"{arch} {there[0]} {version.FileMajorPart}.{version.FileMinorPart}.{version.FileBuildPart}{(missing.Count > 0 ? $" but no {string.Join(", ", missing)}" : "")} in {folderPath}");
+        }
+
+        return found.Count == 0 ? "VC++ 2015-2022 runtime NOT installed"
+            : $"VC++ 2015-2022 runtime not installed as a package, but its DLLs are there: {string.Join("; ", found)} (an app built with a newer one may need the package)";
+    }
+
     private static List<(string name, string driver, string date)> Gpus()
     {
         var list = new List<(string, string, string)>();
@@ -187,7 +216,7 @@ internal static partial class SystemTools
     /// <summary>Each adapter that is up: its addresses, gateway and DNS servers, with the ones that did not answer marked.</summary>
     private static List<string> Networks(NetReach.Report reach)
     {
-        static string Mark(NetReach.Probe p) => p.Answers switch { true => p.Address, false => $"{p.Address} (no answer)", null => $"{p.Address} ({p.How})" };
+        static string Mark(NetReach.Probe p) => p.Answers switch { true => p.Slow ? $"{p.Address} (slow: {p.How})" : p.Address, false => $"{p.Address} (no answer)", null => $"{p.Address} ({p.How})" };
         return reach.Adapters.Select(a => $"{a.Name}: {a.Addresses}" + (a.Gateway != null ? " gw " + Mark(a.Gateway) : "") + (a.Dns.Count > 0 ? " dns " + string.Join(",", a.Dns.Select(Mark)) : "")).ToList();
     }
 
@@ -204,7 +233,7 @@ internal static partial class SystemTools
             return "net      ! no network adapter with an IPv4 address is connected" + (reach.WindowsSays != null ? $"; Windows: {reach.WindowsSays}" : "");
         }
 
-        static string Said(NetReach.Probe p, string what) => p.Answers switch { true => $"{what} {p.Address} answers", false => $"{what} {p.Address} does NOT answer ({p.How})", null => $"{what} {p.Address} ({p.How})" };
+        static string Said(NetReach.Probe p, string what) => p.Answers switch { true => p.Slow ? $"{what} {p.Address} answers slowly ({p.How})" : $"{what} {p.Address} answers", false => $"{what} {p.Address} does NOT answer ({p.How})", null => $"{what} {p.Address} ({p.How})" };
         var routed = reach.Adapters.Where(a => a.Gateway != null).ToList();
         var parts = (routed.Count > 0 ? routed : reach.Adapters).Take(3).Select(a =>
             $"{a.Name} {a.Addresses}" + (a.Gateway != null ? ", " + Said(a.Gateway, "gw") : ", no gateway") + string.Concat(a.Dns.Select(d => ", " + Said(d, "dns")))).ToList();
@@ -231,8 +260,11 @@ internal static partial class SystemTools
 
     private static async Task<int> SysAsync(ToolContext ctx, string[] args)
     {
-        var reach = await NetReach.CheckAsync(TimeSpan.FromSeconds(1.5), lookup: false, ctx.Ct);
-        return Sys(ctx, reach);
+        var a = ArgParser.Parse(args, "hw");
+        var reach = await NetReach.CheckAsync(lookup: false, ctx.Ct);
+        var code = Sys(ctx, reach);
+        if (a.Flag("hw")) Hardware(ctx.Out);
+        return code;
     }
 
     // ------------------------------------------------------------------ sys
@@ -251,7 +283,7 @@ internal static partial class SystemTools
         var wake = BootHistory.WakeUpType();
         if (startKind != null || wake != null)
             o.WriteLine($"boot     {startKind ?? "kind of start not in the log"}; started by: {wake ?? "not reported"} (the firmware's SMBIOS wake-up type, for this start only)");
-        o.WriteLine($"machine  {bios?.GetValue("SystemManufacturer")} {bios?.GetValue("SystemProductName")}  bios {bios?.GetValue("BIOSVersion")}");
+        o.WriteLine($"machine  {bios?.GetValue("SystemManufacturer")} {bios?.GetValue("SystemProductName")}  {Board(bios)}");
         o.WriteLine($"cpu      {(cpu?.GetValue("ProcessorNameString") as string)?.Trim()}  {Environment.ProcessorCount} logical");
         o.WriteLine($"ram      {Format.Bytes((long)m.ullTotalPhys)} total, {Format.Bytes((long)m.ullAvailPhys)} available ({m.dwMemoryLoad}% used)");
         var ci = CultureInfo.CurrentCulture;
@@ -270,7 +302,12 @@ internal static partial class SystemTools
             }
         }
 
-        foreach (var (name, driver, date) in Gpus()) o.WriteLine($"gpu      {name}  driver {driver} ({date})");
+        var adapters = DisplayInfo.GraphicsAdapters().Values.ToList();
+        foreach (var (name, driver, date) in Gpus())
+        {
+            var vram = adapters.FirstOrDefault(x => x.name.Equals(name.Trim(), StringComparison.OrdinalIgnoreCase)).vram;
+            o.WriteLine($"gpu      {name}{(vram > 0 ? $"  {Format.Bytes(vram)} VRAM" : "")}  driver {driver} ({date})");
+        }
         var displays = Displays();
         var headless = DisplayInfo.HeadlessNote(DisplayInfo.PresentMonitors());
         o.WriteLine($"display  {(displays.Count == 0 ? "none" : string.Join("; ", displays))}{(DisplayInfo.RemoteSession ? "  (Remote Desktop session: the client's displays)" : "")}" +
@@ -280,11 +317,91 @@ internal static partial class SystemTools
         o.WriteLine("dotnet   " + (runtimes.Count == 0 ? "no .NET (Core) runtime installed" : string.Join("; ", runtimes.GroupBy(r => r.name).Select(g => $"{g.Key} {string.Join(",", LatestPerMajor(g.Select(r => r.version)))}"))));
         o.WriteLine($"netfx    .NET Framework {NetFramework()}");
         var vc = VcRedists();
-        o.WriteLine("vcredist " + (vc.Count == 0 ? "VC++ 2015-2022 runtime NOT installed" : string.Join("; ", vc)));
+        o.WriteLine("vcredist " + VcRedistText(vc));
         using var fs = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\FileSystem");
         using var pol = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System");
         o.WriteLine($"flags    long paths {(fs?.GetValue("LongPathsEnabled") is 1 ? "on" : "off")}  UAC {(pol?.GetValue("EnableLUA") is 0 ? "OFF" : "on")}  session {(Environment.UserInteractive ? "interactive" : "non-interactive")}");
         return 0;
+    }
+
+    /// <summary>
+    /// The board and the BIOS as Windows read them from the firmware: "board MPG Z890 CARBON WIFI (MS-7E17) by
+    /// Micro-Star ... bios 1.A40 of 2025-03-14". The machine's model name is often only the board's code.
+    /// </summary>
+    private static string Board(RegistryKey? bios)
+    {
+        string Value(string name) => (bios?.GetValue(name) as string)?.Trim() is { Length: > 0 } v && !v.Equals("To be filled by O.E.M.", StringComparison.OrdinalIgnoreCase) && !v.Equals("Default string", StringComparison.OrdinalIgnoreCase) ? v : "";
+        var product = Value("BaseBoardProduct");
+        var maker = Value("BaseBoardManufacturer");
+        var version = Value("BaseBoardVersion");
+        var date = Value("BIOSReleaseDate");
+        if (DateTime.TryParseExact(date, "MM/dd/yyyy", CultureInfo.InvariantCulture, DateTimeStyles.None, out var d)) date = d.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+        var board = product.Length > 0 ? $"board {product}{(version.Length > 0 ? $" {version}" : "")}{(maker.Length > 0 ? $" by {maker}" : "")}  " : "";
+        return $"{board}bios {Value("BIOSVersion")}{(date.Length > 0 ? $" of {date}" : "")}";
+    }
+
+    /// <summary>`sys --hw`: the memory slots and what is in them, and the physical disks.</summary>
+    private static void Hardware(TextWriter o)
+    {
+        var table = Native.Smbios.Read();
+        var slots = table.Where(s => s.Type == 17).ToList(); // Memory Device
+        if (slots.Count == 0)
+        {
+            o.WriteLine("memory   the firmware's table (SMBIOS) lists no memory slots");
+        }
+        else
+        {
+            // Size: 0 no module, 0xFFFF unknown, 0x7FFF the extended size in MB; bit 15 means KB instead of MB.
+            static long Size(Native.Smbios.Structure s)
+            {
+                var w = s.Word(0x0C);
+                if (w == 0) return 0;
+                if (w == 0xFFFF) return -1;
+                if (w == 0x7FFF && s.Data.Length >= 0x20) return (long)(s.Dword(0x1C) & 0x7FFFFFFF) << 20;
+                return (w & 0x8000) != 0 ? (long)(w & 0x7FFF) << 10 : (long)w << 20;
+            }
+
+            static string Kind(byte t) => t switch
+            {
+                0x12 => "DDR", 0x13 => "DDR2", 0x18 => "DDR3", 0x1A => "DDR4", 0x1B => "LPDDR", 0x1C => "LPDDR2", 0x1D => "LPDDR3", 0x1E => "LPDDR4", 0x22 => "DDR5", 0x23 => "LPDDR5",
+                _ => "",
+            };
+
+            // A speed of 0xFFFF means the extended field (SMBIOS 3.3) holds it.
+            static int Speed(Native.Smbios.Structure s, int at, int extended) => s.Data.Length < at + 2 ? 0 : s.Word(at) == 0xFFFF && s.Data.Length >= extended + 4 ? (int)s.Dword(extended) : s.Word(at);
+            var used = slots.Where(s => Size(s) != 0).ToList();
+            var known = used.Where(s => Size(s) > 0).Sum(Size);
+            var kinds = used.Select(s => Kind(s.Byte(0x12))).Where(k => k.Length > 0).Distinct().ToList();
+            o.WriteLine($"memory   {used.Count} of {slots.Count} slots hold a module, {Format.Bytes(known)} in all{(used.Any(s => Size(s) < 0) ? " (and one of unknown size)" : "")}{(kinds.Count > 0 ? ", " + string.Join("/", kinds) : "")} (the firmware's table; Windows sees {Format.Bytes((long)Memory().ullTotalPhys)})");
+            foreach (var s in slots.Take(16))
+            {
+                var locator = s.Text(0x10);
+                var bank = s.Text(0x11);
+                var place = (locator.Length > 0 ? locator : "slot") + (bank.Length > 0 && !locator.Contains(bank, StringComparison.OrdinalIgnoreCase) ? $" ({bank})" : "");
+                var size = Size(s);
+                if (size == 0)
+                {
+                    o.WriteLine($"  {place}: empty");
+                    continue;
+                }
+
+                var rated = Speed(s, 0x15, 0x54);
+                var runs = Speed(s, 0x20, 0x58);
+                var parts = new List<string> { size > 0 ? Format.Bytes(size) : "size unknown", Kind(s.Byte(0x12)) };
+                if (rated > 0) parts.Add($"{rated} MT/s{(runs > 0 && runs != rated ? $", runs at {runs}" : "")}");
+                else if (runs > 0) parts.Add($"runs at {runs} MT/s");
+                parts.Add(s.Text(0x17)); // the maker
+                parts.Add(s.Text(0x1A)); // its part number
+                o.WriteLine($"  {place}: {string.Join(' ', parts.Where(p => p.Length > 0))}");
+            }
+
+            if (slots.Count > 16) o.WriteLine($"  … {slots.Count - 16} more slots");
+        }
+
+        var disks = SensorTools.PhysicalDisks();
+        if (disks.Count == 0) o.WriteLine("disk     no physical disk could be asked (\\\\.\\PhysicalDriveN)");
+        foreach (var (number, model, size, volumes) in disks)
+            o.WriteLine($"disk     PhysicalDrive{number} {model}{(size > 0 ? $" {Format.Bytes(size)}" : "")}{(volumes.Count > 0 ? $": {string.Join(" ", volumes)}" : "")}");
     }
 
     // ------------------------------------------------------------------ mem
@@ -453,7 +570,7 @@ internal static partial class SystemTools
         var before = ProcessSnapshot.Take().ToDictionary(p => (p.Pid, p.CreateTime));
         Win32.GetSystemTimes(out var idle0, out var k0, out var u0);
         var sampling = System.Diagnostics.Stopwatch.StartNew();
-        var reachTask = NetReach.CheckAsync(TimeSpan.FromSeconds(2), lookup: true, ctx.Ct); // while the CPU is sampled
+        var reachTask = NetReach.CheckAsync(lookup: true, ctx.Ct); // while the CPU is sampled; asked as `sys` asks
         await Task.Delay(700, ctx.Ct);
         var procs = ProcessSnapshot.Take();
         var sampled = sampling.Elapsed; // the real interval: on a loaded PC it is longer than the delay asked for
@@ -826,7 +943,7 @@ internal static partial class SystemTools
         foreach (var d in Displays()) s[$"display/{di++}"] = d;
         foreach (var g in DotnetRuntimes().GroupBy(r => r.name)) s[$"dotnet/{g.Key}"] = string.Join(",", g.Select(r => r.version));
         s["dotnet/framework"] = NetFramework();
-        s["vcredist"] = string.Join("; ", VcRedists());
+        s["vcredist"] = VcRedistText(VcRedists());
         s["flags/pending-reboot"] = PendingReboot() ? "yes" : "no";
         s["flags/elevated"] = Environment.IsPrivilegedProcess ? "yes" : "no";
         using (var fs = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\FileSystem"))

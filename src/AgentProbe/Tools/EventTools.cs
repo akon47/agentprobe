@@ -631,11 +631,8 @@ internal static partial class EventTools
         }
         else if (e.Provider == ".NET Runtime" && e.Id == 1026)
         {
-            var text = e.Message.Replace("\r", "");
-            var app = text.Split('\n').FirstOrDefault(l => l.StartsWith("Application:", StringComparison.Ordinal))?[12..].Trim() ?? "?";
-            var info = text.Split('\n').FirstOrDefault(l => l.Contains("Exception Info:", StringComparison.Ordinal) || l.StartsWith("Exception", StringComparison.Ordinal))?.Trim() ?? "";
-            var frame = text.Split('\n').FirstOrDefault(l => l.TrimStart().StartsWith("at ", StringComparison.Ordinal))?.Trim() ?? "";
-            line = $".NET  {app}: {Format.Clip(info.Replace("Exception Info: ", ""), 160)} {Format.Clip(frame, 120)}";
+            var (app, info, frame) = DotNetFailure(e.Message);
+            line = $".NET  {app}: {Format.Clip(info, 160)}{(frame.Length > 0 ? $" at {Format.Clip(frame, 120)}" : "")}";
         }
         else
         {
@@ -643,6 +640,24 @@ internal static partial class EventTools
         }
 
         return line;
+    }
+
+    /// <summary>
+    /// The program, the exception and the first frame of a .NET Runtime 1026 message. .NET Framework writes it in the
+    /// language of the PC ("응용 프로그램: ...", "예외 정보:...", "   위치: ..."), so it is read by its form: "label: program"
+    /// first, then the last line that is not indented before the indented ones, which are the frames.
+    /// </summary>
+    private static (string app, string info, string frame) DotNetFailure(string message)
+    {
+        static string AfterLabel(string line) => line.IndexOf(':') is >= 0 and var colon ? line[(colon + 1)..].Trim() : line.Trim();
+        var lines = message.Replace("\r", "").Split('\n').Where(l => l.Trim().Length > 0).ToList();
+        if (lines.Count == 0) return ("?", "", "");
+        var first = lines.FindIndex(l => char.IsWhiteSpace(l[0]));
+        var head = first < 0 ? lines : lines[..first];
+        var info = head.FirstOrDefault(l => l.StartsWith("Exception Info:", StringComparison.Ordinal)) ?? (head.Count > 3 ? head[^1] : "");
+        var frame = first < 0 ? "" : lines[first].Trim();
+        frame = frame.StartsWith("at ", StringComparison.Ordinal) ? frame[3..] : Regex.Replace(frame, @"^[^\s:(.]{1,12}: ", "");
+        return (AfterLabel(lines[0]), info.Length > 0 ? AfterLabel(info) : "", frame);
     }
 
     /// <summary>One line per crash/hang, newest first.</summary>
@@ -659,6 +674,106 @@ internal static partial class EventTools
         }
 
         return lines;
+    }
+
+    /// <summary>Said under `crashes` when it lists a hang: what Windows records about one, and what it does not.</summary>
+    private const string HangNote = "HANG = Windows wrote that the program had stopped responding and was then closed, usually by the person at the PC (the X of its greyed-out window, or End task); the event does not say who, nor where it was stuck. The hang type is Windows' own label. When it hangs again: `stacks <pid>` while it does not respond.";
+
+    /// <param name="Pid">The process id the event recorded (a .NET Runtime event records none).</param>
+    private sealed record CrashEvent(EventRecord Event, string Line, bool Hang, int? Pid, string App);
+
+    /// <summary>Crash and hang events of the Application log, newest first; of one program when <paramref name="app"/> is given.</summary>
+    private static List<CrashEvent> CrashEvents(TimeSpan since, string? app)
+    {
+        var bare = app == null ? null : app.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? app[..^4] : app;
+        var xpath = $"*[System[(EventID=1000 or EventID=1002 or EventID=1026) and TimeCreated[timediff(@SystemTime) <= {(long)since.TotalMilliseconds}]]]";
+        var list = new List<CrashEvent>();
+        foreach (var e in Query("Application", xpath, 300, out _, e => e.Provider == ".NET Runtime").OrderByDescending(e => e.TimeUtc))
+        {
+            if (CrashLine(e) is not { } line || (bare != null && !line.Contains(bare, StringComparison.OrdinalIgnoreCase))) continue;
+            var hang = e.Provider == "Application Hang";
+            int? pid = e.Provider != ".NET Runtime" && int.TryParse(Pid(e.Field("ProcessId", hang ? 2 : 8)), NumberStyles.None, CultureInfo.InvariantCulture, out var p) ? p : null;
+            list.Add(new CrashEvent(e, line, hang, pid, e.Field("AppName", 0) ?? bare ?? ""));
+            if (list.Count >= 20) break;
+        }
+
+        return list;
+    }
+
+    /// <summary>
+    /// `crashes --why`: whether the dump it reads is the one of the newest crash or hang. A dump is not written for
+    /// every failure (Windows keeps none unless told to, never one for a hang), so the newest dump can be days older
+    /// than what went wrong today, and would be read as its cause.
+    /// </summary>
+    private static List<string> DumpAgainstEvents(FileInfo dump, List<CrashEvent> events)
+    {
+        var dumpUtc = dump.LastWriteTimeUtc;
+        int? dumpPid = System.Text.RegularExpressions.Regex.Match(dump.Name, @"\.(\d+)\.dmp$", System.Text.RegularExpressions.RegexOptions.IgnoreCase) is { Success: true } m
+                       && int.TryParse(m.Groups[1].Value, NumberStyles.None, CultureInfo.InvariantCulture, out var dp) ? dp : null;
+
+        // The event a dump belongs to: the same process (a dump's file name holds its pid), else the same moment.
+        bool Of(CrashEvent c) => c.Pid != null && dumpPid != null
+            ? c.Pid == dumpPid && Math.Abs((c.Event.TimeUtc - dumpUtc).TotalMinutes) < 30
+            : Math.Abs((c.Event.TimeUtc - dumpUtc).TotalMinutes) < 2;
+        var lines = new List<string>();
+        var newer = events.Where(c => c.Event.TimeUtc > dumpUtc.AddMinutes(2) && !Of(c)).ToList();
+        if (newer.Count > 0)
+        {
+            var n = newer[0];
+            lines.Add($"! this dump is not of the newest {(n.Hang ? "hang" : "crash")}, {Format.Time(n.Event.TimeUtc)} {n.Line}, which left no dump. " +
+                      $"The dump was written {Format.Time(dumpUtc)}{(dumpPid != null ? $" by pid {dumpPid}" : "")}, {Format.Duration(n.Event.TimeUtc - dumpUtc)} earlier: what it says is about that earlier failure" +
+                      (newer.Count > 1 ? $" ({newer.Count} crashes and hangs came after it: `crashes`)" : ""));
+            lines.AddRange(AfterEvent(n));
+            lines.Add("the dump:");
+        }
+        else if (events.FirstOrDefault(Of) is { } same)
+        {
+            lines.Add($"this dump is of {Format.Time(same.Event.TimeUtc)} {same.Line}{(same == events[0] ? ", the newest crash or hang in the Application log" : "")}");
+        }
+
+        return lines;
+    }
+
+    /// <summary>What else there is to know about a crash or hang that left no dump, and how to catch the next one.</summary>
+    private static List<string> AfterEvent(CrashEvent c)
+    {
+        var name = c.App.Length > 0 ? c.App : "<app>.exe";
+        if (!c.Hang) return [$"  Windows kept no dump of that crash: `crashdumps on {name} --full` (elevated target) keeps one of the next."];
+        var lines = new List<string>();
+        if (HangSignature(c.Event) is var (signature, same))
+        {
+            lines.Add($"  Windows' error report of that hang has the hang signature {signature} (a short hash of where it hung)" +
+                      (same > 0 ? $", the same as {same} other hang{(same == 1 ? "" : "s")} of {name} in the last 30 days: most likely stuck in the same place" : ", which no other hang of this program in the last 30 days has"));
+        }
+
+        var shortName = Path.GetFileNameWithoutExtension(name);
+        if (shortName.Contains(' ')) shortName = $"'{shortName}'";
+        lines.Add($"  The event does not say who closed it (usually the person at the PC: the X of the greyed-out window, End task), nor where it was stuck. When it hangs again: `stacks {shortName}` while it does not respond (what its UI thread waits for), then `dump {shortName}`.");
+        return lines;
+    }
+
+    /// <summary>
+    /// The hang signature Windows Error Reporting gave a hang, and how many other hangs of that program have the same.
+    /// Read from its event 1001, which names the same report id as the hang's event 1002: the report's own folder
+    /// (under names like AppHang_, Critical_ and NonCritical_) may only be read by administrators.
+    /// </summary>
+    private static (string signature, int same)? HangSignature(EventRecord hang)
+    {
+        if (hang.Field("ReportId", 6) is not { Length: > 0 } id) return null;
+        var xpath = $"*[System[Provider[@Name='Windows Error Reporting'] and EventID=1001 and TimeCreated[timediff(@SystemTime) <= {(long)TimeSpan.FromDays(31).TotalMilliseconds}]]]";
+        var reports = Query("Application", xpath, 2000, out _, _ => false)
+            .Where(e => e.Field("EventName", 2)?.Contains("AppHang", StringComparison.OrdinalIgnoreCase) == true)
+            .Select(e =>
+            {
+                // AppHangB1: program, version, time stamp, hang signature, hang type. MoAppHang (a packaged app) has
+                // the package's name before them.
+                var packaged = e.Field("EventName", 2)!.StartsWith("Mo", StringComparison.Ordinal);
+                return (id: e.Field("ReportId", 19) ?? "", app: e.Field(packaged ? "P2" : "P1", packaged ? 6 : 5) ?? "", signature: e.Field(packaged ? "P5" : "P4", packaged ? 9 : 8) ?? "");
+            })
+            .DistinctBy(r => r.id).ToList(); // the same report is logged when it is queued and when it is sent
+        var mine = reports.FirstOrDefault(r => r.id.Equals(id, StringComparison.OrdinalIgnoreCase));
+        if (string.IsNullOrWhiteSpace(mine.signature) || mine.signature.Equals("unknown", StringComparison.OrdinalIgnoreCase)) return null;
+        return (mine.signature, reports.Count(r => r.id != mine.id && r.app == mine.app && r.signature == mine.signature));
     }
 
     /// <summary>Application Error stores the process id in hexadecimal, with or without "0x": show it as the decimal pid everything else uses.</summary>
@@ -689,12 +804,25 @@ internal static partial class EventTools
             var newest = folders.SelectMany(f => new DirectoryInfo(f!).GetFiles("*.dmp"))
                 .Where(f => app == null || f.Name.Contains(app.Replace(".exe", "", StringComparison.OrdinalIgnoreCase), StringComparison.OrdinalIgnoreCase))
                 .OrderByDescending(f => f.LastWriteTimeUtc).FirstOrDefault();
+            // What the event log knows decides whether this dump is about the failure that matters: the newest
+            // crash or hang may have left no dump at all, and an older dump would then be read as its cause.
+            var events = CrashEvents(TimeSpan.FromDays(30), app);
             if (newest == null)
             {
-                return Task.FromResult(ctx.Fail($"crashes --why: no crash dump{(app != null ? $" of '{app}'" : "")} in {(folders.Count > 0 ? string.Join(" or ", folders) : "%LOCALAPPDATA%\\CrashDumps (the folder does not exist)")}. " +
-                                                "Windows keeps none unless told to: `crashdumps on [app.exe] --full` (elevated target), then reproduce the crash. `crashes` lists what the event log knows."));
+                var where = folders.Count > 0 ? string.Join(" or ", folders) : "%LOCALAPPDATA%\\CrashDumps (the folder does not exist)";
+                if (events.Count == 0)
+                {
+                    return Task.FromResult(ctx.Fail($"crashes --why: no crash dump{(app != null ? $" of '{app}'" : "")} in {where}. " +
+                                                    "Windows keeps none unless told to: `crashdumps on [app.exe] --full` (elevated target), then reproduce the crash. `crashes` lists what the event log knows."));
+                }
+
+                ctx.Out.WriteLine($"no crash dump{(app != null ? $" of '{app}'" : "")} in {where}, so there is nothing to read. The newest {(events[0].Hang ? "hang" : "crash")} in the Application log:");
+                ctx.Out.WriteLine($"  {Format.Time(events[0].Event.TimeUtc)} {events[0].Line}");
+                foreach (var line in AfterEvent(events[0])) ctx.Out.WriteLine(line);
+                return Task.FromResult(1);
             }
 
+            foreach (var line in DumpAgainstEvents(newest, events)) ctx.Out.WriteLine(line);
             return Task.FromResult(DumpAnalysis.Report(ctx, newest.FullName));
         }
 
@@ -704,6 +832,7 @@ internal static partial class EventTools
         ctx.Out.WriteLine(lines.Count == 0
             ? $"no application crashes or hangs recorded in the last {Format.Duration(since)}{(filter != null ? $" matching '{filter}'" : "")}"
             : string.Join('\n', lines));
+        if (lines.Any(l => l.Contains(" HANG ", StringComparison.Ordinal))) ctx.Out.WriteLine(HangNote);
 
         // Blue screens: the bugcheck event plus the kernel minidumps Windows kept.
         var bugchecks = Query("System", $"*[System[Provider[@Name='Microsoft-Windows-WER-SystemErrorReporting'] and TimeCreated[timediff(@SystemTime) <= {(long)since.TotalMilliseconds}]]]", 5);

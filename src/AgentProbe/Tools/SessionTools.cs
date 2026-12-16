@@ -36,7 +36,10 @@ internal static class SessionTools
               what an agent tested, to attach to a ticket or to read afterwards. Its path is printed.
             """, ReportAsync) { Quiet = true },
         new("result", "Session", "Output and exit code of an earlier run (e.g. one cut off by a disconnect)",
-            "result <run#> [--tail N] [--grep REGEX]", ResultAsync) { Quiet = true },
+            """
+            result <run#> [--tail N] [--grep REGEX] [--wait 5m]
+              --wait waits for a run that is still going (one cut off by a disconnect) to end, that long at most.
+            """, ResultAsync) { Quiet = true },
         new("reboot", "Session", "Reboot the target and come back automatically",
             """
             reboot [--wait] [--timeout 10m] [--delay 5]
@@ -206,19 +209,25 @@ internal static class SessionTools
         return Task.FromResult(0);
     }
 
-    private static Task<int> ResultAsync(ToolContext ctx, string[] args)
+    private static async Task<int> ResultAsync(ToolContext ctx, string[] args)
     {
         var a = ArgParser.Parse(args);
-        if (a.Positionals.Count == 0 || !int.TryParse(a.Positionals[0].TrimStart('#'), out var no)) return Task.FromResult(ctx.Fail("result: which run number? (see `history`)"));
+        if (a.Positionals.Count == 0 || !int.TryParse(a.Positionals[0].TrimStart('#'), out var no)) return ctx.Fail("result: which run number? (see `history`)");
         var run = ctx.Runtime.FindRun(no);
-        if (run == null) return Task.FromResult(ctx.Fail($"result: no run #{no} in this session (history keeps the last 300)."));
+        if (run == null) return ctx.Fail($"result: no run #{no} in this session (history keeps the last 300).");
 
         if (run.BeforeReboot)
         {
             ctx.Out.WriteLine(run.Restart == "update"
                 ? $"[run #{run.No} ran before agentprobe was updated on that PC: {(run.ExitCode is { } u ? $"exit {u}" : "it was still running then, and is not followed any more")}. Its output was not kept across the update.]"
                 : $"[run #{run.No} ran before the reboot: {(run.ExitCode is { } c ? $"exit {c}" : "it was cut off by the reboot")}. Its output was not kept across the reboot.]");
-            return Task.FromResult(run.ExitCode ?? 0);
+            return run.ExitCode ?? 0;
+        }
+
+        if (a.GetDuration("wait") is { } wait)
+        {
+            var until = DateTime.UtcNow + wait;
+            while (run.ExitCode == null && DateTime.UtcNow < until) await Task.Delay(250, ctx.Ct);
         }
 
         var text = TextFilter.Apply(run.Output(), a.Get("grep"), null, a.Has("tail") ? a.GetInt("tail", 50) : null, ctx.Err);
@@ -226,7 +235,7 @@ internal static class SessionTools
         if (text.Length > 0 && !text.EndsWith('\n')) ctx.Out.WriteLine();
         var state = run.ExitCode is { } code ? $"exit {code} after {Format.Duration(run.EndUtc!.Value - run.StartUtc)}" : $"still running ({Format.Duration(DateTime.UtcNow - run.StartUtc)})";
         ctx.Out.WriteLine($"[run #{run.No}: {state}{(run.OutputChars > 256 * 1024 ? "; only the last 256K of output is kept" : "")}]");
-        return Task.FromResult(run.ExitCode ?? 0);
+        return run.ExitCode ?? 0;
     }
 
     private static Task<int> RebootAsync(ToolContext ctx, string[] args)

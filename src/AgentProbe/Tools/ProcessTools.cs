@@ -291,7 +291,9 @@ internal static partial class ProcessTools
             o.WriteLine($"  cmdline  {Format.Clip(ProcessDetails.CommandLine(h), 600)}");
             var (user, integrity, elevated) = ProcessDetails.TokenInfo(h);
             var virtualized = ProcessDetails.Virtualized(h);
-            o.WriteLine($"  user     {user ?? "?"}  integrity {integrity ?? "?"}  elevated {(elevated == true ? "yes" : elevated == false ? "no" : "?")}  " +
+            if (user == null && integrity == null)
+                o.WriteLine("  user     not readable: Windows did not let agentprobe ask (the program runs with higher rights, as another user, or protects itself)" + (Environment.IsPrivilegedProcess ? "" : "; stacks, modules and vmmap of it need an elevated agentprobe too"));
+            else o.WriteLine($"  user     {user ?? "?"}  integrity {integrity ?? "?"}  elevated {(elevated == true ? "yes" : elevated == false ? "no" : "?")}  " +
                         (virtualized == true ? "UAC virtualization ON: its writes to Program Files and HKLM go to the user's VirtualStore" : $"virtualized {(virtualized == false ? "no" : "?")}"));
             if (path != null)
             {

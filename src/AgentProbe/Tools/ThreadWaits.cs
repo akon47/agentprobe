@@ -143,6 +143,24 @@ internal sealed class ManagedThreads
     /// <summary>Files of the .NET assemblies loaded (precompiled code runs from them, so a native walk must stop there).</summary>
     public readonly HashSet<string> Modules = new(StringComparer.OrdinalIgnoreCase);
 
+    /// <summary>
+    /// Opens the runtime once while the process still runs, and throws the answer away: the first time on a PC this
+    /// reads the runtime's debugging DLL from disk, which would otherwise happen while the process stands still.
+    /// </summary>
+    public static void Warm(int pid)
+    {
+        try
+        {
+            using var target = DataTarget.AttachToProcess(pid, false);
+            using var runtime = target.ClrVersions.FirstOrDefault()?.CreateRuntime();
+            _ = runtime?.Threads.Length;
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            // a running process can read as nonsense; the real read, with the process paused, says what is wrong
+        }
+    }
+
     public static ManagedThreads? Read(int pid, int maxFrames, TimeSpan budget, out string? problem)
     {
         problem = null;

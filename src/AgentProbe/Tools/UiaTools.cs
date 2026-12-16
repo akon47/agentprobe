@@ -78,8 +78,8 @@ internal static unsafe partial class UiaTools
               control names the window it looked in.
               When several controls have that name the first is taken and the answer says how many there are:
               --nth 2 takes the second. They count in the order `ui` lists them, panes and groups after the
-              controls (a tab and the page it shows have the same name: the tab is the first). --nth works
-              with every action.
+              controls (a tab and the page it shows have the same name: the tab is the first). The text inside a
+              button, check box or list item that is its own label is not counted. --nth works with every action.
               An action that needs the mouse or touch (rclick, dblclick, tap, dtap, and click on a control without an
               action of its own) is not done when another window covers the control: the answer names it. A
               control it needs that is scrolled out of sight (in a list, a drop-down) is scrolled into view first,
@@ -391,8 +391,19 @@ internal static unsafe partial class UiaTools
                 return;
             }
 
-            if (node.Offscreen && !includeOffscreen && depth > 0) return; // nothing useful below an off-screen container
             var child = Out(walker, 4, element); // GetFirstChildElement
+            if (node.Offscreen && !includeOffscreen && depth > 0)
+            {
+                // Nothing useful below an off-screen container, with one exception: the frame a WinUI app puts around an
+                // open menu has no size and says it is off-screen, while the menu in it is there for everyone to see.
+                var frame = child != 0 && node.Rect.Width <= 0 && StateProperty(child, 30022) == 0; // IsOffscreen
+                if (!frame)
+                {
+                    Release(child);
+                    return;
+                }
+            }
+
             while (child != 0 && nodes.Count < maxNodes)
             {
                 Visit(child, depth + 1);
@@ -493,12 +504,38 @@ internal static unsafe partial class UiaTools
                  })
         {
             var found = candidates.Where(rule).ToList();
-            if (found.Count > 0) return ContainersLast(found);
+            if (found.Count > 0) return ContainersLast(WithoutOwnLabels(nodes, found));
         }
 
-        return ContainersLast(nodes.Where(n => n.Name.Contains(spec, StringComparison.OrdinalIgnoreCase)).ToList());
+        return ContainersLast(WithoutOwnLabels(nodes, nodes.Where(n => n.Name.Contains(spec, StringComparison.OrdinalIgnoreCase)).ToList()));
 
         static List<Node> ContainersLast(List<Node> found) => [.. found.OrderBy(n => n.Type is 50033 or 50026 or 50032 ? 1 : 0)]; // Pane, Group, Window; the sort is stable
+    }
+
+    /// <summary>
+    /// Leaves out the text that a button, check box, list item or the like holds as its own label: a WPF Button
+    /// "Later" has a Text "Later" inside it, which is not a second control of that name.
+    /// </summary>
+    private static List<Node> WithoutOwnLabels(List<Node> nodes, List<Node> found)
+    {
+        if (found.Count < 2 || !found.Any(n => n.Type == 50020)) return found; // Text
+        return found.Where(n => !OwnLabel(nodes, n.Type == 50020 ? nodes.IndexOf(n) : -1)).ToList();
+    }
+
+    /// <summary>The control at <paramref name="index"/> is a text that only repeats the name of the button, menu item, list item or the like it lies in.</summary>
+    private static bool OwnLabel(List<Node> nodes, int index)
+    {
+        if (index < 0 || nodes[index].Type != 50020 || nodes[index].Name.Length == 0) return false;
+        var depth = nodes[index].Depth;
+        for (var i = index - 1; i >= 0 && depth > 0; i--)
+        {
+            if (nodes[i].Depth >= depth) continue;
+            depth = nodes[i].Depth;
+            if (nodes[i].Type is 50000 or 50002 or 50005 or 50007 or 50011 or 50013 or 50019 or 50024 or 50029 or 50031 or 50035 // Button, CheckBox, Hyperlink, ListItem, MenuItem, RadioButton, TabItem, TreeItem, DataItem, SplitButton, HeaderItem
+                && !nodes[i].Offscreen && nodes[i].Name.Equals(nodes[index].Name, StringComparison.OrdinalIgnoreCase)) return true;
+        }
+
+        return false;
     }
 
     /// <summary>A window's name in a listing: its title in quotes, or (marked by a leading \0) its handle and class.</summary>
@@ -529,7 +566,12 @@ internal static unsafe partial class UiaTools
             return $" The window has {nodes.Count(n => n.Type == type && !n.Offscreen && !Structural(n))} {TypeName(type)} control(s) on the screen that `ui` lists.";
         if (Array.FindIndex(TypeNames, t => t.Equals(spec, StringComparison.OrdinalIgnoreCase)) is >= 0 and var i)
             return $" '{spec}' is a kind of control, not a name: a control without a name is picked by kind and number ({TypeNames[i]}:1 is the first one `ui` lists) or by where it is (@x,y, as `ui` prints it).";
-        return "";
+
+        // The names there are to choose from: a button that is called something else than expected (a localized one,
+        // "Restore Down" for "Restore") is then picked without another look at the window.
+        var names = nodes.Where(n => n.Type is 50000 or 50002 or 50005 or 50011 or 50013 or 50019 or 50031) // Button, CheckBox, Hyperlink, MenuItem, RadioButton, TabItem, SplitButton
+            .Where(n => !n.Offscreen && n.Name.Trim().Length > 0).Select(n => Format.Clip(n.Name.Trim(), 30)).Distinct().ToList();
+        return names.Count == 0 ? "" : $" It has: {string.Join(", ", names.Take(10).Select(n => $"\"{n}\""))}{(names.Count > 10 ? $" and {names.Count - 10} more" : "")}.";
     }
 
     private static Task<int> UiAsync(ToolContext ctx, string[] args)
@@ -730,14 +772,16 @@ internal static unsafe partial class UiaTools
             parentAt[d] = i;
             var structural = Structural(n);
             var parentIndent = n.Depth == 0 ? -1 : indentAt[Math.Min(n.Depth - 1, 63)];
-            var indent = structural ? parentIndent : parentIndent + 1;
+            var unseen = n.Offscreen && !all && grep == null && n.Depth > 0;
+            var indent = structural || unseen ? parentIndent : parentIndent + 1; // what is not listed does not indent what is in it
             indentAt[d] = indent;
             for (var k = open.Count - 1; k >= 0; k--)
             {
                 if (open[k] > d) EndRun(open[k]); // back above it: that run is over
             }
 
-            if (structural || (n.Offscreen && !all && grep == null && n.Depth > 0)) continue; // a search covers off-screen controls too; they say "(off-screen)"
+            if (grep == null && !all && OwnLabel(nodes, i)) continue; // the button's line has that text already
+            if (structural || unseen) continue; // a search covers off-screen controls too; they say "(off-screen)"
             if (grep == null && !items && n.Type is 50007 or 50029 or 50024) // ListItem, DataItem, TreeItem
             {
                 var parent = d == 0 ? -1 : parentAt[d - 1];

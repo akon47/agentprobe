@@ -102,12 +102,16 @@ internal static class WaitTool
               --exit <pid|name>        the processes of that name that run when the wait begins have ended. One
                                        of that name started meanwhile (an app that restarts itself after an
                                        update) does not keep the wait going; the answer names it, and says when
-                                       each ended and with what exit code
+                                       each ended and with what exit code. On a timeout it gives the dialog a
+                                       window of the one still running is disabled under, with its text
               --restart <name>         they have ended AND a new one of the same program (file name) runs: the
                                        end of an update. Its setup program (MyApp_Setup.exe) does not count; a
                                        new one from another folder counts, and the answer names the folder
               --start <name>           a process with that name is running
-              --window <title>         a visible window whose title contains the text exists
+              --window <title>         a window on the screen (or minimized) whose title contains the text exists. When that window is
+                                       disabled under a dialog of its program (an update notice, a sign-in), or
+                                       another window of the program is in front, the answer says so and what
+                                       that window says
               --no-window <title>      no such window (dialog closed)
               --port <n>               something is listening on TCP port n on the target (any address, IPv4 or IPv6)
               --file <path>            the file exists
@@ -224,6 +228,7 @@ internal static class WaitTool
         // (a new one of the same name, an app restarting itself after an update, does not keep the wait going, and
         // the answer names it). `wait --restart`: they have ended and a new one runs.
         var outcomes = new Dictionary<string, Func<string>>(); // per condition: what happened, for the answer either way
+        var stillRunning = new List<Func<IEnumerable<int>>>(); // --exit / --restart: the pids that have not ended yet
         if (a.Get("exit") is { } exit)
         {
             if (expect) checks.Add(($"exit of {exit}", () => ProcessTools.Find(ProcessSnapshot.Take(), exit).Count == 0));
@@ -253,6 +258,7 @@ internal static class WaitTool
             if (!int.TryParse(name, out _)) programs.Add(bare + ".exe"); // the program named, also when only its setup ran at the start
             var firstPaths = handles.Values.Where(h => h != 0).Select(Win32.GetProcessImagePath).OfType<string>().Distinct(StringComparer.OrdinalIgnoreCase).ToList();
             var label = restart ? $"restart of {name}" : $"exit of {name}";
+            stillRunning.Add(() => first.Where(p => !ended.ContainsKey((p.Pid, p.CreateTime))).Select(p => p.Pid));
             checks.Add((label, () =>
             {
                 var now = ProcessSnapshot.Take();
@@ -296,8 +302,22 @@ internal static class WaitTool
         }
 
         if (a.Get("start") is { } start) checks.Add(($"start of {start}", () => ProcessTools.Find(ProcessSnapshot.Take(), start).Count > 0));
-        if (a.Get("window") is { } win) checks.Add(($"window \"{win}\"", () => UiTools.EnumerateWindows().Any(w => w.Visible && w.Title.Contains(win, StringComparison.OrdinalIgnoreCase))));
-        if (a.Get("no-window") is { } nowin) checks.Add(($"window \"{nowin}\" to close", () => !UiTools.EnumerateWindows().Any(w => w.Visible && w.Title.Contains(nowin, StringComparison.OrdinalIgnoreCase))));
+        List<WindowInfo>? windowsFound = null; // --window: the windows that have that title, once there is one
+        if (a.Get("window") is { } win)
+        {
+            var off = ""; // only windows that are not on the screen have that title
+            notes[$"window \"{win}\""] = () => off;
+            checks.Add(($"window \"{win}\"", () =>
+            {
+                var titled = UiTools.EnumerateWindows().Where(w => w.Visible && w.Title.Contains(win, StringComparison.OrdinalIgnoreCase) && w.Pid != Environment.ProcessId).ToList();
+                var found = titled.Where(w => w.Minimized || !UiTools.Cloaked(w.Hwnd)).ToList();
+                off = titled.Count > found.Count ? $"0x{(long)titled[0].Hwnd:X} {UiTools.Describe(titled[0].Hwnd)} exists but is not on the screen: a Store app in the background, or another virtual desktop" : "";
+                if (found.Count > 0) windowsFound = found;
+                return found.Count > 0;
+            }));
+        }
+
+        if (a.Get("no-window") is { } nowin) checks.Add(($"window \"{nowin}\" to close", () => !UiTools.EnumerateWindows().Any(w => w.Visible && (w.Minimized || !UiTools.Cloaked(w.Hwnd)) && w.Title.Contains(nowin, StringComparison.OrdinalIgnoreCase))));
         if (a.Get("port") is { } portText && int.TryParse(portText, out var port)) checks.Add(($"port {port}", () => NetTools.IsListening(port)));
         if (a.Get("job") is { } jobId)
         {
@@ -378,6 +398,11 @@ internal static class WaitTool
                     ? $"ok: {Met()}{(sw.Elapsed.TotalSeconds >= 1 ? $" (after {Format.Duration(sw.Elapsed)})" : "")}"
                     : $"ok after {Format.Duration(sw.Elapsed)}: {Met()}");
                 if (windowChoice != null) ctx.Out.WriteLine(windowChoice);
+
+                // The window is there, but the app may already wait for an answer (an update notice, a sign-in):
+                // the window then takes no input, and a request to close it does nothing.
+                if (windowsFound is { Count: > 0 } there && AppDialogs.Over(there.FirstOrDefault(w => w.Disabled) ?? there[0]) is { } waiting)
+                    foreach (var line in waiting) ctx.Out.WriteLine(line);
                 return 0;
             }
 
@@ -388,6 +413,11 @@ internal static class WaitTool
                     ? $"FAILED after {Format.Duration(timeout)}: {Missing(pending)}{note}"
                     : $"timed out after {Format.Duration(timeout)}; still waiting for: {Missing(pending)}{note}");
                 if (windowChoice != null) ctx.Out.WriteLine(windowChoice);
+
+                // A program that does not end often waits at a dialog: its window is disabled under it.
+                foreach (var pid in stillRunning.SelectMany(f => f()).Distinct().Take(2))
+                    if (AppDialogs.OfProcess(pid) is { } waiting)
+                        foreach (var line in waiting) ctx.Out.WriteLine(line);
                 return expect ? 1 : 124;
             }
 
