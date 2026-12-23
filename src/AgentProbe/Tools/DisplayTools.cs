@@ -35,6 +35,7 @@ internal static partial class DisplayTools
             """, (ctx, args) =>
             {
                 var a = ArgParser.Parse(args);
+                if (a.Positionals.Count > 0 && a.Has("display")) return Task.FromResult(ctx.Fail($"display {a.Positionals[0]}: the display's number comes right after the word, not as --display: display {a.Positionals[0]} {a.Get("display") ?? "1"} ... Nothing was changed."));
                 return Task.FromResult(a.Positionals.FirstOrDefault()?.ToLowerInvariant() switch
                 {
                     null => args.Length == 0 ? Display(ctx) : ctx.Fail("display: options belong to `display set`, for example: display set 1 --scale 150 --for 1m."),
@@ -43,7 +44,7 @@ internal static partial class DisplayTools
                     "modes" => ListModes(ctx, a),
                     var other => ctx.Fail($"display: unknown subcommand '{other}'. Use set, reset, modes, or nothing for what there is."),
                 });
-            }) { Quiet = true, LoudWhen = args => args.FirstOrDefault() is "set" or "reset" },
+            }) { Quiet = true, LoudVerbs = ["set", "reset"] },
     ];
 
     private static int Display(ToolContext ctx)

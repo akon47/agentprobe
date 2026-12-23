@@ -26,6 +26,7 @@ internal sealed partial class ShareHost
     private readonly string? _trustPrefix;
     private TargetRuntime _runtime = null!;
     private Identity _identity = null!;
+    private bool _keyKept; // the next session on this PC will have the same key
     private string? _trustedFingerprint;
     private bool _minimized;
     private bool _resumePaused;
@@ -146,6 +147,7 @@ internal sealed partial class ShareHost
             }
 
             _identity = Identity.FromPrivateKey(Convert.FromBase64String(state.TargetKey));
+            _keyKept = TargetIdentity.IsKept(_identity);
             _trustedKey = Convert.FromBase64String(state.ControllerKey);
             _trustedFingerprint = Identity.FingerprintOf(_trustedKey);
             if (IPAddress.TryParse(state.ControllerHost, out var ip)) _lastEndpoint = new IPEndPoint(ip, state.ControllerPort);
@@ -160,7 +162,7 @@ internal sealed partial class ShareHost
         }
         else
         {
-            _identity = Identity.Create();
+            _identity = TargetIdentity.Load(out _keyKept);
         }
 
         _runtime = new TargetRuntime(Label, workDir)
@@ -200,6 +202,12 @@ internal sealed partial class ShareHost
         _runtime.Audit.Write(_resumedAfterUpdate ? $"sharing resumed as agentprobe {AppInfo.Version} after an update"
             : IsResume ? "sharing resumed after reboot"
             : $"sharing started by {Environment.UserName}");
+
+        var workDirInUse = _runtime.HasWorkDir ? _runtime.WorkDir : null;
+        _ = Task.Run(() =>
+        {
+            if (WorkFolders.RemoveLeftovers(workDirInUse) is { } removed) _runtime.Audit.Write(removed);
+        });
 
         var probing = Task.Run(() => Discovery.ProbeAsync(OnControllerSeen, _extraHosts, () => _connected, _stop.Token));
         try
@@ -668,6 +676,7 @@ internal sealed partial class ShareHost
             ["arch"] = RuntimeInformation.OSArchitecture.ToString().ToLowerInvariant(),
             ["ver"] = AppInfo.Version,
             ["machine"] = MachineId(),
+            ["kept"] = _keyKept ? "1" : "0",
             ["started"] = _runtime.StartedUtc.Ticks.ToString(),
             ["utc"] = DateTime.UtcNow.Ticks.ToString(),
             ["resumed"] = IsResume ? "1" : "0",
@@ -912,18 +921,24 @@ internal sealed partial class ShareHost
         {
             // A new instance of the updated exe is waiting to carry the session on: leave the workspace and its state to it.
             _runtime.Audit.Write($"restarting as agentprobe {_handingOverTo}");
+            _runtime.LeaveWorkDir();
         }
         else if (_runtime.RebootPending)
         {
             // Windows is going down for the reboot we were asked for: keep the workspace and the resume entry.
             _runtime.Audit.Write("rebooting; will resume after logon");
+            _runtime.LeaveWorkDir();
         }
         else
         {
             _runtime.Audit.Write("sharing stopped");
             _runtime.Cleanup();
             Resume.Unregister();
-            if (removeExe) ScheduleSelfDelete();
+            if (removeExe)
+            {
+                TargetIdentity.Forget();
+                ScheduleSelfDelete();
+            }
         }
 
         _stop.Cancel();

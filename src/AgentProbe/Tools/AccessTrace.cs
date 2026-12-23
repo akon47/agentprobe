@@ -274,7 +274,7 @@ internal sealed unsafe partial class AccessTracer : IDisposable
 
     /// <summary>Enables a provider for the given event ids only (EVENT_FILTER_TYPE_EVENT_ID, Windows 8.1 and later).</summary>
     /// <param name="stackTrace">Also have Windows record the stack of the thread with each event (EVENT_ENABLE_PROPERTY_STACK_TRACE).</param>
-    private static uint EnableOnly(ulong session, Guid* provider, ushort[] ids, ulong keywords = 0, bool stackTrace = false)
+    internal static uint EnableOnly(ulong session, Guid* provider, ushort[] ids, ulong keywords = 0, bool stackTrace = false)
     {
         var filterSize = 4 + (2 * ids.Length);
         var filter = stackalloc byte[filterSize];          // EVENT_FILTER_EVENT_ID: FilterIn, reserved, count, ids
@@ -295,7 +295,7 @@ internal sealed unsafe partial class AccessTracer : IDisposable
         return EnableTraceEx2(session, provider, 1, 5, keywords, 0, 0, (nint)parameters);
     }
 
-    private static void Fill(byte* props, int size)
+    internal static void Fill(byte* props, int size)
     {
         new Span<byte>(props, size).Clear();
         *(uint*)props = (uint)size;        // Wnode.BufferSize
@@ -687,13 +687,13 @@ internal sealed unsafe partial class AccessTracer : IDisposable
         return Property(record, property, buffer, 2048, out var size) && size >= 2 ? new string((char*)buffer).TrimEnd('\0') : "";
     }
 
-    private static uint Number(byte* record, string property)
+    internal static uint Number(byte* record, string property)
     {
         var buffer = stackalloc byte[16];
         return Property(record, property, buffer, 16, out var size) && size >= 4 ? *(uint*)buffer : 0;
     }
 
-    private static bool Property(byte* record, string property, byte* buffer, uint capacity, out uint size)
+    internal static bool Property(byte* record, string property, byte* buffer, uint capacity, out uint size)
     {
         size = 0;
         fixed (char* name = property)
@@ -966,22 +966,22 @@ internal sealed unsafe partial class AccessTracer : IDisposable
     }
 
     [LibraryImport("advapi32.dll", StringMarshalling = StringMarshalling.Utf16)]
-    private static partial uint StartTraceW(out ulong session, string name, byte* properties);
+    internal static partial uint StartTraceW(out ulong session, string name, byte* properties);
 
     [LibraryImport("advapi32.dll", StringMarshalling = StringMarshalling.Utf16)]
-    private static partial uint ControlTraceW(ulong session, string? name, byte* properties, uint control);
+    internal static partial uint ControlTraceW(ulong session, string? name, byte* properties, uint control);
 
     [LibraryImport("advapi32.dll")]
     private static partial uint EnableTraceEx2(ulong session, Guid* provider, uint control, byte level, ulong matchAny, ulong matchAll, uint timeout, nint parameters);
 
     [LibraryImport("advapi32.dll", SetLastError = true)]
-    private static partial ulong OpenTraceW(byte* logfile);
+    internal static partial ulong OpenTraceW(byte* logfile);
 
     [LibraryImport("advapi32.dll")]
-    private static partial uint ProcessTrace(ulong* handles, uint count, nint start, nint end);
+    internal static partial uint ProcessTrace(ulong* handles, uint count, nint start, nint end);
 
     [LibraryImport("advapi32.dll")]
-    private static partial uint CloseTrace(ulong handle);
+    internal static partial uint CloseTrace(ulong handle);
 
     [LibraryImport("tdh.dll")]
     private static partial uint TdhGetPropertySize(byte* record, uint contextCount, nint context, uint count, ulong* descriptor, out uint size);

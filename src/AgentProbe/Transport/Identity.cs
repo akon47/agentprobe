@@ -5,7 +5,7 @@ namespace AgentProbe.Transport;
 
 /// <summary>
 /// A long-term P-256 signing key, like an SSH host key. The controller keeps one per user;
-/// a target creates a fresh one each run and only writes it to disk (DPAPI-protected) across a reboot.
+/// so does a target (see <see cref="Target.TargetIdentity"/>), so that the developer PC recognizes it again.
 /// </summary>
 internal sealed class Identity : IDisposable
 {

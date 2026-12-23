@@ -45,8 +45,9 @@ internal sealed class EventPipe : IDisposable
     }
 
     /// <summary>Starts a session and reads it on a thread of its own until it is disposed or the process ends.</summary>
+    /// <param name="arguments">For every provider, "key=value;...": EventCounterIntervalSec=1 has its counters reported.</param>
     /// <exception cref="IOException">The process does not answer, or refused.</exception>
-    public static EventPipe Start(int pid, IReadOnlyList<(string name, ulong keywords, uint level)> providers, Action<Event> onEvent, Action<string>? onEnd = null)
+    public static EventPipe Start(int pid, IReadOnlyList<(string name, ulong keywords, uint level)> providers, Action<Event> onEvent, Action<string>? onEnd = null, string? arguments = null)
     {
         var pipe = new NamedPipeClientStream(".", $"dotnet-diagnostic-{pid}", PipeDirection.InOut);
         try
@@ -70,7 +71,8 @@ internal sealed class EventPipe : IDisposable
                     w.Write(keywords);
                     w.Write(level);
                     Text(name);
-                    w.Write(0u); // no filter
+                    if (arguments != null) Text(arguments);
+                    else w.Write(0u); // no arguments
                 }
             }
 

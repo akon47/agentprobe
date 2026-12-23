@@ -31,8 +31,21 @@ internal sealed class TargetSession(SecureChannel channel, TargetRuntime runtime
                             _ = Task.Run(() => HandleRunAsync(m), CancellationToken.None);
                             break;
                         case "cancel":
-                            if (_running.TryGetValue(m.Id, out var cts)) cts.Cancel();
+                            if (_running.TryGetValue(m.Id, out var cts))
+                            {
+                                try
+                                {
+                                    cts.Cancel();
+                                }
+                                catch (ObjectDisposedException)
+                                {
+                                    // it has ended in this very moment
+                                }
+                            }
+
+
                             if (_uploads.TryRemove(m.Id, out var cancelled)) cancelled.Abort(); // a push that was interrupted: drop its temp file
+                            else if (cts != null) break; // being unpacked: FinishUploadAsync says how that ended
                             if (_uploadRuns.TryRemove(m.Id, out var stopped)) (stopped.ExitCode, stopped.EndUtc) = (130, DateTime.UtcNow);
                             _pausedUploads.TryRemove(m.Id, out _);
                             break;
@@ -135,7 +148,7 @@ internal sealed class TargetSession(SecureChannel channel, TargetRuntime runtime
         // no history entry, no line in the activity log, no change to the banner.
         // The developer PC asks for this, but the target decides: only read-only tools may run unlogged, so nothing
         // that changes this PC (exec, kill, input, files...) can ever be kept out of the activity log.
-        var background = m.Background && (tool.IsQuiet(args) || (tool.Name == "screenshot" && args.Contains("--thumb") && !args.Contains("--raise")));
+        var background = m.Background && !ToolPolicy.Acts(tool, args) && (tool.IsQuiet(args) || (tool.Name == "screenshot" && tool.Parse(args).Has("thumb")));
         var record = background ? new RunRecord { Tool = tool.Name, Args = args } : runtime.NewRun(tool.Name, args, controllerName);
         if (!background)
         {
@@ -153,7 +166,7 @@ internal sealed class TargetSession(SecureChannel channel, TargetRuntime runtime
             Err = new CallbackWriter(s => sink.Write(s, true)),
             Ct = cts.Token,
             Runtime = runtime,
-            SendFile = (name, path, zip, delete) => SendFileAsync(m.Id, name, path, zip, delete, sink),
+            SendFile = (name, path, zip, delete) => SendFileAsync(m.Id, name, path, zip, delete, sink, cts.Token),
         };
 
         var code = 1;
@@ -244,7 +257,7 @@ internal sealed class TargetSession(SecureChannel channel, TargetRuntime runtime
     /// has actually been delivered: if the link is down it is kept in the session workspace and the command's output
     /// says where, so it can be pulled after reconnecting.
     /// </summary>
-    private async Task SendFileAsync(int id, string name, string path, bool zip, bool deleteAfter, OutputSink sink)
+    private async Task SendFileAsync(int id, string name, string path, bool zip, bool deleteAfter, OutputSink sink, CancellationToken ct)
     {
         var delivered = false;
         try
@@ -254,10 +267,32 @@ internal sealed class TargetSession(SecureChannel channel, TargetRuntime runtime
             {
                 var buf = new byte[256 * 1024];
                 int n;
-                while ((n = await fs.ReadAsync(buf)) > 0) await channel.SendDataAsync(id, buf.AsSpan(0, n), false);
+                while ((n = await fs.ReadAsync(buf, ct)) > 0)
+                {
+                    ct.ThrowIfCancellationRequested(); // between two pieces: one that is being sent goes out whole, the channel is shared
+                    await channel.SendDataAsync(id, buf.AsSpan(0, n), false);
+                }
+
                 await channel.SendDataAsync(id, [], true);
                 delivered = true;
             }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            // Nobody waits for it any more: a temporary file goes, and the command ends as cancelled.
+            if (deleteAfter)
+            {
+                try
+                {
+                    File.Delete(path);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    // it goes with the workspace
+                }
+            }
+
+            throw;
         }
         catch (Exception ex) when (ex is IOException or ObjectDisposedException or System.Net.Sockets.SocketException)
         {
@@ -329,16 +364,43 @@ internal sealed class TargetSession(SecureChannel channel, TargetRuntime runtime
         upload.Write(frame.Data!);
         if (!frame.Eof) return;
 
+        // Everything has arrived. Unpacking a folder of thousands of files takes seconds, and this is the one loop that
+        // reads the connection: other commands, and the cancelling of this one, must not wait for it.
         _uploads.TryRemove(frame.DataId, out _);
-        var (ok, text) = upload.Finish();
-        if (_uploadRuns.TryRemove(frame.DataId, out var pushed))
+        var cts = new CancellationTokenSource();
+        _running[frame.DataId] = cts;
+        _ = Task.Run(() => FinishUploadAsync(frame.DataId, upload, cts), CancellationToken.None);
+    }
+
+    private async Task FinishUploadAsync(int id, Upload upload, CancellationTokenSource cts)
+    {
+        var (ok, text) = (false, "push failed");
+        var code = 1;
+        try
+        {
+            (ok, text) = upload.Finish(cts.Token);
+            code = ok ? 0 : 1;
+        }
+        catch (OperationCanceledException)
+        {
+            (text, code) = ("push cancelled while the folder was being unpacked: some of its files are there, some are not", 130);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            text = "push failed: " + ex.Message;
+        }
+
+        _running.TryRemove(id, out _);
+        if (_uploadRuns.TryRemove(id, out var pushed))
         {
             pushed.Append(text + "\n");
-            pushed.ExitCode = ok ? 0 : 1;
+            pushed.ExitCode = code;
             pushed.EndUtc = DateTime.UtcNow;
         }
-        await TrySendAsync(new Msg { Type = "out", Id = frame.DataId, Err = !ok, Text = text + "\n" });
-        await TrySendAsync(new Msg { Type = "exit", Id = frame.DataId, Code = ok ? 0 : 1 });
+
+        if (code == 130) runtime.Audit.Write(text);
+        await TrySendAsync(new Msg { Type = "out", Id = id, Err = !ok, Text = text + "\n" });
+        await TrySendAsync(new Msg { Type = "exit", Id = id, Code = code });
     }
 
     /// <summary>Receives a pushed file (or a zipped folder) into a temp file, then moves/extracts it into place.</summary>
@@ -379,7 +441,8 @@ internal sealed class TargetSession(SecureChannel channel, TargetRuntime runtime
             }
         }
 
-        public (bool ok, string text) Finish()
+        /// <exception cref="OperationCanceledException">Cancelled between two files of a folder.</exception>
+        public (bool ok, string text) Finish(CancellationToken ct)
         {
             _stream?.Dispose();
             _stream = null;
@@ -402,7 +465,7 @@ internal sealed class TargetSession(SecureChannel channel, TargetRuntime runtime
                     List<string> scripts;
                     using (var zip = ZipFile.OpenRead(_temp))
                         scripts = zip.Entries.Where(e => IsPowerShellScript(e.FullName)).Select(e => Path.Combine(_dest, e.FullName)).ToList();
-                    ZipFile.ExtractToDirectory(_temp, _dest, overwriteFiles: true);
+                    Extract(ct);
                     var marked = MarkUtf8(scripts);
                     var files = sent == 1 ? "1 file" : $"{sent} files";
                     if (!merged) return (true, $"pushed folder -> {_dest} ({files}, {Format.Bytes(_bytes)} zipped){marked}");
@@ -438,6 +501,27 @@ internal sealed class TargetSession(SecureChannel channel, TargetRuntime runtime
             finally
             {
                 Abort();
+            }
+        }
+
+        /// <summary>As ZipFile.ExtractToDirectory with overwriting, but it can be stopped between two files.</summary>
+        private void Extract(CancellationToken ct)
+        {
+            var root = Path.GetFullPath(_dest).TrimEnd('\\') + "\\";
+            using var zip = ZipFile.OpenRead(_temp);
+            foreach (var entry in zip.Entries)
+            {
+                ct.ThrowIfCancellationRequested();
+                var path = Path.GetFullPath(Path.Combine(root, entry.FullName));
+                if (!path.StartsWith(root, StringComparison.OrdinalIgnoreCase)) throw new IOException($"the archive names a file outside the folder ({entry.FullName})");
+                if (entry.FullName.EndsWith('/') || entry.FullName.EndsWith('\\'))
+                {
+                    Directory.CreateDirectory(path);
+                    continue;
+                }
+
+                Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+                entry.ExtractToFile(path, overwrite: true);
             }
         }
 

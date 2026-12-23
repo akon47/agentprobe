@@ -3256,7 +3256,29 @@ $t.Add_Tick({ if (Test-Path '__WORK__\rec-go.txt') { $script:t.Stop(); $script:l
             [void](AP stop)
         }
 
+        . (Join-Path $PSScriptRoot 'session-checks.ps1')
+
         # ------------------------------------------------------------------ updates
+        # A release is only taken with a signature: here by a key made for this run, which agentprobe believes for a feed on
+        # this PC itself only.
+        function New-FeedKey([string]$folder) {
+            New-Item -ItemType Directory $folder | Out-Null
+            $p = New-Object Security.Cryptography.CngKeyCreationParameters; $p.ExportPolicy = [Security.Cryptography.CngExportPolicies]::AllowPlaintextExport
+            $k = [Security.Cryptography.CngKey]::Create([Security.Cryptography.CngAlgorithm]::ECDsaP256, [NullString]::Value, $p)
+            $xy = $k.Export([Security.Cryptography.CngKeyBlobFormat]::EccPublicBlob)[8..71]
+            $public = [Convert]::ToBase64String([byte[]](0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01, 0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00, 0x04) + $xy)
+            Set-Content "$folder\test.pub" $public -Encoding ascii
+            return @{ Folder = $folder; Public = $public; Private = [Convert]::ToBase64String($k.Export([Security.Cryptography.CngKeyBlobFormat]::Pkcs8PrivateBlob)) }
+        }
+        function Sign-Feed($key, [string]$folder, [string]$version) {
+            $env:AP_VERIFY_SIGN = $key.Private
+            try { & (Join-Path $PSScriptRoot '..\signing\sign-update.ps1') -Exe "$folder\agentprobe.exe" -Version $version -KeyVariable AP_VERIFY_SIGN -KeysDir $key.Folder | Out-Null } finally { Remove-Item Env:AP_VERIFY_SIGN }
+        }
+        function Write-Feed([string]$folder, [int]$port, [string]$version, [string[]]$names = @('agentprobe.exe', 'update.json', 'update.json.sig')) {
+            '{"tag_name":"v' + $version + '","html_url":"https://example.invalid/notes","assets":[' + (($names | ForEach-Object { '{"name":"' + $_ + '","browser_download_url":"http://127.0.0.1:' + $port + '/' + $_ + '"}' }) -join ',') + ']}' | Set-Content "$folder\latest" -Encoding ascii
+        }
+        $feedKey = New-FeedKey (Join-Path $work 'feedkey'); $otherKey = New-FeedKey (Join-Path $work 'otherkey')
+
         # A local "release feed" offers a newer exe. A developer-PC copy and a target-PC copy of the exe run as a
         # third instance; neither the exe under test nor a real release is touched.
         Write-Host "`nupdates (a local release feed, copies of the exe)"
@@ -3269,12 +3291,12 @@ $t.Add_Tick({ if (Test-Path '__WORK__\rec-go.txt') { $script:t.Stop(); $script:l
         [IO.File]::WriteAllBytes("$u\feed\agentprobe.exe", $bytes)
         $released = (Get-FileHash "$u\feed\agentprobe.exe" -Algorithm SHA256).Hash
         $before = (Get-FileHash "$u\dev\agentprobe.exe" -Algorithm SHA256).Hash
-        '{"tag_name":"v99.0.0","html_url":"https://example.invalid/notes","assets":[{"name":"agentprobe.exe","browser_download_url":"http://127.0.0.1:' + $feedPort + '/agentprobe.exe"},{"name":"agentprobe.exe.sha256","browser_download_url":"http://127.0.0.1:' + $feedPort + '/agentprobe.exe.sha256"}]}' | Set-Content "$u\feed\latest" -Encoding ascii
+        Write-Feed "$u\feed" $feedPort '99.0.0'
         $feed = Start-Process powershell -WindowStyle Hidden -PassThru -ArgumentList '-NoProfile', '-Command', "`$l = New-Object System.Net.HttpListener; `$l.Prefixes.Add('http://127.0.0.1:$feedPort/'); `$l.Start(); while (`$true) { `$c = `$l.GetContext(); `$f = Join-Path '$u\feed' (`$c.Request.Url.AbsolutePath.TrimStart('/')); if (Test-Path `$f -PathType Leaf) { `$b = [IO.File]::ReadAllBytes(`$f); `$c.Response.ContentLength64 = `$b.Length; `$c.Response.OutputStream.Write(`$b, 0, `$b.Length) } else { `$c.Response.StatusCode = 404 }; `$c.Response.Close() }"
         $share2 = $null
         try {
             $Exe = "$u\dev\agentprobe.exe"
-            $env:AGENTPROBE_INSTANCE = 'verifyupd'; $env:AGENTPROBE_PORT = '48654'; $env:AGENTPROBE_UPDATE_URL = "http://127.0.0.1:$feedPort/latest"
+            $env:AGENTPROBE_INSTANCE = 'verifyupd'; $env:AGENTPROBE_PORT = '48654'; $env:AGENTPROBE_UPDATE_URL = "http://127.0.0.1:$feedPort/latest"; $env:AGENTPROBE_UPDATE_KEY = $feedKey.Public
             $feedUp = $false; 1..40 | ForEach-Object { if (-not $feedUp) { try { $feedUp = (Invoke-WebRequest "http://127.0.0.1:$feedPort/latest" -UseBasicParsing -TimeoutSec 2).StatusCode -eq 200 } catch { Start-Sleep -Milliseconds 250 } } }
             if (-not $feedUp) { throw 'the local release feed for the update checks did not start' }
             $key2 = [regex]::Match((AP list).Out, 'key ([0-9A-F]{4}(-[0-9A-F]{4}){3})').Groups[1].Value
@@ -3286,11 +3308,25 @@ $t.Add_Tick({ if (Test-Path '__WORK__\rec-go.txt') { $script:t.Stop(); $script:l
             Check 'update --check names the newer release and changes nothing' ($r.Code -eq 0 -and $r.Out -match 'agentprobe 99\.0\.0 is available' -and (Get-FileHash $Exe -Algorithm SHA256).Hash -eq $before) $r.Out
             Check 'update refuses an option it does not know' ((AP update --chek).Code -eq 2 -and (Get-FileHash $Exe -Algorithm SHA256).Hash -eq $before) ''
 
-            # A download that does not match the published checksum must be refused, with the exe left as it was.
-            ('0' * 64) + '  agentprobe.exe' | Set-Content "$u\feed\agentprobe.exe.sha256" -Encoding ascii
-            $r = AP update
-            Check 'update refuses a download that does not match the release checksum' ($r.Code -eq 1 -and $r.Out -match 'does not match' -and (Get-FileHash $Exe -Algorithm SHA256).Hash -eq $before -and @(Get-ChildItem "$u\dev").Count -eq 1) "$($r.Code) $($r.Out)"
+            # Whatever is not exactly what the key's owner signed is refused, with the exe left as it was.
+            function Refused([string]$what, [string]$why) {
+                $r = AP update
+                Check "update refuses a release $what" ($r.Code -eq 1 -and $r.Out -match $why -and (Get-FileHash $Exe -Algorithm SHA256).Hash -eq $before -and @(Get-ChildItem "$u\dev").Count -eq 1) "$($r.Code) $($r.Out)"
+            }
+            Write-Feed "$u\feed" $feedPort '99.0.0' @('agentprobe.exe', 'agentprobe.exe.sha256')
             "$($released.ToLower())  agentprobe.exe" | Set-Content "$u\feed\agentprobe.exe.sha256" -Encoding ascii
+            Refused 'without a signature, though its checksum is right' 'has no signature'
+            Write-Feed "$u\feed" $feedPort '99.0.0'
+            Sign-Feed $otherKey "$u\feed" '99.0.0'; Refused 'signed with another key' 'not signed with agentprobe''s key'
+            Sign-Feed $feedKey "$u\feed" '98.0.0'; Refused 'that is signed as another version' 'signed update\.json is for 98\.0\.0'
+            Sign-Feed $feedKey "$u\feed" '99.0.0'
+            $bytes[-1] = $bytes[-1] -bxor 1; [IO.File]::WriteAllBytes("$u\feed\agentprobe.exe", $bytes)
+            Refused 'whose exe was changed after it was signed' 'does not match'
+            $bytes[-1] = $bytes[-1] -bxor 1; [IO.File]::WriteAllBytes("$u\feed\agentprobe.exe", $bytes)
+            $refusedKey = ''
+            try { Sign-Feed @{ Private = $otherKey.Private; Folder = $feedKey.Folder } "$u\feed" '99.0.0' } catch { $refusedKey = "$_" }
+            Check 'the signing script refuses a key that no exe trusts' ($refusedKey -match 'matches none of the public keys') $refusedKey
+            Sign-Feed $feedKey "$u\feed" '99.0.0'
 
             $share2 = Start-Minimized "$u\target\agentprobe.exe" @('share', '--trust', $key2, '--name', 'updtgt')
             $up = $false; 1..30 | ForEach-Object { if (-not $up) { Start-Sleep -Milliseconds 700; if ((AP list).Out -match '(?m)^updtgt\s') { $up = $true } } }
@@ -3340,7 +3376,7 @@ $t.Add_Tick({ if (Test-Path '__WORK__\rec-go.txt') { $script:t.Stop(); $script:l
             [void](AP stop)
             Stop-Process -Id $feed.Id -Force -ErrorAction SilentlyContinue
             Get-CimInstance Win32_Process -Filter "Name='agentprobe.exe'" | Where-Object { $_.ExecutablePath -like "$u\*" } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
-            $Exe = $mainExe; $env:AGENTPROBE_INSTANCE = $mainInstance; $env:AGENTPROBE_PORT = $mainPort; Remove-Item Env:AGENTPROBE_UPDATE_URL -ErrorAction SilentlyContinue
+            $Exe = $mainExe; $env:AGENTPROBE_INSTANCE = $mainInstance; $env:AGENTPROBE_PORT = $mainPort; Remove-Item Env:AGENTPROBE_UPDATE_URL, Env:AGENTPROBE_UPDATE_KEY -ErrorAction SilentlyContinue
         }
 
         # Right after an update the old background process still answers for about a second while it leaves. The
@@ -3362,13 +3398,12 @@ $t.Add_Tick({ if (Test-Path '__WORK__\rec-go.txt') { $script:t.Stop(); $script:l
             [Text.Encoding]::ASCII.GetBytes($older).CopyTo($bytes, $at)
             [IO.File]::WriteAllBytes("$o\dev\agentprobe.exe", $bytes)
             Copy-Item $mainExe "$o\feed\agentprobe.exe"
-            "$((Get-FileHash $mainExe -Algorithm SHA256).Hash.ToLower())  agentprobe.exe" | Set-Content "$o\feed\agentprobe.exe.sha256" -Encoding ascii
             $oldFeedPort = 48675
-            '{"tag_name":"v' + $current + '","html_url":"https://example.invalid/notes","assets":[{"name":"agentprobe.exe","browser_download_url":"http://127.0.0.1:' + $oldFeedPort + '/agentprobe.exe"},{"name":"agentprobe.exe.sha256","browser_download_url":"http://127.0.0.1:' + $oldFeedPort + '/agentprobe.exe.sha256"}]}' | Set-Content "$o\feed\latest" -Encoding ascii
+            Sign-Feed $feedKey "$o\feed" $current; Write-Feed "$o\feed" $oldFeedPort $current
             $oldFeed = Start-Process powershell -WindowStyle Hidden -PassThru -ArgumentList '-NoProfile', '-Command', "`$l = New-Object System.Net.HttpListener; `$l.Prefixes.Add('http://127.0.0.1:$oldFeedPort/'); `$l.Start(); while (`$true) { `$c = `$l.GetContext(); `$f = Join-Path '$o\feed' (`$c.Request.Url.AbsolutePath.TrimStart('/')); if (Test-Path `$f -PathType Leaf) { `$b = [IO.File]::ReadAllBytes(`$f); `$c.Response.ContentLength64 = `$b.Length; `$c.Response.OutputStream.Write(`$b, 0, `$b.Length) } else { `$c.Response.StatusCode = 404 }; `$c.Response.Close() }"
             try {
                 $Exe = "$o\dev\agentprobe.exe"
-                $env:AGENTPROBE_INSTANCE = 'verifyold'; $env:AGENTPROBE_PORT = '48656'; $env:AGENTPROBE_UPDATE_URL = "http://127.0.0.1:$oldFeedPort/latest"
+                $env:AGENTPROBE_INSTANCE = 'verifyold'; $env:AGENTPROBE_PORT = '48656'; $env:AGENTPROBE_UPDATE_URL = "http://127.0.0.1:$oldFeedPort/latest"; $env:AGENTPROBE_UPDATE_KEY = $feedKey.Public
                 Check 'the older copy reports the older version' ((AP version).Out.Trim() -eq $older) "$((AP version).Out) instead of $older"
                 $noted = $false; 1..40 | ForEach-Object { if (-not $noted) { Start-Sleep -Milliseconds 500; $noted = (AP list).Out -match "agentprobe $([regex]::Escape($current)) is available" } }
                 $screen = (AP home).Out
@@ -3389,7 +3424,7 @@ $t.Add_Tick({ if (Test-Path '__WORK__\rec-go.txt') { $script:t.Stop(); $script:l
                 Stop-Process -Id $oldFeed.Id -Force -ErrorAction SilentlyContinue
                 Start-Sleep 1
                 Get-CimInstance Win32_Process -Filter "Name='agentprobe.exe'" | Where-Object { $_.ExecutablePath -like "$o\*" } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
-                $Exe = $mainExe; $env:AGENTPROBE_INSTANCE = $mainInstance; $env:AGENTPROBE_PORT = $mainPort; Remove-Item Env:AGENTPROBE_UPDATE_URL -ErrorAction SilentlyContinue
+                $Exe = $mainExe; $env:AGENTPROBE_INSTANCE = $mainInstance; $env:AGENTPROBE_PORT = $mainPort; Remove-Item Env:AGENTPROBE_UPDATE_URL, Env:AGENTPROBE_UPDATE_KEY -ErrorAction SilentlyContinue
             }
         }
     }

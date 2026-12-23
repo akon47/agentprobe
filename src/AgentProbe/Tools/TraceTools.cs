@@ -51,7 +51,7 @@ internal static class TraceTools
               behind was not a bugcheck. Windows may read this only when it starts. If the PC resets before the
               session ends, agentprobe puts it back the next time it starts there.
               Needs agentprobe elevated on the target. Reverted automatically when the session ends.
-            """, CrashDumpsAsync),
+            """, CrashDumpsAsync) { Flags = CrashDumpsFlags },
         new("wpr", "Capture", "Record a Windows Performance Recorder trace (CPU, disk, file, registry, heap...) and fetch the .etl",
             """
             wpr start [cpu] [disk] [file] [registry] [heap] [memory] [network] [dotnet] [gpu] [general] ...
@@ -81,9 +81,11 @@ internal static class TraceTools
         return todo.Count;
     }
 
+    private static string[] CrashDumpsFlags => ["full", "no-autoreboot"];
+
     private static Task<int> CrashDumpsAsync(ToolContext ctx, string[] args)
     {
-        var a = ArgParser.Parse(args, "full", "no-autoreboot");
+        var a = ArgParser.Parse(args, CrashDumpsFlags);
         var sub = a.Positionals.Count > 0 ? a.Positionals[0].ToLowerInvariant() : a.Flag("no-autoreboot") ? "no-autoreboot" : "status";
         using var hklm = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
 

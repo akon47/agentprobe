@@ -4,7 +4,7 @@ using AgentProbe.Util;
 namespace AgentProbe.Tools;
 
 /// <summary>How often a window's picture really changes, and where it stood still: what a person sees as "it stutters".</summary>
-internal static class FpsTools
+internal static partial class FpsTools
 {
     public static IEnumerable<Tool> Tools =>
     [
@@ -18,7 +18,13 @@ internal static class FpsTools
               and a program that draws the same picture again, or behind another window, adds nothing. Anything that
               changes in the area counts, a blinking cursor too: "each changed N% of it" tells a video from that,
               and --region looks at a part.
-            """, (ctx, args) => Task.FromResult(Fps(ctx, args))) { Quiet = true },
+            fps --presents <pid|name|all> [--for 5s]
+              The other side: the pictures the program itself hands to Windows (DXGI and Direct3D 9), as it draws them:
+              how many a second, how evenly, each long gap, how long it is held in the call, and whether it waits for
+              the screen. "The program is slow" and "the program draws well, but it does not get to the screen" are then
+              two different answers. Needs an administrator or a member of "Performance Log Users" on the target. Not
+              seen: OpenGL, Vulkan and GDI.
+            """, (ctx, args) => args.Any(x => x == "--presents" || x.StartsWith("--presents=", StringComparison.Ordinal)) ? PresentsAsync(ctx, args) : Task.FromResult(Fps(ctx, args))) { Quiet = true },
     ];
 
     private static int Fps(ToolContext ctx, string[] args)

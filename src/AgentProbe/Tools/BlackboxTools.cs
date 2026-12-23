@@ -328,12 +328,14 @@ internal static class BlackboxTools
               Named programs get a column of their own (processor, private memory, handles; several processes added
               up). Starts and exits of programs not named are counted, not listed (--all-events lists them).
               What begins and ends between two looks is not seen. It is kept in memory only and ends with the session.
-            """, BlackboxAsync) { Quiet = true, LoudWhen = args => args.FirstOrDefault() is "on" or "off" },
+            """, BlackboxAsync) { Quiet = true, LoudVerbs = ["on", "off"], Flags = BlackboxFlags },
     ];
+
+    private static string[] BlackboxFlags => ["all-events"];
 
     private static Task<int> BlackboxAsync(ToolContext ctx, string[] args)
     {
-        var a = ArgParser.Parse(args, "all-events");
+        var a = ArgParser.Parse(args, BlackboxFlags);
         var box = ctx.Runtime.Blackbox;
         var sub = a.Positionals.FirstOrDefault()?.ToLowerInvariant();
         if (sub != "on" && sub != null && box == null) return Task.FromResult(ctx.Fail("blackbox: not on. `blackbox on` starts it; it knows nothing of the time before."));

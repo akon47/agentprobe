@@ -5,8 +5,8 @@ using System.Text.RegularExpressions;
 
 namespace AgentProbe.Controller;
 
-/// <summary>A published release: its version and where its exe and that exe's SHA-256 are.</summary>
-internal sealed record UpdateInfo(string Version, string ExeUrl, string ShaUrl, string PageUrl);
+/// <summary>A published release: its version, and where its exe and the signed description of that exe are (null: the release has none).</summary>
+internal sealed record UpdateInfo(string Version, string ExeUrl, string? ManifestUrl, string? SignatureUrl, string PageUrl);
 
 /// <summary>An update that did not go through. <see cref="Changed"/> says whether the exe on disk is still the one from before.</summary>
 internal sealed class UpdateFailedException(string message, bool changed) : Exception(message)
@@ -16,7 +16,7 @@ internal sealed class UpdateFailedException(string message, bool changed) : Exce
 
 /// <summary>
 /// Updating a program that is one exe and nothing else. The new exe is downloaded next to the running one and
-/// checked against the release's SHA-256 (and started once, to see that it runs). A running exe cannot be
+/// checked against the release's signature (<see cref="UpdateVerifier"/>), and started once to see that it runs. A running exe cannot be
 /// overwritten but it can be renamed, so the old one is moved aside and the new one takes its name: every later
 /// start, including the background process restarting itself, is the new version. What was moved aside is deleted
 /// as soon as nothing runs from it any more, so no second file stays behind.
@@ -31,6 +31,16 @@ internal static partial class Updater
     private static string? FeedOverride => Environment.GetEnvironmentVariable("AGENTPROBE_UPDATE_URL") is { Length: > 0 } url ? url : null;
 
     public static string Feed => FeedOverride ?? ReleaseFeed;
+
+    /// <summary>
+    /// The keys a release may be signed with. AGENTPROBE_UPDATE_KEY adds one for a feed on this PC itself, and only for
+    /// that: the test suite cannot sign with the real key. For any other feed it is not looked at, so it cannot be used
+    /// to make agentprobe take somebody's exe from the network.
+    /// </summary>
+    private static IReadOnlyList<byte[]> TrustedKeys =>
+        Uri.TryCreate(FeedOverride, UriKind.Absolute, out var feed) && feed.IsLoopback
+        && Environment.GetEnvironmentVariable("AGENTPROBE_UPDATE_KEY") is { Length: > 0 } text && UpdateVerifier.ParseKey(text) is { } key
+            ? [key] : UpdateVerifier.EmbeddedKeys;
 
     /// <summary>
     /// Whether to look for a new release without being asked. Off with AGENTPROBE_NO_UPDATE_CHECK=1, and for a
@@ -66,7 +76,7 @@ internal static partial class Updater
         var version = (root.TryGetProperty("tag_name", out var tag) ? tag.GetString() ?? "" : "").TrimStart('v', 'V');
         if (!VersionPattern().IsMatch(version)) throw new InvalidDataException($"the release feed names no usable version (tag '{version}')");
 
-        string? exe = null, sha = null;
+        string? exe = null, manifest = null, signature = null;
         if (root.TryGetProperty("assets", out var assets) && assets.ValueKind == JsonValueKind.Array)
         {
             foreach (var asset in assets.EnumerateArray())
@@ -75,14 +85,14 @@ internal static partial class Updater
                 var url = asset.TryGetProperty("browser_download_url", out var u) ? u.GetString() : null;
                 if (url == null) continue;
                 if (string.Equals(name, ExeAsset, StringComparison.OrdinalIgnoreCase)) exe = url;
-                else if (string.Equals(name, ExeAsset + ".sha256", StringComparison.OrdinalIgnoreCase)) sha = url;
+                else if (string.Equals(name, UpdateVerifier.ManifestName, StringComparison.OrdinalIgnoreCase)) manifest = url;
+                else if (string.Equals(name, UpdateVerifier.SignatureName, StringComparison.OrdinalIgnoreCase)) signature = url;
             }
         }
 
-        if (exe == null || sha == null) throw new InvalidDataException($"release {version} has no {ExeAsset} with a .sha256 next to it");
+        if (exe == null) throw new InvalidDataException($"release {version} has no {ExeAsset}");
         Checked(exe);
-        Checked(sha);
-        return new UpdateInfo(version, exe, sha, root.TryGetProperty("html_url", out var page) ? page.GetString() ?? "" : "");
+        return new UpdateInfo(version, exe, manifest, signature, root.TryGetProperty("html_url", out var page) ? page.GetString() ?? "" : "");
     }
 
     /// <summary>True when <paramref name="latest"/> is a later version than <paramref name="current"/> (1.2.3, or 1.2.3-beta.1).</summary>
@@ -100,8 +110,8 @@ internal static partial class Updater
     }
 
     /// <summary>
-    /// Downloads the release's exe next to <paramref name="exePath"/>, checks it against the published SHA-256 and
-    /// starts it once to see that it runs. Returns the path of the checked file; nothing has been replaced yet.
+    /// Checks the release's signature, downloads its exe next to <paramref name="exePath"/>, checks that it is the file
+    /// that was signed, and starts it once to see that it runs. Returns the path of the checked file; nothing has been replaced yet.
     /// </summary>
     public static async Task<string> DownloadAsync(UpdateInfo info, string exePath, CancellationToken ct)
     {
@@ -110,13 +120,17 @@ internal static partial class Updater
         {
             using var client = Client();
             client.Timeout = TimeSpan.FromMinutes(10);
-            var expected = Sha256Pattern().Match(await client.GetStringAsync(Checked(info.ShaUrl), ct));
-            if (!expected.Success) throw new InvalidDataException("the release's .sha256 file holds no SHA-256");
+
+            // Before anything of the exe is downloaded.
+            var signature = await SmallAsync(client, info.SignatureUrl, ct);
+            var expected = UpdateVerifier.Verify(await SmallAsync(client, info.ManifestUrl, ct), signature == null ? null : System.Text.Encoding.ASCII.GetString(signature),
+                TrustedKeys, info.Version, AppInfo.Version, ExeAsset);
+            if (expected.Size > MaxBytes) throw new InvalidDataException("the download is implausibly large");
 
             using (var response = await client.GetAsync(Checked(info.ExeUrl), HttpCompletionOption.ResponseHeadersRead, ct))
             {
                 if (!response.IsSuccessStatusCode) throw new HttpRequestException($"the download answered {(int)response.StatusCode} {response.ReasonPhrase}");
-                if (response.Content.Headers.ContentLength > MaxBytes) throw new InvalidDataException("the download is implausibly large");
+                if (response.Content.Headers.ContentLength is { } length && length != expected.Size) throw new InvalidDataException($"the exe does not match the release's signed description ({length} bytes instead of {expected.Size})");
                 await using var target = new FileStream(file, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1 << 16, true);
                 await using var source = await response.Content.ReadAsStreamAsync(ct);
                 var buffer = new byte[1 << 16];
@@ -124,15 +138,15 @@ internal static partial class Updater
                 int n;
                 while ((n = await source.ReadAsync(buffer, ct)) > 0)
                 {
-                    if ((total += n) > MaxBytes) throw new InvalidDataException("the download is implausibly large");
+                    if ((total += n) > expected.Size) throw new InvalidDataException($"the exe does not match the release's signed description (more than its {expected.Size} bytes)");
                     await target.WriteAsync(buffer.AsMemory(0, n), ct);
                 }
             }
 
             string actual;
             await using (var stream = File.OpenRead(file)) actual = Convert.ToHexString(await SHA256.HashDataAsync(stream, ct));
-            if (!actual.Equals(expected.Value, StringComparison.OrdinalIgnoreCase))
-                throw new InvalidDataException($"the downloaded file does not match the release's SHA-256 (expected {expected.Value.ToLowerInvariant()[..12]}..., got {actual.ToLowerInvariant()[..12]}...)");
+            if (!actual.Equals(expected.Sha256, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException($"the downloaded exe does not match the release's signed SHA-256 (expected {expected.Sha256.ToLowerInvariant()[..12]}..., got {actual.ToLowerInvariant()[..12]}...)");
 
             var reported = await ReportedVersionAsync(file, ct);
             if (reported == null) throw new InvalidDataException("the downloaded exe does not start on this PC");
@@ -143,6 +157,20 @@ internal static partial class Updater
             TryDelete(file);
             throw;
         }
+    }
+
+    /// <summary>A small file of the release (the manifest, its signature); null when the release has none.</summary>
+    private static async Task<byte[]?> SmallAsync(HttpClient client, string? url, CancellationToken ct)
+    {
+        if (url == null) return null;
+        using var response = await client.GetAsync(Checked(url), HttpCompletionOption.ResponseHeadersRead, ct);
+        if (!response.IsSuccessStatusCode) throw new HttpRequestException($"{Path.GetFileName(url)} of the release answered {(int)response.StatusCode} {response.ReasonPhrase}");
+        await using var source = await response.Content.ReadAsStreamAsync(ct);
+        var buffer = new byte[64 * 1024];
+        var total = 0;
+        int n;
+        while (total < buffer.Length && (n = await source.ReadAsync(buffer.AsMemory(total), ct)) > 0) total += n;
+        return total < buffer.Length ? buffer[..total] : throw new InvalidDataException($"{Path.GetFileName(url)} of the release is implausibly large");
     }
 
     /// <summary>
@@ -317,7 +345,4 @@ internal static partial class Updater
 
     [GeneratedRegex(@"^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$")]
     private static partial Regex VersionPattern();
-
-    [GeneratedRegex(@"\b[0-9A-Fa-f]{64}\b")]
-    private static partial Regex Sha256Pattern();
 }

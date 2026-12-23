@@ -28,7 +28,7 @@ internal sealed class OutputLimiter
 
     private readonly List<(string text, bool err, int raw)> _head = []; // quiet mode only: held back until the exit code is known
     private readonly Queue<(string text, bool err, int raw)> _tail = new();
-    private readonly StringBuilder _partial = new();
+    private readonly StringBuilder _partialOut = new(), _partialErr = new(); // the line that has not ended yet, of each stream
     private readonly StringBuilder _all = new();
     private StreamWriter? _file;
     private bool _headClosed;
@@ -73,15 +73,24 @@ internal sealed class OutputLimiter
             return;
         }
 
-        _partial.Append(text);
-        while (true)
+        // Each character is looked at once: an answer of 40,000 lines that comes in one piece (as over MCP) took half a
+        // minute when what was left of it was copied for every line.
+        var partial = err ? _partialErr : _partialOut;
+        var from = 0;
+        for (int nl; (nl = text.IndexOf('\n', from)) >= 0; from = nl + 1)
         {
-            var s = _partial.ToString();
-            var nl = s.IndexOf('\n');
-            if (nl < 0) break;
-            _partial.Remove(0, nl + 1);
-            Line(s[..nl], err);
+            if (partial.Length == 0)
+            {
+                Line(text[from..nl], err);
+                continue;
+            }
+
+            partial.Append(text, from, nl - from);
+            Line(partial.ToString(), err);
+            partial.Clear();
         }
+
+        partial.Append(text, from, text.Length - from);
     }
 
     private void Line(string line, bool err)
@@ -155,7 +164,8 @@ internal sealed class OutputLimiter
     public void Finish(int exitCode = 0)
     {
         if (_unlimited) return;
-        if (_partial.Length > 0) Line(_partial.ToString(), false);
+        if (_partialOut.Length > 0) Line(_partialOut.ToString(), false);
+        if (_partialErr.Length > 0) Line(_partialErr.ToString(), true);
         FlushHeld();
 
         if (_quietOk && exitCode == 0)

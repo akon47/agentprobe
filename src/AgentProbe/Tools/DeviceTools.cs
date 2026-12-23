@@ -107,7 +107,7 @@ internal static unsafe partial class DeviceTools
               lanes with another one in use, or a card that lowers its speed while idle. Windows does not
               report what a root port itself can give, so a narrower link with nothing sharing the lanes is
               said to be either a slot wired for less (the board's manual) or a link that trained narrower.
-            """, DevicesAsync) { Quiet = true, LoudWhen = args => args.FirstOrDefault() is "on" or "off" },
+            """, DevicesAsync) { Quiet = true, LoudVerbs = ["on", "off"], Flags = DevicesFlags },
     ];
 
     // ------------------------------------------------------------------ devices
@@ -402,9 +402,11 @@ internal static unsafe partial class DeviceTools
         return "driver " + string.Join(" ", parts);
     }
 
+    private static string[] DevicesFlags => ["long", "all", "history", "pcie"];
+
     private static Task<int> DevicesAsync(ToolContext ctx, string[] args)
     {
-        var a = ArgParser.Parse(args, "long", "all", "history", "pcie");
+        var a = ArgParser.Parse(args, DevicesFlags);
         if (a.Positionals.Count > 0)
         {
             var word = a.Positionals[0].ToLowerInvariant();

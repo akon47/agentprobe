@@ -380,7 +380,7 @@ internal static class LearnTools
               password field is never read: a # line says where one was filled in.
               Read the steps before running them: a click on something without a name has a place on the screen
               instead, a list may look different next time, and checks (`expect`) are for you to add.
-            """, (ctx, args) => Task.FromResult(Learn(ctx, args))) { Quiet = true, LoudWhen = args => args.FirstOrDefault() is "on" or "off" },
+            """, (ctx, args) => Task.FromResult(Learn(ctx, args))) { Quiet = true, LoudVerbs = ["on", "off"] },
     ];
 
     private static int Learn(ToolContext ctx, string[] args)
