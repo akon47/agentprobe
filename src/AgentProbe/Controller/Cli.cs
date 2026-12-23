@@ -36,7 +36,7 @@ internal static partial class Cli
     {
         ["screenshot"] = ["thumb"],      // the dashboard's preview
         ["trace"] = ["debug"],           // trace's own counters
-        ["stacks"] = ["rva"],            // sent with --symbols
+        ["stacks"] = ["rva", "pdbs"],    // sent with --symbols and --ms-symbols
         ["ls"] = ["recursive"],          // -r
         ["ps"] = ["name"],               // the name as an option
         ["deps"] = ["name"],             // the job name of --run
@@ -236,6 +236,11 @@ internal static partial class Cli
         TimeSpan? reattach = null;
         var toolArgs = ExecLikeTools.Contains(tool.Name) ? BuildExecArgs(tool.Name, args, out quietOk, out reattach) : args;
         if (toolArgs == null) return 2;
+        if (tool.Name == "http" && Array.FindIndex(toolArgs, x => x is "--json" or "--body") is >= 0 and var given && given + 1 < toolArgs.Length && toolArgs[given + 1] == "-")
+        {
+            if (ReadStdin("http") is not { } sent) return 2;
+            toolArgs = [.. toolArgs[..given], $"{toolArgs[given]}={sent}", .. toolArgs[(given + 2)..]]; // with =: a text may begin with a dash
+        }
 
         // `pull` takes the local destination as its optional second argument.
         if (tool.Name == "pull" && toolArgs.Length >= 2 && outPath == null)
@@ -779,6 +784,14 @@ internal static partial class Cli
         }
     }
 
+    /// <summary>
+    /// Cancels what is asked of the background process on behalf of one call. The MCP server sets it for each call it
+    /// handles; it flows into everything that call starts (the steps of `run` too). On the command line a call is a
+    /// process, and ending the process does the same.
+    /// </summary>
+    public static readonly AsyncLocal<CancellationToken> CallCancelled = new();
+
+    /// <exception cref="OperationCanceledException"><see cref="CallCancelled"/>: the connection is closed, which makes the background process cancel the command on the target.</exception>
     public static async Task<int> DaemonAsync(PipeMsg req, string tool, bool full, TextWriter? capture = null, bool quietOk = false)
     {
         var pipe = await ConnectOrStartAsync();
@@ -794,6 +807,8 @@ internal static partial class Cli
     private static async Task<int> RequestAsync(NamedPipeClientStream pipe, PipeMsg req, string tool, bool full, TextWriter? capture = null, bool quietOk = false)
     {
         await using var _ = pipe;
+        var cancelled = CallCancelled.Value;
+        cancelled.ThrowIfCancellationRequested();
         if (Util.Lang.Korean && Util.Lang.Person) req.Lang = "ko";
         var line = JsonSerializer.SerializeToUtf8Bytes(req, JsonCtx.Default.PipeMsg);
         await pipe.WriteAsync(line);
@@ -804,7 +819,7 @@ internal static partial class Cli
         var reader = new StreamReader(pipe, Encoding.UTF8);
         var code = 75;
         var gotExit = false;
-        while (await reader.ReadLineAsync() is { } l)
+        while (await reader.ReadLineAsync(cancelled) is { } l)
         {
             var ev = JsonSerializer.Deserialize(l, JsonCtx.Default.PipeMsg);
             if (ev == null) continue;
@@ -1047,15 +1062,13 @@ internal static class LocalRunner
         if (tool.Name is "reboot" or "end") return Write(error, $"{tool.Name} is not available for -t local.");
 
         // Every -t local call is a new process, so anything that remembers state between calls cannot work here.
-        var stateful = tool.Name is "watch" or "dbg" or "trace" or "start" or "jobs" or "logs" or "history" or "result" or "crashdumps" or "wpr" or "freeze" or "limit" or "hold" or "follow" or "record" or "report" or "hangs" or "blackbox" or "changes" or "fill" or "learn"
+        var stateful = tool.Name is "watch" or "dbg" or "trace" or "start" or "jobs" or "logs" or "history" or "result" or "crashdumps" or "wpr" or "freeze" or "limit" or "hold" or "follow" or "record" or "report" or "hangs" or "blackbox" or "changes" or "fill" or "learn" or "keep"
                        || (tool.Name == "read" && args.Contains("--new"))
-                       || (tool.Name == "devices" && args.FirstOrDefault() is "on" or "off")
-                       || (tool.Name == "display" && args.FirstOrDefault() is "set" or "reset")
                        || (tool.Name is "envsnap" or "heap" && (args.Contains("--save") || args.Contains("--diff")))
                        || (tool.Name is "ui" or "screenshot" && args.Contains("--diff"))
-                       || (tool.LoudWhen?.Invoke(args) == true)
+                       || tool.IsLoudForm(args)
                        || (tool.Name == "firewall" && args.Contains("--auto"))
-                       || (tool.Name == "clip" && args.Any(x => x is "set" or "clear"))
+                       || (tool.Name == "clip" && tool.Verb(args) is "set" or "clear")
                        || (tool.Name == "kill" && args.Length > 0 && !args[0].StartsWith('-'));
         if (stateful)
             return Write(error, $"`{string.Join(' ', new[] { tool.Name }.Concat(args.Take(2)))}` keeps state between calls and needs a real session: -t local runs each command in a fresh process. " +

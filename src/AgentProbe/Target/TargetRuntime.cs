@@ -121,11 +121,13 @@ internal sealed class TargetRuntime
     private readonly List<RunRecord> _history = [];
     private int _runNo;
     private string? _workDir;
+    private FileStream? _workDirMarker; // open for as long as this process uses the workspace
 
     public TargetRuntime(string? label, string? workDir)
     {
         Label = label;
         _workDir = workDir;
+        if (workDir != null) _workDirMarker = WorkFolders.Hold(workDir);
         Jobs = new JobManager(this);
     }
 
@@ -199,12 +201,13 @@ internal sealed class TargetRuntime
     /// <summary>The names of the firewall rules `firewall allow` made in this session: removed at its end, so never "left over".</summary>
     public HashSet<string> SessionFirewallRules { get; } = [];
 
-    private readonly List<(string what, Action undo)> _undo = [];
+    private readonly List<(string what, Action undo, bool afterJobs)> _undo = [];
 
     /// <summary>Registers how to revert a change a tool made to this PC; run (newest first) when the session ends.</summary>
-    public void AddUndo(string what, Action undo)
+    /// <param name="afterJobs">At the end of the session, only after its jobs were stopped: a program that still runs would write its settings again.</param>
+    public void AddUndo(string what, Action undo, bool afterJobs = false)
     {
-        lock (_undo) _undo.Add((what, undo));
+        lock (_undo) _undo.Add((what, undo, afterJobs));
     }
 
     /// <summary>What the end of the session will put back, oldest first.</summary>
@@ -240,12 +243,21 @@ internal sealed class TargetRuntime
         {
             if (_workDir == null)
             {
-                _workDir = Path.Combine(Path.GetTempPath(), AppInfo.Name, "work-" + Guid.NewGuid().ToString("N")[..8]);
-                Directory.CreateDirectory(_workDir);
+                _workDir = WorkFolders.Create();
+                _workDirMarker = WorkFolders.Hold(_workDir);
             }
 
             return _workDir;
         }
+    }
+
+    /// <summary>The workspace goes to the next instance (an update, a reboot): this process lets go of it.</summary>
+    public void LeaveWorkDir()
+    {
+        if (_workDir == null) return;
+        _workDirMarker?.Dispose();
+        _workDirMarker = null;
+        WorkFolders.LeaveFor(_workDir);
     }
 
     public string ResolvePath(string path)
@@ -361,14 +373,15 @@ internal sealed class TargetRuntime
     /// <summary>When a requested reboot should have happened by; after that it is treated as not happening.</summary>
     public DateTime? RebootDeadlineUtc { get; set; }
 
-    /// <summary>Reverts every change tools registered, newest first. Returns what was reverted.</summary>
-    public List<string> RunUndo()
+    /// <summary>Reverts every change tools registered, newest first. Returns what was reverted, and what could not be, said as such.</summary>
+    /// <param name="jobsStillRun">Leaves the ones that wait for the jobs to be stopped for a second call.</param>
+    public List<string> RunUndo(bool jobsStillRun = false)
     {
-        List<(string what, Action undo)> undo;
+        List<(string what, Action undo, bool afterJobs)> undo;
         lock (_undo)
         {
-            undo = [.. _undo];
-            _undo.Clear();
+            undo = _undo.Where(u => !(jobsStillRun && u.afterJobs)).OrderBy(u => !u.afterJobs).ToList(); // those are done last: a lock (`hold`) on a file goes first
+            _undo.RemoveAll(u => !(jobsStillRun && u.afterJobs));
         }
 
         var done = new List<string>();
@@ -383,20 +396,36 @@ internal sealed class TargetRuntime
             catch (Exception ex) when (ex is not OutOfMemoryException)
             {
                 Audit.Write($"could not revert {undo[i].what}: {ex.Message}");
+                done.Add($"NOT {undo[i].what} ({ex.Message.TrimEnd('.')})");
             }
         }
 
         return done;
     }
 
+    /// <summary>
+    /// `end`, when settings are to be put back: everything is put back now, so that the answer says what became of it
+    /// (a file another program holds open cannot be) and not what is going to be tried. Null when there are none.
+    /// </summary>
+    public List<string>? PutBackNow()
+    {
+        lock (_undo)
+            if (!_undo.Any(u => u.afterJobs)) return null;
+        var done = RunUndo(jobsStillRun: true);
+        Jobs.KillAll();
+        done.AddRange(RunUndo());
+        return done;
+    }
+
     public void Cleanup()
     {
-        RunUndo();
+        RunUndo(jobsStillRun: true);
 
         // Each step on its own: one that fails must not keep the others from running.
         foreach (var step in new Action[]
                  {
                      () => Jobs.KillAll(),
+                     () => RunUndo(), // settings that were remembered (`keep`)
                      () => DebugCapture?.Dispose(),
                      () => Watcher?.Dispose(),
                      () => Recorder?.Dispose(),
@@ -408,6 +437,10 @@ internal sealed class TargetRuntime
                      () =>
                      {
                          if (_workDir != null && Directory.Exists(_workDir)) Directory.Delete(_workDir, true);
+                     },
+                     () =>
+                     {
+                         if (_workDir != null) WorkFolders.Release(_workDir, _workDirMarker);
                      },
                  })
         {

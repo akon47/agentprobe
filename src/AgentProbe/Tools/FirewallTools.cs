@@ -44,7 +44,7 @@ internal static class FirewallTools
             firewall cleanup         (elevated target) remove the leftovers: rules that Windows made when it asked,
                                      or that an agentprobe session made, for a program file that is not found any more
               Without an allow rule a program still answers on 127.0.0.1; other PCs cannot reach it.
-            """, FirewallAsync),
+            """, FirewallAsync) { Flags = FirewallFlags },
     ];
 
     /// <summary>The block rules this session made (rule name -> how to take it back), so `unblock` and the session's end do it once.</summary>
@@ -96,9 +96,11 @@ internal static class FirewallTools
         return 0;
     }
 
+    private static string[] FirewallFlags => ["auto"];
+
     private static async Task<int> FirewallAsync(ToolContext ctx, string[] args)
     {
-        var a = ArgParser.Parse(args, "auto");
+        var a = ArgParser.Parse(args, FirewallFlags);
         var verb = a.Positionals.Count > 0 ? a.Positionals[0].ToLowerInvariant() : "";
         if (verb is not ("allow" or "block" or "unblock" or "dismiss" or "show" or "leftovers" or "cleanup") || (a.Positionals.Count < 2 && verb is "allow" or "show" or "block" or "unblock"))
             return ctx.Fail("firewall: usage: firewall allow <exe> | firewall block <exe> | firewall unblock <exe> | firewall dismiss [pid | --auto [off]] | firewall show <exe> | firewall leftovers | firewall cleanup   (see `agentprobe help firewall`)");

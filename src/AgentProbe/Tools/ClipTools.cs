@@ -24,7 +24,7 @@ internal static unsafe partial class ClipTools
               After a "Copy" button: `clip` says what the app really copied. `clip set` and `clip clear` refuse to
               throw away a picture or files the person copied (--replace does it anyway); text that was there is
               put back at the end of the session, unless something else was copied in between.
-            """, ClipAsync) { Quiet = true },
+            """, ClipAsync) { Quiet = true, Flags = ClipFlags },
     ];
 
     /// <summary>What agentprobe last put on the clipboard and what was there before, per session.</summary>
@@ -38,9 +38,11 @@ internal static unsafe partial class ClipTools
 
     private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<TargetRuntime, State> States = new();
 
+    private static string[] ClipFlags => ["full", "replace"];
+
     private static Task<int> ClipAsync(ToolContext ctx, string[] args)
     {
-        var a = ArgParser.Parse(args, "full", "replace");
+        var a = ArgParser.Parse(args, ClipFlags);
         var verb = a.Positionals.Count > 0 ? a.Positionals[0].ToLowerInvariant() : "";
         if (verb is "set" or "clear") return Task.FromResult(Set(ctx, verb == "clear" ? null : string.Join(' ', a.Positionals.Skip(1)), a.Flag("replace"), verb));
         if (verb.Length > 0) return Task.FromResult(ctx.Fail($"clip: unknown subcommand '{verb}'. Use `clip`, `clip set <text>` or `clip clear`."));

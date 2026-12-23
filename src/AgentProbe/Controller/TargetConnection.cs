@@ -39,6 +39,12 @@ internal sealed class TargetConnection(SecureChannel channel, IPAddress address,
     /// <summary>The key this connection is registered under in the daemon (set by the daemon).</summary>
     public string RecordKey { get; set; } = "";
 
+    /// <summary>This PC says it is one that is known here, but its key is another one: what to tell about it (English, Korean).</summary>
+    public (string en, string ko)? KeyNote { get; set; }
+
+    /// <summary><see cref="KeyNote"/> has been added to an answer.</summary>
+    public bool KeyNoteSaid { get; set; }
+
     /// <summary>Label set on the developer PC (wins) or given on the target with --name.</summary>
     public string? Label { get; set; }
 

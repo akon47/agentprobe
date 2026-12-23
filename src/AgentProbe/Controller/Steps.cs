@@ -234,7 +234,7 @@ internal static partial class Steps
             return 2;
         }
 
-        await Gate.WaitAsync();
+        await Gate.WaitAsync(Cli.CallCancelled.Value);
         try
         {
             return rounds == null ? await RunStepsAsync(steps, target, output, evidence) : await RepeatAsync(steps, target, output, evidence, rounds);
@@ -411,7 +411,7 @@ internal static partial class Steps
     {
         if (argv.Length > 0 && argv[0] == "sleep")
         {
-            await Task.Delay(ArgParser.ParseDuration(argv.Length > 1 ? argv[1] : "1s") ?? TimeSpan.FromSeconds(1));
+            await Task.Delay(ArgParser.ParseDuration(argv.Length > 1 ? argv[1] : "1s") ?? TimeSpan.FromSeconds(1), Cli.CallCancelled.Value);
             return (0, "", []);
         }
 

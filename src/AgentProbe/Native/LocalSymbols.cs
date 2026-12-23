@@ -61,6 +61,26 @@ internal sealed unsafe partial class LocalSymbols : IDisposable
         }
     }
 
+    /// <summary>Loads a PDB alone, for a module of the target whose file is not on this PC. Returns why it cannot be used, or null.</summary>
+    public string? LoadPdb(string moduleName, string pdb, uint imageSize)
+    {
+        lock (InspectTools.DbgHelpLock)
+        {
+            if (!_started)
+            {
+                SymSetOptions(0x2 | 0x10 | 0x200 | 0x400 | 0x80000);
+                if (!SymInitializeW(_handle, Path.GetDirectoryName(pdb), 0)) return "the symbol library could not be started";
+                _started = true;
+            }
+
+            var at = _next;
+            _next += ((ulong)imageSize + 0xFFFFF) & ~0xFFFFFUL;
+            if (SymLoadModuleExW(_handle, 0, pdb, null, at, imageSize, 0, 0) == 0) return "the symbol library could not load its PDB";
+            _bases[moduleName] = at;
+            return null;
+        }
+    }
+
     /// <summary>"Function+0x12 (file.cpp:34)" for an offset into a loaded module, or null.</summary>
     public string? Resolve(string moduleName, ulong offset)
     {

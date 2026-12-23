@@ -17,25 +17,28 @@ internal static class ToolPolicy
     /// <summary>True when the call starts, stops, writes, changes a setting or sends input on the target.</summary>
     public static bool Acts(Tool tool, string[] args)
     {
-        var first = args.FirstOrDefault(a => !a.StartsWith('-'))?.ToLowerInvariant() ?? "";
+        // Read exactly as the tool will read it: options may stand in front of the verb (`ui --window X click Y`), and
+        // their values are not verbs.
+        var a = tool.Parse(args);
+        var first = tool.Verb(args);
         switch (tool.Name)
         {
             case "ui":
                 return first is "click" or "rclick" or "dblclick" or "tap" or "dtap" or "set";
             case "screenshot":
-                return args.Contains("--raise"); // brings a window to the front
-            case "display":
-                return first is "set" or "reset";
-            case "devices":
-                return first is "on" or "off";
-            case "deps":
-                return tool.LoudWhen?.Invoke(args) == true; // --run starts the program
+                return a.Has("raise"); // brings a window to the front
+            case "display" or "devices" or "deps":
+                return tool.IsLoudForm(args); // set and reset, on and off, --run (starts the program)
             case "firewall":
                 return first is "allow" or "block" or "unblock" or "dismiss" or "cleanup";
             case "crashdumps":
-                return first is "on" or "off" || args.Contains("--no-autoreboot") || args.Contains("--autoreboot");
+                return first is "on" or "off" || a.Has("no-autoreboot");
             case "wpr":
                 return first is "start" or "stop" or "cancel"; // starts a system-wide recording
+            case "http":
+                return HttpTools.Acts(a); // GET and HEAD look; other methods change what the service holds
+            case "keep":
+                return args.Length > 0; // alone it lists
             case "clip":
                 return first is "set" or "clear";
         }

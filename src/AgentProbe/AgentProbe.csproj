@@ -6,7 +6,7 @@
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <AssemblyName>agentprobe</AssemblyName>
     <RootNamespace>AgentProbe</RootNamespace>
-    <Version>0.10.0</Version>
+    <Version>0.11.0</Version>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
@@ -26,6 +26,8 @@
   <ItemGroup>
     <EmbeddedResource Include="..\..\docs\agent-guide.md" LogicalName="agent-guide.md" />
     <EmbeddedResource Include="Controller\dashboard.html" LogicalName="dashboard.html" />
+    <!-- The public keys a release has to be signed with (see signing\new-update-key.ps1) -->
+    <EmbeddedResource Include="..\..\signing\update-keys\*.pub" LogicalName="update-key/%(Filename)" />
     <!-- Pretendard, SIL Open Font License 1.1 (see Controller\fonts\OFL.txt) -->
     <EmbeddedResource Include="Controller\fonts\*.woff2" LogicalName="font/%(Filename)%(Extension)" />
   </ItemGroup>

@@ -84,7 +84,7 @@ internal static partial class UiTools
               front first. A window that cannot be drawn this way (it draws nothing when asked, it does not
               respond, or Windows scales it for the display) is cut out of the screen instead, and the answer
               says so and why.
-            """, ScreenshotAsync),
+            """, ScreenshotAsync) { Flags = ScreenshotFlags },
         new("click", "Desktop", "Click at a position of the latest screenshot",
             """
             click <x> <y> [--button left|right|middle] [--double] [--hover] [--screen] [--window TITLE [--raise]]
@@ -861,9 +861,11 @@ internal static partial class UiTools
         }
     }
 
+    private static string[] ScreenshotFlags => ["raise", "diff", "stats", "text"];
+
     private static async Task<int> ScreenshotAsync(ToolContext ctx, string[] args)
     {
-        var a = ArgParser.Parse(ArgParser.JoinNumbers(args, "--region", 4), "raise", "diff", "stats", "text");
+        var a = ArgParser.Parse(ArgParser.JoinNumbers(args, "--region", 4), ScreenshotFlags);
         if (a.Flag("text") && (a.Flag("diff") || a.Flag("stats") || a.Has("thumb"))) return ctx.Fail("screenshot: --text reads the whole picture; it does not go with --diff, --stats or --thumb.");
         var monitors = Monitors();
         RECT area;

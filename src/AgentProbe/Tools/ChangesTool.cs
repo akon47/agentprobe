@@ -140,12 +140,14 @@ internal static class ChangesTools
               lists them). Which program did it is not known: `trace` shows the files a program fails to open, `locks`
               who has one open.
               %APPDATA% and the like may be used: changes on "%LOCALAPPDATA%\MyApp" "%PROGRAMDATA%\MyApp"
-            """, (ctx, args) => Task.FromResult(Run(ctx, args))) { Quiet = true, LoudWhen = args => args.FirstOrDefault() is "on" or "off" },
+            """, (ctx, args) => Task.FromResult(Run(ctx, args))) { Quiet = true, LoudVerbs = ["on", "off"], Flags = ChangesFlags },
     ];
+
+    private static string[] ChangesFlags => ["all"];
 
     private static int Run(ToolContext ctx, string[] args)
     {
-        var a = ArgParser.Parse(args, "all");
+        var a = ArgParser.Parse(args, ChangesFlags);
         var changes = ctx.Runtime.FolderChanges;
         var sub = a.Positionals.FirstOrDefault()?.ToLowerInvariant();
         if (sub is null or "off" or "clear" && changes == null) return ctx.Fail("changes: not on. `changes on <folder>` first, then do the thing.");

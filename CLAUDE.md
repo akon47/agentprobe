@@ -29,7 +29,8 @@ tests\verify.ps1 -Session                                # the test suite, about
 ## Done means verified
 
 - Run `tests\verify.ps1 -Session` before calling a change done (`-SkipInput` on a PC someone is using), and add a
-  check to it for every bug fixed. It compares the tools' output with what Windows reports.
+  check to it for every bug fixed (`tests\session-checks.ps1`, which it runs, has the ones with targets of their own).
+  It compares the tools' output with what Windows reports.
 - Discovery, the handshake, reboot and admin-only tools (`trace`, `wpr`, `crashdumps`) also need a second PC.
 - After changing the dashboard or the start screen, look at screenshots: the dashboard in both themes and languages,
   the start screen in Windows Terminal and the classic console at a small and a large size.
@@ -82,10 +83,18 @@ which is read with `agentprobe guide <name>` when it is needed.
 
 The version comes from the tag, not from the csproj. Either push a tag (`git tag v0.2.0; git push origin v0.2.0`)
 or run the `build` workflow by hand with a version: it builds the exe with that version, runs the test suite, and
-creates the tag and the release with `agentprobe.exe` and its SHA-256.
+creates the tag and the release with `agentprobe.exe`, its SHA-256 and its signed description. The release stays a
+draft until all four files are in it.
+
+Updates are only taken with a signature (`Controller/UpdateVerifier.cs`, `signing/`): `update.json` says which exe the
+release is, `update.json.sig` is signed with the key in the repository secret `UPDATE_SIGNING_KEY`, and the public keys
+(`signing/update-keys/*.pub`) are built into the exe. No private key ever goes into the repository, a log or a file here.
+Without a key a release fails on purpose. `signing/new-update-key.ps1` makes one, with a reserve key kept offline; to
+change keys, release the new public key signed with the old key first.
 
 Released exes update themselves from that release (`Controller/Updater.cs`): they read `releases/latest` and expect
-the assets `agentprobe.exe` and `agentprobe.exe.sha256` under exactly those names. Keep the csproj version equal to
+the assets `agentprobe.exe`, `update.json` and `update.json.sig` under exactly those names (`agentprobe.exe.sha256` is
+for versions up to 0.10, which know nothing else). Keep the csproj version equal to
 the last release, or a local build offers to "update" itself to it. Anything that touches a running agentprobe is
-tried in a separate instance (`AGENTPROBE_INSTANCE`, `AGENTPROBE_PORT`, and `AGENTPROBE_UPDATE_URL` for a local feed),
+tried in a separate instance (`AGENTPROBE_INSTANCE`, `AGENTPROBE_PORT`, and `AGENTPROBE_UPDATE_URL` with `AGENTPROBE_UPDATE_KEY` for a local feed),
 as `tests\verify.ps1` does.
