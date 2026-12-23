@@ -32,7 +32,7 @@ internal static partial class DepsTool
               started for real, as a job, in --cwd (default: its own folder, as a double-click does); when the
               host succeeds the app keeps running as that job (`kill <job>`). --wait is how long to wait for the
               host's verdict.
-            """, DepsAsync) { Quiet = true, LoudWhen = args => ArgParser.Parse(args, "tree", "deep", "run").Has("run") },
+            """, DepsAsync) { Quiet = true, LoudWhen = args => ArgParser.Parse(args, DepsFlags).Has("run"), Flags = DepsFlags },
     ];
 
     private sealed class Image
@@ -170,9 +170,11 @@ internal static partial class DepsTool
         return null;
     }
 
+    private static string[] DepsFlags => ["tree", "deep", "run"];
+
     private static Task<int> DepsAsync(ToolContext ctx, string[] args)
     {
-        var a = ArgParser.Parse(args, "tree", "deep", "run");
+        var a = ArgParser.Parse(args, DepsFlags);
         if (a.Positionals.Count == 0) return Task.FromResult(ctx.Fail("deps: which file?"));
         var path = ctx.Runtime.ResolvePath(a.Positionals[0]);
         if (!File.Exists(path)) return Task.FromResult(ctx.Fail($"deps: {path} does not exist."));

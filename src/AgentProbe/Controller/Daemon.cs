@@ -104,6 +104,7 @@ internal sealed partial class Daemon
         Directory.CreateDirectory(AppInfo.StateDir);
         _identity = Identity.LoadOrCreate(Path.Combine(AppInfo.StateDir, "controller.key"));
         LoadLabels();
+        LoadKnownKeys();
         Updater.CleanupOld();
         TakeOverFromUpdate();
 
@@ -183,7 +184,7 @@ internal sealed partial class Daemon
 
                 // A target describes itself; treat that as untrusted text: known keys only, bounded length, no control characters.
                 hello = new Dictionary<string, string>();
-                foreach (var key in new[] { "name", "label", "user", "admin", "ro", "os", "arch", "ver", "machine", "started", "utc", "resumed", "addrs" })
+                foreach (var key in new[] { "name", "label", "user", "admin", "ro", "os", "arch", "ver", "machine", "kept", "started", "utc", "resumed", "addrs" })
                 {
                     if (!info.TryGetValue(key, out var value) || value == null) continue;
                     var clean = new string(value.Where(ch => !char.IsControl(ch)).Take(120).ToArray()).Trim();
@@ -256,15 +257,33 @@ internal sealed partial class Daemon
             // letting it take the first one's place.
             // A PC that comes back with the key it had before (after a reboot, or after restarting for an update)
             // keeps the record it had, whichever of the clones reconnects first.
+            // A PC keeps its key between sessions, so the key and not the id it reports says which PC it is: another
+            // key than the one this id had is another PC until somebody here says otherwise, and neither the name
+            // nor the commands meant for the first one go to it unseen.
             var key = machineId;
+            var own = machineId + ":" + conn.Fingerprint;
             if (_targets.Values.FirstOrDefault(r => r.MachineId == machineId && r.Connection?.Fingerprint == conn.Fingerprint) is { } mine)
             {
-                key = mine.Key;
+                // The same key twice at the same time, from two sessions: a clone that took the key along.
+                key = mine.Connection is { Alive: true } twin && DateTime.UtcNow - twin.LastFrameUtc < TimeSpan.FromSeconds(15)
+                      && twin.Info.GetValueOrDefault("started") != conn.Info.GetValueOrDefault("started")
+                    ? own + ":" + conn.Info.GetValueOrDefault("started") : mine.Key;
+            }
+            else if (_knownKeys.TryGetValue(machineId, out var known) && known != conn.Fingerprint)
+            {
+                key = own;
+                if (!_knownKeys.ContainsKey(own)) conn.KeyNote = ("", ""); // its text needs the name it gets, below
             }
             else if (_targets.TryGetValue(machineId, out var holder) && holder.Connection is { Alive: true } current
                      && current.Fingerprint != conn.Fingerprint && DateTime.UtcNow - current.LastFrameUtc < TimeSpan.FromSeconds(15))
             {
-                key = machineId + ":" + conn.Fingerprint;
+                key = own;
+            }
+
+            if (conn.Info.GetValueOrDefault("kept") == "1" && _knownKeys.GetValueOrDefault(key) != conn.Fingerprint)
+            {
+                _knownKeys[key] = conn.Fingerprint;
+                SaveKnownKeys();
             }
 
             conn.RecordKey = key;
@@ -274,9 +293,17 @@ internal sealed partial class Daemon
             // Addressable name: label, else machine name; made unique against other PCs.
             var baseName = conn.Label ?? conn.Machine;
             var name = baseName;
-            for (var n = 2; _targets.Values.Any(r => r.Key != key && r.Name.Equals(name, StringComparison.OrdinalIgnoreCase)); n++)
+            for (var n = 2; _targets.Values.Any(r => r.Key != key && r.Name.Equals(name, StringComparison.OrdinalIgnoreCase)) || NamedElsewhere(name, key); n++)
                 name = $"{baseName}-{n}";
             conn.DisplayName = name;
+            if (conn.KeyNote != null)
+            {
+                var before = _labels.GetValueOrDefault(machineId) ?? _targets.GetValueOrDefault(machineId)?.Name ?? conn.Machine;
+                conn.KeyNote = (
+                    $"[{name} ({conn.Machine}) reports the machine id of {before}, a PC known here, but has another key: a different PC (a cloned disk image), or the same one after its agentprobe key was deleted. It is NOT treated as {before}. If the person there confirms that it is the same PC: agentprobe -t {name} name {(before == name ? "<name>" : before)}]",
+                    $"[{name}({conn.Machine})은(는) 이미 아는 PC인 {before}와(과) 같은 컴퓨터 ID를 알려 왔지만 키가 다릅니다. 다른 PC(복제한 디스크 이미지)이거나, 같은 PC에서 agentprobe 키가 지워진 경우입니다. {before}(으)로 취급하지 않습니다. 그 PC 앞의 사용자가 같은 PC라고 확인하면: agentprobe -t {name} name {(before == name ? "<이름>" : before)}]");
+                Log($"{name}: machine id {machineId} with another key ({conn.Fingerprint}, known: {_knownKeys.GetValueOrDefault(machineId)})");
+            }
 
             var record = _targets.GetOrAdd(key, _ => new TargetRecord { Key = key, MachineId = machineId });
 
@@ -311,6 +338,41 @@ internal sealed partial class Daemon
         }
     }
 
+    // The key each PC had (by record key), only for PCs that keep theirs between sessions (0.11 and later).
+    private Dictionary<string, string> _knownKeys = new();
+
+    private static string KnownKeysPath => Path.Combine(AppInfo.StateDir, "known-targets.json");
+
+    private void LoadKnownKeys()
+    {
+        try
+        {
+            if (File.Exists(KnownKeysPath))
+                _knownKeys = JsonSerializer.Deserialize(File.ReadAllText(KnownKeysPath), JsonCtx.Default.DictionaryStringString) ?? new();
+        }
+        catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException)
+        {
+            _knownKeys = new();
+            Log("the known target keys could not be read: " + ex.Message);
+        }
+    }
+
+    private void SaveKnownKeys()
+    {
+        try
+        {
+            File.WriteAllText(KnownKeysPath, JsonSerializer.Serialize(_knownKeys, JsonCtx.Default.DictionaryStringString));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Log("the known target keys could not be saved: " + ex.Message);
+        }
+    }
+
+    /// <summary>Is the name one that was given here to another PC, which is not connected now?</summary>
+    private bool NamedElsewhere(string name, string key) =>
+        _labels.Any(l => l.Key != key && _knownKeys.ContainsKey(l.Key) && l.Value.Equals(name, StringComparison.OrdinalIgnoreCase));
+
     public string SetLabel(string key, string? label)
     {
         var machineId = key;
@@ -320,8 +382,15 @@ internal sealed partial class Daemon
             label = string.IsNullOrWhiteSpace(label) ? null : label.Trim();
             if (label != null && (label.Contains(',') || label.Contains('*') || label.Contains(' ')))
                 return "a name cannot contain spaces, commas or *";
-            if (label != null && _targets.Values.Any(r => r != record && r.Name.Equals(label, StringComparison.OrdinalIgnoreCase)))
-                return $"another target is already called {label}";
+            if (label != null && _targets.Values.FirstOrDefault(r => r != record && r.Name.Equals(label, StringComparison.OrdinalIgnoreCase)) is { } holder)
+            {
+                // The name of a PC with the same machine id that is not connected: "it is the same PC", said by a person.
+                if (holder.Online || holder.MachineId != record.MachineId) return $"another target is already called {label}";
+                _targets.TryRemove(holder.Key, out _);
+            }
+
+            if (label != null)
+                foreach (var other in _labels.Where(l => l.Key != key && l.Value.Equals(label, StringComparison.OrdinalIgnoreCase)).Select(l => l.Key).ToList()) _labels.Remove(other);
 
             if (label == null) _labels.Remove(machineId);
             else _labels[machineId] = label;
@@ -331,6 +400,7 @@ internal sealed partial class Daemon
             if (record.Connection != null)
             {
                 record.Connection.Label = label;
+                if (label != null) record.Connection.KeyNote = null; // somebody has decided what this PC is
                 record.Connection.DisplayName = record.Name;
             }
 
@@ -422,7 +492,7 @@ internal sealed partial class Daemon
             else
             {
                 match = online.Where(r => r.Name.Equals(part, StringComparison.OrdinalIgnoreCase)).ToList();
-                if (match.Count == 0) match = online.Where(r => r.Machine.Equals(part, StringComparison.OrdinalIgnoreCase) || r.Address == part).ToList();
+                if (match.Count == 0 && !_targets.Values.Any(r => !r.Online && r.Name.Equals(part, StringComparison.OrdinalIgnoreCase))) match = online.Where(r => r.Machine.Equals(part, StringComparison.OrdinalIgnoreCase) || r.Address == part).ToList();
             }
 
             if (match.Count == 0)
@@ -669,10 +739,26 @@ internal sealed partial class Daemon
 
                 if (notice.Length > 0) await Err(notice); // which PC it went to: on stderr, so that output saved to a file (history --as-steps) stays clean
 
+                foreach (var t in targets.Where(t => t.KeyNote != null && !t.KeyNoteSaid))
+                {
+                    t.KeyNoteSaid = true;
+                    await Err(L(t.KeyNote!.Value.en, t.KeyNote.Value.ko));
+                }
+
                 if (targets.Count == 1)
                 {
                     var sink = new RunSink(Out, Err, no => emit(new PipeMsg { Ev = "started", Code = no }), path => emit(new PipeMsg { Ev = "saved", Text = path }));
                     var code = await RunOneAsync(targets[0], req, sink, ct);
+                    if (code == 0 && req.Tool == "end" && (req.Args ?? []).Any(x => x.TrimStart('-').StartsWith("remove-exe", StringComparison.OrdinalIgnoreCase)))
+                    {
+                        // Its key was deleted with the exe: the next one it comes with is expected.
+                        lock (_targets)
+                        {
+                            _knownKeys.Remove(targets[0].RecordKey);
+                            SaveKnownKeys();
+                        }
+                    }
+
                     if (code == 0 && req.Tool == "reboot")
                     {
                         var ra = ArgParser.Parse(req.Args ?? [], "wait", "force");
@@ -744,7 +830,8 @@ internal sealed partial class Daemon
         var pausedNote = paused.Count == 0 ? "" : (ko
             ? $"paused: {string.Join(", ", paused)}의 사용자가 원격 명령을 잠시 멈췄습니다. 그 PC에서 다시 풀 때까지 명령은 거절됩니다 (종료 코드 5).\n"
             : $"paused: the person at {string.Join(", ", paused)} has paused remote commands there. They are refused (exit 5) until that person resumes.\n");
-        return t.ToString() + pausedNote + also + UpdateNotes(ko);
+        var keys = string.Concat(records.Where(r => r.Online && r.Connection!.KeyNote != null).Select(r => (ko ? r.Connection!.KeyNote!.Value.ko : r.Connection!.KeyNote!.Value.en) + "\n"));
+        return t.ToString() + keys + pausedNote + also + UpdateNotes(ko);
     }
 
     /// <summary>One line per thing that can be updated: this PC from a newer release, a connected PC from this PC.</summary>

@@ -17,7 +17,7 @@ internal static partial class InspectTools
     [
         new("stacks", "Processes", "Call stacks of a live process, identical stacks grouped (where is it stuck / busy)",
             """
-            stacks <pid|name> [--tid N] [--frames 14] [--top 12] [--native] [--symbols DIR-ON-THE-DEVELOPER-PC]
+            stacks <pid|name> [--tid N] [--frames 14] [--top 12] [--native] [--symbols DIR-ON-THE-DEVELOPER-PC] [--ms-symbols]
             stacks <pid|name> --sample 10s [--tid N] [--top 15] [--native]
               --sample: where its processor time goes, by function, from many looks at the threads that run: the
               function itself (SELF) and with what it called (WITHIN), the program's own functions behind a hot
@@ -32,6 +32,11 @@ internal static partial class InspectTools
               your build output, where the PDBs are. The frames of the app's own modules then come back with the
               function's name and its source file and line, looked up on the developer PC: nothing is pushed.
               Only for a file that is the very build the target runs; the last line says which modules were named.
+              --ms-symbols: the frames inside Windows' own files with the names from Microsoft's PDBs, instead of the
+              nearest export. The developer PC fetches them from msdl.microsoft.com, which so learns the file name and build
+              of those Windows files (ntdll.pdb and an id) and this PC's address, and nothing about your program. They are kept
+              in %LOCALAPPDATA%\agentprobe\symbols (1 to 100 MB each: the first time takes a while; delete the folder at any
+              time). Only files of the stacks that are printed: --top and --tid keep it small. The target needs no internet.
               Who waits for whom ("> waits for ..." under a stack, "! DEADLOCK" at the top when threads wait for each
               other): Windows' wait chains (critical sections, mutexes, SendMessage to another thread's window,
               ALPC/RPC, a thread or process to end; also into other processes) and, in a .NET process, the .NET
@@ -62,12 +67,16 @@ internal static partial class InspectTools
 
     private static Task<int> StacksAsync(ToolContext ctx, string[] args)
     {
-        var a = ArgParser.Parse(args, "native", "rva");
+        var a = ArgParser.Parse(args, "native", "rva", "pdbs");
 
         // --rva (sent by a developer PC that has PDBs): frames in the app's own modules are given as module+offset,
         // without a guess from the export table, and each such module is described at the end, so that the
         // developer PC can name them from the build they came from.
         var ownModules = a.Flag("rva") ? new HashSet<string>(StringComparer.OrdinalIgnoreCase) : null;
+
+        // --pdbs (sent with --ms-symbols): a frame in a file of Windows keeps its text and is followed by its offset, and
+        // each such file is described at the end with the name and id of its PDB.
+        var windowsModules = a.Flag("pdbs") ? new HashSet<string>(StringComparer.OrdinalIgnoreCase) : null;
         if (a.Positionals.Count == 0) return Task.FromResult(ctx.Fail("stacks: which process? pid or name."));
         var matches = ProcessTools.Find(ProcessSnapshot.Take(true), a.Positionals[0]);
         if (matches.Count == 0) return Task.FromResult(ctx.Fail($"stacks: no process matches '{a.Positionals[0]}'."));
@@ -85,7 +94,7 @@ internal static partial class InspectTools
 
             if (a.GetDuration("sample") is { } sample)
             {
-                if (ownModules != null) return Task.FromResult(ctx.Fail("stacks: --sample does not take --symbols."));
+                if (ownModules != null || windowsModules != null) return Task.FromResult(ctx.Fail("stacks: --sample does not take --symbols or --ms-symbols."));
                 return Task.FromResult(Sample(ctx, p, process, sample, a.Has("tid") ? a.GetInt("tid", 0) : 0, Math.Clamp(a.GetInt("top", 15), 3, 60), a.Flag("native"), wow));
             }
 
@@ -136,7 +145,7 @@ internal static partial class InspectTools
                         foreach (var t in threads)
                         {
                             var candidates = new List<(ulong value, int frame)>();
-                            var frames = WalkThread(process, t.Tid, modules, maxFrames, functionTable, moduleBase, ref hasPdb, managed?.Modules, wow ? null : candidates, ownModules, wow);
+                            var frames = WalkThread(process, t.Tid, modules, maxFrames, functionTable, moduleBase, ref hasPdb, managed?.Modules, wow ? null : candidates, ownModules, wow, windowsModules);
                             if (frames != null) stacks.Add((t, frames));
 
                             // Windows' wait chain says nothing about critical sections on some builds (26100: Windows 11
@@ -165,7 +174,7 @@ internal static partial class InspectTools
             var rows = stacks.Select(s =>
             {
                 var cut = s.frames.Count >= maxFrames;
-                var frames = Fold(s.frames, ownModules);
+                var frames = Fold(s.frames, windowsModules == null ? ownModules : [.. ownModules ?? [], .. windowsModules]);
                 var handover = frames.Count > 0 && (frames[^1] == NetMarker || frames[^1].StartsWith("[managed/JIT", StringComparison.Ordinal));
                 if (managed != null && managed.Frames.TryGetValue(s.thread.Tid, out var net))
                 {
@@ -247,12 +256,38 @@ internal static partial class InspectTools
                     // then the developer PC cannot tell which build it is, and leaves its frames as offsets
                 }
             }
+
+            foreach (var path in windowsModules ?? [])
+                if (PdbOf(path) is { } pdb) ctx.Out.WriteLine($"#pdb|{Path.GetFileNameWithoutExtension(path)}|{Path.GetFileName(path)}|{pdb.name}|{pdb.id}|{pdb.size:X}");
+            if (windowsModules != null) ctx.Out.WriteLine("#pdbs"); // an older agentprobe does not know the option and says nothing
             return Task.FromResult(0);
         }
         finally
         {
             Win32.CloseHandle(process);
         }
+    }
+
+    /// <summary>The PDB of a file of Microsoft's: its name, its GUID and age as a symbol server wants them, and the image's size.</summary>
+    private static (string name, string id, uint size)? PdbOf(string path)
+    {
+        try
+        {
+            if (System.Diagnostics.FileVersionInfo.GetVersionInfo(path).CompanyName?.Contains("Microsoft", StringComparison.OrdinalIgnoreCase) != true) return null;
+            using var pe = new System.Reflection.PortableExecutable.PEReader(new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete));
+            foreach (var entry in pe.ReadDebugDirectory())
+            {
+                if (entry.Type != System.Reflection.PortableExecutable.DebugDirectoryEntryType.CodeView) continue;
+                var cv = pe.ReadCodeViewDebugDirectoryData(entry);
+                return (Path.GetFileName(cv.Path), cv.Guid.ToString("N").ToUpperInvariant() + cv.Age.ToString("X"), (uint)pe.PEHeaders.PEHeader!.SizeOfImage);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or BadImageFormatException)
+        {
+            // then its frames keep the names they have
+        }
+
+        return null;
     }
 
     /// <summary>
@@ -405,7 +440,7 @@ internal static partial class InspectTools
     [return: MarshalAs(UnmanagedType.Bool)]
     private static unsafe partial bool Wow64GetThreadContext(nint thread, byte* context);
 
-    private static unsafe List<string>? WalkThread(nint process, int tid, List<(nint baseAddr, uint size, string path)> modules, int maxFrames, nint functionTable, nint moduleBase, ref bool hasPdb, HashSet<string>? managedModules = null, List<(ulong value, int frame)>? registers = null, HashSet<string>? ownModules = null, bool wow = false)
+    private static unsafe List<string>? WalkThread(nint process, int tid, List<(nint baseAddr, uint size, string path)> modules, int maxFrames, nint functionTable, nint moduleBase, ref bool hasPdb, HashSet<string>? managedModules = null, List<(ulong value, int frame)>? registers = null, HashSet<string>? ownModules = null, bool wow = false, HashSet<string>? windowsModules = null)
     {
         var thread = OpenThread(0x0002 | 0x0008 | 0x0040, 0, (uint)tid); // SUSPEND_RESUME | GET_CONTEXT | QUERY_INFORMATION
         if (thread == 0) return null;
@@ -476,6 +511,13 @@ internal static partial class InspectTools
                     continue;
                 }
 
+                var at0 = "";
+                if (windowsModules != null && module.path.StartsWith(WindowsFolder, StringComparison.OrdinalIgnoreCase))
+                {
+                    windowsModules.Add(module.path);
+                    at0 = $"\t#{name}|{offset:X}";
+                }
+
                 new Span<byte>(symbol, 88 + 512).Clear();
                 *(uint*)symbol = 88;
                 *(uint*)(symbol + 80) = 255;
@@ -485,23 +527,23 @@ internal static partial class InspectTools
                     if (HasRealSymbols(process, (ulong)module.baseAddr))
                     {
                         hasPdb = true;
-                        frames.Add($"{name}!{fn}+0x{displacement:X}");
+                        frames.Add($"{name}!{fn}+0x{displacement:X}{at0}");
                     }
                     else if (displacement <= 0x100)
                     {
                         // Without a PDB only exported names are known. Close to the export it is that function.
-                        frames.Add($"{name}!{fn}+0x{displacement:X}");
+                        frames.Add($"{name}!{fn}+0x{displacement:X}{at0}");
                     }
                     else
                     {
                         // Far past the nearest export: most likely an internal function. Give the exact offset
                         // (resolvable with the module's PDB) and only hint at the neighbourhood.
-                        frames.Add($"{name}+0x{offset:X}  (internal; nearest export below: {fn})");
+                        frames.Add($"{name}+0x{offset:X}  (internal; nearest export below: {fn}){at0}");
                     }
                 }
                 else
                 {
-                    frames.Add($"{name}+0x{offset:X}");
+                    frames.Add($"{name}+0x{offset:X}{at0}");
                 }
             }
 

@@ -157,6 +157,9 @@ internal static class WaitTool
                                        that window says
               --no-window <title>      no such window (dialog closed)
               --port <n>               something is listening on TCP port n on the target (any address, IPv4 or IPv6)
+              --http <url>             the address answers with 2xx or 3xx (asked from the target, 5s at most each time)
+              --status <code>          with --http: ...with exactly this status
+              --says <regex>           with --http: ...and its text matches: --http localhost:8080/health --says Healthy
               --file <path>            the file exists
               --file <path> --grep RE  ...and a line matches the pattern
               --job <id>               a background job finished
@@ -176,6 +179,7 @@ internal static class WaitTool
             expect [--timeout 5s] <condition> [more conditions: all must hold]
               An assertion with the conditions of `wait` (see `help wait`): --ui <name> [--has <regex>],
               --no-ui <name>, --window <title>, --no-window <title>, --start <name>, --exit <name>, --port <n>,
+              --http <url> [--status <code>] [--says <regex>],
               --file <path> [--grep RE], --job <id>, --idle <name>. Each has 5 seconds to come true (--timeout).
               Exit 0 and "ok: ..." when they hold. Exit 1 and what is the case instead when they do not:
                   expect --ui "#status" --has Saved
@@ -362,6 +366,31 @@ internal static class WaitTool
 
         if (a.Get("no-window") is { } nowin) checks.Add(($"window \"{nowin}\" to close", () => !UiTools.EnumerateWindows().Any(w => w.Visible && (w.Minimized || !UiTools.Cloaked(w.Hwnd)) && w.Title.Contains(nowin, StringComparison.OrdinalIgnoreCase))));
         if (a.Get("port") is { } portText && int.TryParse(portText, out var port)) checks.Add(($"port {port}", () => NetTools.IsListening(port)));
+        if ((a.Has("status") || a.Has("says")) && !a.Has("http")) return ctx.Fail($"{tool}: --status and --says go with --http <url>.");
+        if (a.Get("http") is { } address)
+        {
+            if (HttpTools.Address(address) is not { } uri) return ctx.Fail($"{tool}: '{address}' is not an http or https address.");
+            int? status = a.Has("status") ? a.GetInt("status", 200) : null;
+            System.Text.RegularExpressions.Regex? says = null;
+            try
+            {
+                if (a.Get("says") is { } pattern) says = new System.Text.RegularExpressions.Regex(pattern, System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+            }
+            catch (ArgumentException ex)
+            {
+                return ctx.Fail($"{tool}: bad --says pattern: " + ex.Message);
+            }
+
+            var name = $"{uri} to answer{(status != null ? $" {status}" : "")}{(says != null ? $" with /{a.Get("says")}/" : "")}";
+            var instead = "";
+            notes[name] = () => instead;
+            checks.Add((name, () =>
+            {
+                (var met, instead) = HttpTools.Check(uri, status, says, ctx.Ct);
+                return met;
+            }));
+        }
+
         if (a.Get("job") is { } jobId)
         {
             if (ctx.Runtime.Jobs.Find(jobId) == null) return ctx.Fail($"{tool}: there is no job '{jobId}' (see `jobs`).");

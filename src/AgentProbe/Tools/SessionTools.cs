@@ -356,9 +356,11 @@ internal static class SessionTools
         if (ctx.Runtime.RequestEnd == null) return Task.FromResult(ctx.Fail("end: not available here."));
         var remove = a.Flag("remove-exe");
         ctx.Runtime.Audit.Write("session ended by the developer PC" + (remove ? " (removing the exe)" : ""));
-        var undo = ctx.Runtime.PendingUndo();
+        var undo = ctx.Runtime.PutBackNow() ?? ctx.Runtime.PendingUndo();
+        var failed = undo.Where(u => u.StartsWith("NOT ", StringComparison.Ordinal)).Select(u => u[4..]).ToList();
+        undo = undo.Except(failed.Select(f => "NOT " + f)).ToList();
         ctx.Out.WriteLine("session ended: jobs stopped, workspace removed" + (remove ? ", exe deleted" : "") +
-                          (undo.Count > 0 ? "; put back: " + string.Join(", ", undo) : "") + $". Activity log kept on the target: {ctx.Runtime.Audit.FilePath}");
+                          (undo.Count > 0 ? "; put back: " + string.Join(", ", undo) : "") + (failed.Count > 0 ? "; could NOT be put back: " + string.Join(", ", failed) : "") + $". Activity log kept on the target: {ctx.Runtime.Audit.FilePath}");
 
         // What the session cannot take back: firewall rules Windows made for programs that ran from the workspace.
         if (ctx.Runtime.HasWorkDir && FirewallTools.Leftovers(ctx.Runtime, ctx.Runtime.WorkDir) is { Count: > 0 } rules)

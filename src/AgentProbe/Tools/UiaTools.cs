@@ -85,7 +85,7 @@ internal static unsafe partial class UiaTools
               control it needs that is scrolled out of sight (in a list, a drop-down) is scrolled into view first,
               by the control or its list item where they offer that, else by paging its list (put back when that
               does not find it), and the answer says so.
-            """, UiAsync) { Quiet = true },
+            """, UiAsync) { Quiet = true, Flags = UiFlags },
     ];
 
     private static readonly Guid ClsidAutomation = new("FF48DBA4-60EF-4201-AA87-54103EEF594E");
@@ -574,9 +574,11 @@ internal static unsafe partial class UiaTools
         return names.Count == 0 ? "" : $" It has: {string.Join(", ", names.Take(10).Select(n => $"\"{n}\""))}{(names.Count > 10 ? $" and {names.Count - 10} more" : "")}.";
     }
 
+    private static string[] UiFlags => ["all", "class", "mouse", "pos", "items", "diff", "no-watch"];
+
     private static Task<int> UiAsync(ToolContext ctx, string[] args)
     {
-        var a = ArgParser.Parse(args, "all", "class", "mouse", "pos", "items", "diff", "no-watch");
+        var a = ArgParser.Parse(args, UiFlags);
         var verb = a.Positionals.Count > 0 ? a.Positionals[0].ToLowerInvariant() : "";
         var isAction = verb is "click" or "rclick" or "dblclick" or "tap" or "dtap" or "set" or "get";
         var withClass = a.Flag("class") || verb == "get" || a.Has("at");

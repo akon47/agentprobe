@@ -196,12 +196,14 @@ internal static class HangTools
               The dump is a small one (stacks, modules, no heap) in the session workspace on the target; --full has all
               memory, --no-dump takes none. `pull` brings it here; it goes with the workspace at `end`.
               A hang caught is also said in the answer of your next command.
-            """, HangsAsync) { Quiet = true, LoudWhen = args => args.FirstOrDefault() is "on" or "off" },
+            """, HangsAsync) { Quiet = true, LoudVerbs = ["on", "off"], Flags = HangsFlags },
     ];
+
+    private static string[] HangsFlags => ["no-dump", "full"];
 
     private static Task<int> HangsAsync(ToolContext ctx, string[] args)
     {
-        var a = ArgParser.Parse(args, "no-dump", "full");
+        var a = ArgParser.Parse(args, HangsFlags);
         var watch = ctx.Runtime.HangWatch;
         switch (a.Positionals.FirstOrDefault()?.ToLowerInvariant())
         {

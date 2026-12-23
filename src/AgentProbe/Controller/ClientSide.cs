@@ -19,7 +19,13 @@ internal static class ClientSide
     {
         if (tool.Name == "report") return await ReportAsync(target, outPath);
         if (tool.Name == "expect" && args.Contains("--looks-like")) return await LooksLikeAsync(target, args);
-        if (tool.Name == "stacks" && SymbolFolders(args, out var rest) is { Count: > 0 } folders) return await SymbolizeAsync(target, rest, folders);
+        if (tool.Name == "stacks")
+        {
+            var folders = SymbolFolders(args, out var rest);
+            var microsoft = rest.Contains("--ms-symbols");
+            if (folders.Count > 0 || microsoft) return await SymbolizeAsync(target, rest.Where(x => x != "--ms-symbols").ToArray(), folders, microsoft);
+        }
+
         return null;
     }
 
@@ -179,16 +185,54 @@ internal static class ClientSide
         return folders.Select(Path.GetFullPath).ToList();
     }
 
+    /// <summary>Names the frames inside Windows' own files from Microsoft's PDBs (`--ms-symbols`); returns the line that says how that went.</summary>
+    private static async Task<string> NameWindowsAsync(List<string> lines, LocalSymbols symbols)
+    {
+        var known = lines.RemoveAll(l => l.TrimEnd() == "#pdbs") > 0;
+        if (!known) return "ms-symbols: the agentprobe on the target is older and does not say which build its Windows files are (`update` brings it to this one)\n";
+        var files = lines.Where(l => l.StartsWith("#pdb|", StringComparison.Ordinal)).Select(l => l.TrimEnd().Split('|')).Where(p => p.Length == 6).ToList();
+        lines.RemoveAll(l => l.StartsWith("#pdb|", StringComparison.Ordinal));
+
+        // Only what is printed: the PDBs of everything a big program has loaded are most of a gigabyte.
+        var printed = lines.Select(l => l.IndexOf("\t#", StringComparison.Ordinal) is >= 0 and var i ? l[(i + 2)..].Split('|')[0] : null).OfType<string>().ToHashSet(StringComparer.OrdinalIgnoreCase);
+        files.RemoveAll(f => !printed.Contains(f[1]));
+        var got = await MsSymbols.GetAsync(files.Where(f => MsSymbols.Sane(f[3], f[4])).Select(f => (f[3], f[4])));
+        var named = new List<string>();
+        var not = new List<string>();
+        foreach (var f in files)
+        {
+            var (path, problem, _) = got.GetValueOrDefault((f[3], f[4]), (null, "its PDB has an unusual name", 0));
+            if (path != null) problem = uint.TryParse(f[5], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var size) ? symbols.LoadPdb("\t" + f[1], path, size) : "its size is not known";
+            if (problem == null) named.Add(f[2]);
+            else not.Add($"{f[2]} ({problem})");
+        }
+
+        for (var i = 0; i < lines.Count; i++)
+        {
+            var mark = lines[i].IndexOf("\t#", StringComparison.Ordinal);
+            if (mark < 0) continue;
+            var parts = lines[i][(mark + 2)..].TrimEnd().Split('|');
+            var before = lines[i][..mark];
+            lines[i] = before;
+            if (parts.Length == 2 && ulong.TryParse(parts[1], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var offset) && symbols.Resolve("\t" + parts[0], offset) is { } name)
+                lines[i] = before[..(before.Length - before.TrimStart().Length)] + parts[0] + "!" + name;
+        }
+
+        if (named.Count > 0 && lines.Count > 0) lines[0] = lines[0].Replace("No PDBs found: names come from export tables only, so internal functions show as module+offset.", "Names of Windows' functions come from Microsoft's PDBs.", StringComparison.Ordinal);
+        var fetched = got.Values.Sum(g => g.fetched);
+        return $"ms-symbols: {(named.Count > 0 ? $"named from Microsoft's PDBs: {string.Join(", ", named)}" : "nothing was named")}{(fetched > 0 ? $" ({Util.Format.Bytes(fetched)} fetched, kept for the next time)" : "")}{(not.Count > 0 ? $"; not: {string.Join(", ", not)}" : "")}\n";
+    }
+
     /// <summary>
     /// `stacks` with names from the PDBs on this PC: the target sends the frames of the app's own modules as
     /// module+offset and says which build each module is; a file of exactly that build under the given folders
     /// names them, with source file and line. Other modules stay as they were, and the answer says which and why.
     /// </summary>
-    private static async Task<(int code, string text)> SymbolizeAsync(string? target, string[] args, List<string> folders)
+    private static async Task<(int code, string text)> SymbolizeAsync(string? target, string[] args, List<string> folders, bool microsoft)
     {
         var missing = folders.Where(f => !Directory.Exists(f)).ToList();
         if (missing.Count > 0) return (2, $"stacks --symbols: {string.Join(", ", missing)} is not a folder on this PC (it is the developer PC's build output, where the PDBs are).\n");
-        var (code, text) = await RemoteAsync(target, "stacks", [.. args, "--rva"], Environment.CurrentDirectory);
+        var (code, text) = await RemoteAsync(target, "stacks", [.. args, .. folders.Count > 0 ? ["--rva"] : Array.Empty<string>(), .. microsoft ? ["--pdbs"] : Array.Empty<string>()], Environment.CurrentDirectory);
         if (code != 0) return (code, text);
 
         var lines = text.Split('\n').ToList();
@@ -196,6 +240,7 @@ internal static class ClientSide
         lines.RemoveAll(l => l.StartsWith("#module|", StringComparison.Ordinal));
         using var symbols = new LocalSymbols();
         var notes = new List<string>();
+        var windows = microsoft ? await NameWindowsAsync(lines, symbols) : "";
         foreach (var m in modules)
         {
             var (name, file) = (m[1], m[2]);
@@ -221,7 +266,8 @@ internal static class ClientSide
             if (symbols.Resolve(hit.Groups[2].Value, offset) is { } named) lines[i] = $"{hit.Groups[1].Value}{hit.Groups[2].Value}!{named}";
         }
 
-        var result = string.Join('\n', lines).TrimEnd() + "\n";
+        var result = string.Join('\n', lines).TrimEnd() + "\n" + windows;
+        if (folders.Count == 0) return (0, result);
         result += modules.Count == 0
             ? "symbols: no thread was in a module of the app itself (outside the Windows folder), so there was nothing to name from this PC's PDBs\n"
             : "symbols: " + string.Join("; ", notes) + "\n";

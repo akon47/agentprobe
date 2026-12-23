@@ -55,12 +55,13 @@ This is the short guide. Topics to read when you need them are listed at the end
 | Is it frozen? Where is it stuck? | `windows` (NOT RESPONDING), `stacks <pid>` (what each thread waits for and who holds it; `! DEADLOCK`; .NET frames), then `dump <pid>` |
 | It hangs sometimes, when nobody looks? | `hangs on MyApp` (stacks and a dump, taken while it hangs), `hangs show 1` |
 | What happened just before it went wrong? | `blackbox on MyApp` (keeps the last 10 minutes; a crash or a hang saves them), `blackbox --at "14:32"`, `blackbox show 1` |
-| Does it make a sound? Does the picture stutter? | `audio MyApp --for 5s` (level, every break), `fps --window MyApp` (new pictures a second, every standstill) |
+| Does it make a sound? Does the picture stutter? | `audio MyApp --for 5s` (level, every break), `fps --window MyApp` (new pictures a second, every standstill), `fps --presents MyApp` (does the program itself draw evenly?) |
 | The person there can show how it happens | `learn on MyApp`, they do it, `learn off > steps.txt`, `run steps.txt --repeat 50` |
 | Somebody else has to look at it, or later | `bundle MyApp --logs <folder> --since 2h` (specs, crashes, logs, dumps, stacks, screens in one zip) |
 | It needs administrator rights | `elevate --why "..."` (the person there is asked; the session goes on elevated) |
 | Which files did that write? | `changes on "%LOCALAPPDATA%\MyApp"`, do it, `changes` |
-| Which function and line of MY code is that? | `stacks <pid> --symbols <your build output folder>` (names from the PDBs on this PC; nothing is pushed) |
+| Which function and line of MY code is that? | `stacks <pid> --symbols <your build output folder>` (names from the PDBs on this PC; nothing is pushed); inside Windows' own files: `--ms-symbols` |
+| .NET: starved thread pool, too much garbage collection, exceptions all the time? | `counters <name> --for 5s` (.NET Core 3 and later; what the process reports itself) |
 | Which function uses the processor? | `stacks <pid> --sample 10s` (share of each function; .NET and native, no administrator rights) |
 | Is it leaking memory / handles / GDI objects? | `watch start <name>` ... run scenario for 2+ minutes ... `watch`; `handles <pid> --names --interval 30s` (which file, key or object); `handles <pid> --gdi` (which GDI kind); `vmmap <pid> --interval 30s` |
 | Is a driver leaking kernel memory? | `mem --pool --interval 60s` (the tag that grows, and the driver file it is in) |
@@ -77,9 +78,11 @@ This is the short guide. Topics to read when you need them are listed at the end
 | Works as admin only? Settings not saved? | `proc <name>` (elevated, UAC virtualization), `trace start <name>` (ACCESS DENIED) |
 | Can this installed build write that log line? | `stat <exe or dll> --strings <regex>` |
 | Who holds this file open? "Already running"? | `locks <file>`, `locks --object Local\MyApp.SingleInstance` |
+| Does the service answer, and what does it say? | `http localhost:8080/health` (status, time, body, also of a 500; `--json`), `wait --http <url> --says Healthy` |
 | Can it reach the server? Who listens on the port? | `net check host:port`, `net --listen`, `net --name <app>`; `trace start <app>` (failed DNS lookups and connects) |
 | What does the app do when its server hangs, its device is unplugged, the disk is full, the line is slow, the file is in use, on a weak PC or a small screen? | `freeze`, `devices off`, `fill`, `limit`, `hold`, `firewall block`, `display set`: each is put back by itself (`guide conditions`) |
 | How long does it take to start? | `start --measure --exe <path>` (first window, ready for input, CPU settled) |
+| The test changes the app's settings? | `keep "%APPDATA%\MyApp" "HKCU\Software\MyApp"` first: put back at `end`, or with `keep --restore` |
 | What did the installer / update change? | `envsnap --save before` ... `envsnap --diff before` (`--dir`, `--reg`) |
 | What is in this window? Press a button, fill a field | `ui <window>` (controls as text with their state), `ui click <name>`, `ui set <name> <text>`, `ui get <name>`, `ui rclick` / `dblclick` |
 | Did that have the effect I expect? | it is in the action's own answer; later: `expect --ui <name> --has <regex>`, `wait --ui ...`, `ui <window> --diff` |
@@ -549,7 +552,10 @@ and knows nothing about dates; so does `read --since 07:40` (from that time of d
 back from the target's clock (a log written in UTC is then off by the time zone). `stacks` names internal functions
 as module+offset unless a PDB is present, and cannot walk managed/JIT frames. `stacks --symbols <folder>` names the app's own frames from the PDBs on the
 developer PC, and only from a file that is the very build the target runs (same link time stamp and size): for
-another build it names nothing and its last line says so. `trace` says so if events were dropped.
+another build it names nothing and its last line says so. Without a PDB a frame in a Windows file carries the nearest
+exported name, which can be another function than the real one: `stacks --ms-symbols` gives the real one, from Microsoft's
+PDB for exactly that build. This PC fetches it from msdl.microsoft.com (file name and build id of the Windows file are sent,
+nothing about the app; the first time takes a while). Where the internet is not to be used, do without it. `trace` says so if events were dropped.
 
 `dump --analyze` and `crashes --why` read a dump on the target: the exception and its thread are what Windows wrote
 into the dump; native frames are named from the files on that PC (exports, so internal functions are module+offset);
@@ -586,6 +592,16 @@ System.Threading.Lock; which lock a thread waits for is the one its stack refers
 when that is not one object the line says it could not tell. Reading the .NET side pauses the whole process for the
 time the answer gives (usually well under a second); `--native` does not.
 
+`fps` counts what the screen was given, `fps --presents` what the program handed to Windows through DXGI or Direct3D 9
+(not OpenGL, Vulkan or GDI): the first low and the second high means the pictures do not get to the screen (covered,
+minimized, more than the display's refresh rate). `counters` is what the process says about itself, once a second; the first
+second after it is asked often reads 0. `http` measures from the target, through its proxy settings, which is what the app sees only if
+the app uses them too.
+
+`keep` puts back exactly what it saw when it was given: also what the person at that PC changed in those folders since.
+Settings a program holds in memory come back when it writes them: close it before `keep --restore`. `end` stops this
+session's jobs first and says what could NOT be put back; the copy then stays on that PC, and its activity log says where.
+
 `handles --names` copies each handle into agentprobe for a moment to ask its name; a pipe or console with a read
 waiting on it would make that question wait too, so it is given up on after half a second and counted as not looked at.
 `handles --gdi` reads the GDI handle table Windows shares with the process; the table keeps only the low 16 bits of a
@@ -606,6 +622,9 @@ than run there. `list` shows when each PC connected.
 
 `-t <name>` picks one, `-t a,b` or `-t "LAB-*"` or `-t all` runs on many at once: identical results are printed once
 with the list of targets that produced them. `agentprobe name -t LAB-PC07 gpu-rig` gives a target a short name.
+A name stays with its PC. When it is away, `-t gpu-rig` says offline, and another PC that comes under that name is
+listed under one of its own with a note: ask the user which PC it is. If it is the same one (Windows was installed again), or takes its
+place, `agentprobe name -t <its name now> gpu-rig` gives it the name.
 `agentprobe list --all` also shows targets that went offline, with their last command. ADDRESS is the address
 the PC connects from; a PC with several network adapters is listed with its other addresses below the table, as it
 reports them now (a target sends them again when they change).

@@ -119,7 +119,11 @@ internal static class CommandLine
 internal static class McpServer
 {
     private static readonly SemaphoreSlim WriteLock = new(1, 1);
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, CancellationTokenSource> Calls = new(); // by the id of the request
     private static Stream _stdout = Stream.Null;
+
+    /// <summary>The versions of the protocol whose messages this server speaks (it uses only what they have in common), newest first.</summary>
+    private static readonly string[] Protocols = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
     public static async Task<int> RunAsync()
     {
@@ -140,10 +144,29 @@ internal static class McpServer
                 continue;
             }
 
-            // Calls may take minutes (a remote command): never block the read loop on them.
+            // Calls may take minutes (a remote command): never block the read loop on them. Which call is running is
+            // noted here, in the order the messages came, so that a cancel right behind its call finds it.
+            var root = doc.RootElement;
+            if (root.ValueKind == JsonValueKind.Object && root.TryGetProperty("method", out var what) && what.ValueKind == JsonValueKind.String && what.GetString() == "notifications/cancelled")
+            {
+                if (root.TryGetProperty("params", out var about) && about.ValueKind == JsonValueKind.Object && about.TryGetProperty("requestId", out var which) && Calls.TryGetValue(which.GetRawText(), out var running)) running.Cancel();
+                doc.Dispose();
+                continue;
+            }
+
+            CancellationTokenSource? cts = null;
+            var key = root.ValueKind == JsonValueKind.Object && root.TryGetProperty("id", out var callId) ? callId.GetRawText() : null;
+            if (key != null) Calls[key] = cts = new CancellationTokenSource();
             pending.Add(Task.Run(async () =>
             {
-                using (doc) await HandleAsync(doc.RootElement);
+                try
+                {
+                    using (doc) await HandleAsync(root, cts);
+                }
+                finally
+                {
+                    if (key != null) Calls.TryRemove(new KeyValuePair<string, CancellationTokenSource>(key, cts!));
+                }
             }));
             pending.RemoveAll(t => t.IsCompleted);
         }
@@ -153,12 +176,20 @@ internal static class McpServer
         return 0;
     }
 
-    private static async Task HandleAsync(JsonElement msg)
+    private static async Task HandleAsync(JsonElement msg, CancellationTokenSource? cts)
     {
+        if (msg.ValueKind != JsonValueKind.Object)
+        {
+            await ReplyAsync(null, w => Error(w, -32600, "Invalid Request: one JSON object per line"));
+            return;
+        }
+
         var hasId = msg.TryGetProperty("id", out var id);
         var method = msg.TryGetProperty("method", out var m) ? m.GetString() : null;
         if (method == null || !hasId) return; // a response or a notification: nothing to answer
         msg.TryGetProperty("params", out var p);
+        var cancelled = cts?.Token ?? CancellationToken.None;
+        Cli.CallCancelled.Value = cancelled;
         try
         {
             switch (method)
@@ -167,7 +198,7 @@ internal static class McpServer
                     var version = p.ValueKind == JsonValueKind.Object && p.TryGetProperty("protocolVersion", out var v) ? v.GetString() : null;
                     await ReplyAsync(id, w => Result(w, r =>
                     {
-                        r.WriteString("protocolVersion", version ?? "2025-06-18");
+                        r.WriteString("protocolVersion", version != null && Protocols.Contains(version) ? version : Protocols[0]); // one it does not know: the client decides
                         r.WriteStartObject("capabilities");
                         r.WriteStartObject("tools");
                         r.WriteEndObject();
@@ -192,6 +223,10 @@ internal static class McpServer
                     await ReplyAsync(id, w => Error(w, -32601, $"Method not found: {method}"));
                     break;
             }
+        }
+        catch (OperationCanceledException) when (cancelled.IsCancellationRequested)
+        {
+            // The client asked for this and expects no answer to the call.
         }
         catch (Exception ex)
         {
@@ -255,6 +290,13 @@ internal static class McpServer
         w.WriteStartArray("required");
         foreach (var r in required) w.WriteStringValue(r);
         w.WriteEndArray();
+        w.WriteEndObject();
+
+        // Hints for the client's own questions to its user: only `run` can change a PC.
+        w.WriteStartObject("annotations");
+        w.WriteBoolean("readOnlyHint", name != "run");
+        if (name == "run") w.WriteBoolean("destructiveHint", true);
+        w.WriteBoolean("openWorldHint", false);
         w.WriteEndObject();
         w.WriteEndObject();
     }

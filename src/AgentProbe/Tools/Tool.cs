@@ -1,5 +1,6 @@
 using System.Text;
 using AgentProbe.Target;
+using AgentProbe.Util;
 
 namespace AgentProbe.Tools;
 
@@ -10,13 +11,32 @@ internal sealed record Tool(string Name, string Group, string Summary, string Us
     public bool Quiet { get; init; }
 
     /// <summary>
+    /// The tool's options that take no value. The handler and everything that has to know what a call means (the
+    /// read-only policy, the activity log) read the arguments with this one list: when each had its own idea of
+    /// what is an option's value, `ui --window X click Y` was a look for one and a click for the other.
+    /// </summary>
+    public string[] Flags { get; init; } = [];
+
+    /// <summary>The arguments as the tool itself reads them.</summary>
+    public ArgParser Parse(string[] args) => ArgParser.Parse(args, Flags);
+
+    /// <summary>The first word that is neither an option nor an option's value (`on` in `devices --for 10s on`), in lower case; "" when there is none.</summary>
+    public string Verb(string[] args) => Parse(args).Positionals.FirstOrDefault()?.ToLowerInvariant() ?? "";
+
+    /// <summary>For a quiet tool with subcommands: the ones that change something, which are logged and counted like any other command.</summary>
+    public string[] LoudVerbs { get; init; } = [];
+
+    /// <summary>
     /// For a quiet tool that has one form which does change the PC (<c>deps --run</c> starts a program): true
     /// for the arguments of that form, which is then logged and counted like any other command.
     /// </summary>
     public Func<string[], bool>? LoudWhen { get; init; }
 
     /// <summary>May this call stay out of the activity log's command lines?</summary>
-    public bool IsQuiet(string[] args) => Quiet && LoudWhen?.Invoke(args) != true;
+    public bool IsQuiet(string[] args) => Quiet && !IsLoudForm(args);
+
+    /// <summary>Is this the form of a quiet tool that changes the PC?</summary>
+    public bool IsLoudForm(string[] args) => LoudWhen?.Invoke(args) == true || (LoudVerbs.Length > 0 && LoudVerbs.Contains(Verb(args)));
 }
 
 /// <summary>Everything a tool needs: where to write, when to stop, and the per-run state of this target.</summary>
@@ -49,11 +69,14 @@ internal static class ToolRegistry
         .. ControlTools.Tools,
         .. ClipTools.Tools,
         .. FileTools.Tools,
+        .. KeepTools.Tools,
         .. ProcessTools.Tools,
+        .. CounterTools.Tools,
         .. SystemTools.Tools,
         .. DeviceTools.Tools,
         .. SensorTools.Tools,
         .. NetTools.Tools,
+        .. HttpTools.Tools,
         .. FirewallTools.Tools,
         .. EventTools.Tools,
         .. SessionNotes.Tools,
