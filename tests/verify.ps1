@@ -2413,7 +2413,7 @@ Write-Output 'script-done'
 
                 # The folder a job starts in is part of the answer, and a job can be given environment variables.
                 $r = AP -t verify start --name cwdjob --exe $gui
-                Check 'start --exe names the folder the program started in (its own, by default)' ($r.Out -match "job \d+ started \(pid \d+\): winver\.exe\s+cwd=$([regex]::Escape("$env:WINDIR\System32"))\s*$") $r.Out
+                Check 'start --exe names the folder the program started in (its own, by default)' ($r.Out -match "(?m)^job \d+ started \(pid \d+\): winver\.exe\s+cwd=$([regex]::Escape("$env:WINDIR\System32"))\s*$") $r.Out
                 [void](AP -t verify kill cwdjob)
                 $r = AP -t verify start --name envjob --cwd $work --env AP_VERIFY_ONE=first --env 'AP_VERIFY_TWO=two words' 'Write-Output "$env:AP_VERIFY_ONE/$env:AP_VERIFY_TWO/$((Get-Location).Path)"; Start-Sleep 20'
                 Start-Sleep 3
