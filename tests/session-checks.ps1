@@ -128,6 +128,9 @@ while ($true) {
         Wait-Until { (AP -t gpu-rig history --last 1).Out -match 'running\s+pull ' -or $pull.HasExited } 30
         $early = -not $pull.HasExited; Stop-Process -Id $pull.Id -Force -ErrorAction SilentlyContinue
         Wait-Until { (AP -t gpu-rig history --last 3).Out -match '(?m)exit 130\s+pull ' } 15
+        # The target writes its exit 130 when the cancel reaches it; this PC removes its partial file a moment after it
+        # sent that (the file is closed first). Seen once in six runs: the file was still there 70 ms after the record.
+        Wait-Until { @(Get-ChildItem $got -Recurse -File).Count -eq 0 } 10
         $h = (AP -t gpu-rig history --last 3).Out
         Check 'a pull whose command was ended stops on the target too (exit 130), and leaves no part of the file here' ($early -and $h -match '(?m)exit 130\s+pull ' -and @(Get-ChildItem $got -Recurse -File).Count -eq 0) "ended in time: $early`n$h`n$((Get-ChildItem $got -Recurse).Name)"
         Remove-Item $big -Force
