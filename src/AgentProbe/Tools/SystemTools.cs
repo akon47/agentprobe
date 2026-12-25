@@ -704,6 +704,21 @@ internal static partial class SystemTools
                 o.WriteLine($"process  {p.Name}({p.Pid}) up {(p.StartTimeUtc is { } s ? Format.Duration(DateTime.UtcNow - s) : "?")}  private {Format.Bytes(p.PrivateBytes)} (peak {Format.Bytes(p.PeakPrivateBytes)})  handles {p.Handles}  gdi {gui.Item1}  user {gui.Item2}  threads {p.Threads}");
             }
 
+            // What is in the app's process that is not the app's: said once per set, with the processes that have it.
+            foreach (var set in matches.OrderByDescending(p => p.PrivateBytes).Take(5)
+                         .Select(p => (p.Pid, From: ProcessTools.ModulesFromElsewhere(p.Pid)))
+                         .Where(x => x.From.Count > 0)
+                         .GroupBy(x => string.Join('|', x.From.SelectMany(f => f.Names.Select(n => f.Folder + '\\' + n))), StringComparer.OrdinalIgnoreCase))
+            {
+                var from = set.First().From;
+                var count = from.Sum(f => f.Names.Count);
+                var shown = from.Take(3).Select(f => $"{f.Folder}: {string.Join(", ", f.Names.Take(4))}{(f.Names.Count > 4 ? $" +{f.Names.Count - 4} more" : "")}").ToList();
+                var first = set.First().Pid;
+                o.WriteLine($"foreign  {count} DLL{(count == 1 ? "" : "s")} in {string.Join(", ", set.Select(x => x.Pid))} from outside its folder, Windows and .NET: {string.Join("; ", shown)}" +
+                            (from.Count > 3 ? $"; and {from.Count - 3} more folder{(from.Count == 4 ? "" : "s")}" : "") +
+                            $" (another product's, or a plug-in of the app: `modules {first}`; against a copy that works: `modules {first} --diff <its pid>`)");
+            }
+
             if (matches.Count > 0 && AppWindows(o, matches) is { } waiting) findings.Insert(0, waiting);
         }
 

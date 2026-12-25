@@ -73,9 +73,11 @@ This is the short guide. Topics to read when you need them are listed at the end
 | Did the PC itself crash, reset or lose power ("a blue screen sometimes")? | `crashes --system`, `boots`, `events --around unexpected --all-logs` (see `guide system`) |
 | Which driver, which device? Is the card there, at what PCIe link? Too hot? | `drivers`, `devices --grep <VEN_xxxx\|name> --long`, `devices --pcie` (which slot or root port each card is on), `sensors`; what WAS plugged in: `devices --history --grep <name>` |
 | What does the app log? | `read <file> --new` / `--grep` / `--between 12:02 12:05`, `follow <file> --grep ERROR` (new lines come with your next answers), `dbg` (OutputDebugString), `logs <job>` |
-| Which DLL version did it load, from where? | `modules <pid> --grep <name>` |
+| Which DLL version did it load, from where? What did another product put into it? | `modules <pid> --grep <name>`; `triage <app>` (its `foreign` line: DLLs from outside the app's folder, Windows and .NET) |
+| It breaks in one process and not in another (the person's copy and mine, before and after)? | `modules <pid> --diff <other pid>` (the DLLs only one has, and those that are another file in each) |
 | Which server, path or setting is it really using? | `proc <pid> --env --grep <name>`, `vmmap <pid> --strings 'https?://\S+'`, `net --name <app>` (with host names) |
 | Works as admin only? Settings not saved? | `proc <name>` (elevated, UAC virtualization), `trace start <name>` (ACCESS DENIED) |
+| It breaks for the person, not in the copy I started? | `list` says `admin`? Then what you start is elevated, and other products' overlays and hooks stay out of it: `start --unelevated --exe <path>` starts it their way |
 | Can this installed build write that log line? | `stat <exe or dll> --strings <regex>` |
 | Who holds this file open? "Already running"? | `locks <file>`, `locks --object Local\MyApp.SingleInstance` |
 | Does the service answer, and what does it say? | `http localhost:8080/health` (status, time, body, also of a 500; `--json`), `wait --http <url> --says Healthy` |
@@ -289,6 +291,7 @@ agentprobe start --name build 'msbuild App.sln'                      # backgroun
 agentprobe start --name app --exe 'C:\App\MyApp.exe' --verbose -x 1  # what follows the path goes to the APP
 agentprobe start --env COREHOST_TRACE=1 --cwd 'C:\Temp' --exe 'C:\App\MyApp.exe'   # options go BEFORE --exe
 agentprobe start --lnk 'C:\Users\Public\Desktop\My App.lnk'         # as the person at the PC starts it
+agentprobe start --unelevated --exe 'C:\App\MyApp.exe'                # with their rights, from an elevated agentprobe
 agentprobe wait --idle MyApp --below 25                              # "finished starting" for an app that never idles
 ```
 
@@ -311,6 +314,15 @@ agentprobe wait --idle MyApp --below 25                              # "finished
   (crash codes and .NET host errors are named), and `kill <job>` / `wait --job <job>` act on the app. The answer
   gives the folder it started in (`cwd=`, by default the exe's own folder, as a double-click does): an app can
   start from one folder and fail from another. An app that is gone within moments is reported with its exit code.
+- An agentprobe that runs as administrator on the target (`list` says `admin`) starts programs as administrator
+  too, and that is not the environment the person runs them in. What other products put into every ordinary
+  process (a game overlay, the hook of a sound or input tool, some security software) cannot get into an elevated
+  one; drag and drop from Explorer does not reach it; it sees other mapped drives. A fault that needs one of
+  those shows in the person's copy and never in yours. `start --unelevated --exe <path>` (or `--lnk`) starts the
+  program with the rights of the desktop shell, as the Start menu does, and says which rights it got; what it
+  writes is not captured. To see what differs between two copies: `modules <pid> --diff <other pid>` lists the
+  DLLs only one of them has. `triage <app>` names the DLLs in the app's process that come from outside its own
+  folder, Windows and .NET (its `foreign` line): a lead, not a verdict, as a plug-in of the app looks the same.
 - A .NET app that shows no window, writes no log and leaves nothing in `crashes` or `events` failed in its host,
   before any of its own code ran: `deps <exe>` checks what the host needs (the app's DLL, `.runtimeconfig.json`,
   `.deps.json` and the files it lists, the runtime), and `deps <exe> --run` starts it once with the host's

@@ -49,7 +49,13 @@ internal static partial class ProcessTools
         new("modules", "Processes", "DLLs loaded in a process (spot the wrong version or an unexpected path)",
             """
             modules <pid|name> [--grep REGEX] [--all]
+            modules <pid|name> --diff <other pid|name> [--grep REGEX]
               Windows system DLLs are summarized unless --all or --grep is given. Shows version and full path.
+              --diff: what the two processes do not have in common: the DLLs only one of them has loaded, and
+              those of one name that are another file (another folder or version) in each. For "it breaks in
+              this process and not in that one": two copies of one program (the person's and the one under
+              test, an elevated and an ordinary one), or the same build before and after it went wrong. A DLL
+              from another product's folder in one of them only is the lead: an overlay, a hook, a plug-in.
             """, ModulesAsync) { Quiet = true },
         new("handles", "Processes", "Open handles of a process by type, and what they refer to (which kind is leaking, and which file/key/object)",
             """
@@ -573,7 +579,156 @@ internal static partial class ProcessTools
         var a = ArgParser.Parse(args, "all");
         var p = Single(ctx, "modules", [.. a.Positionals]);
         if (p == null) return Task.FromResult(2);
+        if (a.Has("diff"))
+        {
+            if (string.IsNullOrWhiteSpace(a.Get("diff"))) return Task.FromResult(ctx.Fail("modules: --diff needs the other process (a pid or a name)."));
+            var other = Single(ctx, "modules", [a.Get("diff")!]);
+            if (other == null) return Task.FromResult(2);
+            if (other.Pid == p.Pid)
+                return Task.FromResult(ctx.Fail($"modules: --diff names the same process ({p.Name}, pid {p.Pid}). Give the other one by its pid (`ps {Path.GetFileNameWithoutExtension(p.Name)}` lists them)."));
+            return Task.FromResult(WriteModuleDiff(ctx, p, other, a.Get("grep")));
+        }
+
         return Task.FromResult(WriteModules(ctx, p.Pid, a.Get("grep"), a.Flag("all")));
+    }
+
+    /// <summary>The DLLs of a process by full path, or null when it cannot be read (it has ended, or is protected).</summary>
+    private static List<string>? ModulePaths(int pid)
+    {
+        var h = ProcessDetails.Open(pid, vmRead: true);
+        if (h == 0) return null;
+        try
+        {
+            var mods = ProcessDetails.Modules(h);
+            return mods.Count == 0 ? null : mods.Select(m => m.path).ToList();
+        }
+        finally
+        {
+            Win32.CloseHandle(h);
+        }
+    }
+
+    private static string VersionOf(string path)
+    {
+        try
+        {
+            return FileVersionInfo.GetVersionInfo(path).FileVersion?.Split(' ')[0] ?? "";
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or ArgumentException)
+        {
+            return "(file gone)";
+        }
+    }
+
+    private static int WriteModuleDiff(ToolContext ctx, ProcessEntry first, ProcessEntry second, string? grep)
+    {
+        System.Text.RegularExpressions.Regex? re = null;
+        if (grep != null)
+        {
+            try
+            {
+                re = new System.Text.RegularExpressions.Regex(grep, System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+            }
+            catch (ArgumentException ex)
+            {
+                return ctx.Fail("modules: bad --grep pattern: " + ex.Message);
+            }
+        }
+
+        var a = ModulePaths(first.Pid);
+        if (a == null) return ctx.Fail(WhyNotOpen("modules", first.Name, first.Pid));
+        var b = ModulePaths(second.Pid);
+        if (b == null) return ctx.Fail(WhyNotOpen("modules", second.Name, second.Pid));
+
+        var inA = new HashSet<string>(a, StringComparer.OrdinalIgnoreCase);
+        var inB = new HashSet<string>(b, StringComparer.OrdinalIgnoreCase);
+        bool Kept(string path) => re == null || re.IsMatch(path);
+        var onlyA = inA.Where(p => !inB.Contains(p) && Kept(p)).OrderBy(p => p, StringComparer.OrdinalIgnoreCase).ToList();
+        var onlyB = inB.Where(p => !inA.Contains(p) && Kept(p)).OrderBy(p => p, StringComparer.OrdinalIgnoreCase).ToList();
+
+        // One name in both, from another folder in each: the same DLL as another file (another version or copy),
+        // not a DLL that one of them lacks.
+        var namesA = onlyA.ToLookup(Path.GetFileName, StringComparer.OrdinalIgnoreCase);
+        var namesB = onlyB.ToLookup(Path.GetFileName, StringComparer.OrdinalIgnoreCase);
+        var twice = namesA.Where(g => namesB.Contains(g.Key)).Select(g => g.Key!).OrderBy(n => n, StringComparer.OrdinalIgnoreCase).ToList();
+        var twiceSet = new HashSet<string>(twice, StringComparer.OrdinalIgnoreCase);
+        onlyA.RemoveAll(p => twiceSet.Contains(Path.GetFileName(p)));
+        onlyB.RemoveAll(p => twiceSet.Contains(Path.GetFileName(p)));
+
+        var same = inA.Count(inB.Contains);
+        ctx.Out.WriteLine($"{first.Name} (pid {first.Pid}) has {inA.Count} modules, {second.Name} (pid {second.Pid}) has {inB.Count}; {same} are the same files in both" +
+                          (re != null ? "; below, only those that match --grep" : ""));
+        void Only(ProcessEntry p, List<string> paths)
+        {
+            if (paths.Count == 0)
+            {
+                ctx.Out.WriteLine($"only in pid {p.Pid}: none");
+                return;
+            }
+
+            ctx.Out.WriteLine($"only in pid {p.Pid} ({paths.Count}):");
+            var t = new Table("  MODULE", "VERSION", "PATH");
+            foreach (var path in paths) t.Add("  " + Path.GetFileName(path), VersionOf(path), path);
+            ctx.Out.Write(t.ToString());
+        }
+
+        Only(first, onlyA);
+        Only(second, onlyB);
+        if (twice.Count > 0)
+        {
+            ctx.Out.WriteLine($"one name, another file in each ({twice.Count}):");
+            foreach (var name in twice)
+            {
+                ctx.Out.WriteLine("  " + name);
+                foreach (var path in namesA[name]) ctx.Out.WriteLine($"    pid {first.Pid}  {VersionOf(path)}  {path}");
+                foreach (var path in namesB[name]) ctx.Out.WriteLine($"    pid {second.Pid}  {VersionOf(path)}  {path}");
+            }
+        }
+
+        if (onlyA.Count + onlyB.Count > 0)
+            ctx.Out.WriteLine("[a DLL is loaded when it is first needed: a process may only not have come to use one yet. One from another product's folder is not that: something put it in.]");
+        return 0;
+    }
+
+    /// <summary>
+    /// The DLLs in a process that come from neither its own folder, Windows, .NET nor a Store package: what another
+    /// product put into it (an overlay, a hook, an input method, a shell extension) or a plug-in it loaded from
+    /// elsewhere. Grouped by folder. Empty when there are none or the process cannot be read. What a single-file
+    /// .NET app unpacks for itself (under .net in the temporary folder) is its own; anything else loaded from the
+    /// temporary folder is not.
+    /// </summary>
+    public static List<(string Folder, List<string> Names)> ModulesFromElsewhere(int pid)
+    {
+        var paths = ModulePaths(pid);
+        if (paths == null || paths.Count == 0) return [];
+        var own = new List<string> { Environment.GetFolderPath(Environment.SpecialFolder.Windows), Path.Combine(Path.GetTempPath(), ".net") };
+        if (Path.GetDirectoryName(paths[0]) is { Length: > 0 } exeFolder) own.Add(exeFolder); // the first module is the program itself
+        foreach (var root in new[] { Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86) })
+        {
+            if (root.Length == 0) continue;
+            own.Add(Path.Combine(root, "dotnet"));
+            own.Add(Path.Combine(root, "WindowsApps"));
+        }
+
+        // Part of Windows though not under its folder: the antimalware scan interface of Defender (in every PowerShell
+        // and many .NET processes) and the text input of tablets.
+        if (Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData) is { Length: > 0 } programData)
+            own.Add(Path.Combine(programData, "Microsoft", "Windows Defender"));
+        foreach (var common in new[] { Environment.GetFolderPath(Environment.SpecialFolder.CommonProgramFiles), Environment.GetFolderPath(Environment.SpecialFolder.CommonProgramFilesX86) })
+            if (common.Length > 0) own.Add(Path.Combine(common, "microsoft shared", "ink"));
+
+        bool Under(string path, string folder)
+        {
+            folder = folder.TrimEnd('\\');
+            return folder.Length > 0 && path.StartsWith(folder, StringComparison.OrdinalIgnoreCase) && (path.Length == folder.Length || path[folder.Length] == '\\');
+        }
+
+        return paths.Skip(1)
+            .Where(p => !own.Any(folder => Under(p, folder)))
+            .GroupBy(p => Path.GetDirectoryName(p) ?? "", StringComparer.OrdinalIgnoreCase)
+            .Select(g => (g.Key, g.Select(p => Path.GetFileName(p)).OrderBy(n => n, StringComparer.OrdinalIgnoreCase).ToList()))
+            .OrderBy(g => g.Key, StringComparer.OrdinalIgnoreCase)
+            .ToList();
     }
 
     private static int WriteModules(ToolContext ctx, int pid, string? grep, bool all)

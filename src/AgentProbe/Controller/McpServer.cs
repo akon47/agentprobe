@@ -25,7 +25,7 @@ internal static class CommandLine
             while (i < tokens.Count)
             {
                 var word = tokens[i].text;
-                if (tool.Name == "start" && word is "--dismiss-firewall" or "--measure")
+                if (tool.Name == "start" && word is "--dismiss-firewall" or "--measure" or "--unelevated")
                 {
                     options.Add(word);
                     i++;
@@ -385,7 +385,12 @@ internal static class McpServer
                         return;
                     }
 
-                    var local = Path.GetFullPath(toolArgs[0]);
+                    if (Cli.FullLocalPath(toolArgs[0], out var notAPath) is not { } local)
+                    {
+                        await TextAsync(id, $"push: {notAPath} Nothing was sent.", true);
+                        return;
+                    }
+
                     var (pushCode, pushText) = await DaemonAsync(new PipeMsg { Op = "push", Target = Arg(args, "target") ?? Cli.DefaultTarget(), LocalPath = local, RemotePath = toolArgs.Length == 2 ? toolArgs[1] : Path.GetFileName(local.TrimEnd('\\', '/')) });
                     await TextAsync(id, pushText, pushCode != 0);
                     return;

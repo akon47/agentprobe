@@ -203,6 +203,44 @@ try {
     if ($r.Out -match '(\d+) modules loaded') { Check 'modules count' (Near ([double]$Matches[1]) $gp.Modules.Count 0.1 3) "got $($Matches[1]), Windows $($gp.Modules.Count)" } else { Check 'modules count' $false $r.Out }
     Check 'modules lists ntdll with its path' ($r.Out -match 'ntdll\.dll\s+\S+\s+\S+\s+C:\\Windows\\System32\\ntdll\.dll') ''
 
+    # modules --diff: what two processes do not have in common. One of them is given a DLL from a folder that is
+    # neither its own, Windows' nor .NET's, as another product's overlay or hook would be: the diff names it, and
+    # triage of that process does.
+    $foreignDir = Join-Path $work 'foreign'; New-Item -ItemType Directory $foreignDir -Force | Out-Null
+    $foreignDll = Join-Path $foreignDir 'apverify-foreign.dll'; Copy-Item "$env:WINDIR\System32\version.dll" $foreignDll
+    $foreignScript = Join-Path $work 'foreign.ps1'
+    @'
+param([string]$Dll)
+Add-Type -Namespace ApVerify -Name Loader -MemberDefinition '[DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] public static extern IntPtr LoadLibraryW(string path);'
+if ([ApVerify.Loader]::LoadLibraryW($Dll) -eq [IntPtr]::Zero) { exit 3 }
+Start-Sleep 7200
+'@ | Set-Content $foreignScript -Encoding UTF8
+    $foreign = Start-Process powershell -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Quote $foreignScript), '-Dll', (Quote $foreignDll) -WindowStyle Hidden -PassThru
+    $hasIt = { @((Get-Process -Id $foreign.Id -ErrorAction SilentlyContinue).Modules | Where-Object { $_.ModuleName -eq 'apverify-foreign.dll' }).Count -gt 0 }
+    Wait-Until { Start-Sleep -Milliseconds 500; $foreign.HasExited -or (& $hasIt) } 30
+    if (& $hasIt) {
+        $r = AP -t local modules $helper.Id --diff $foreign.Id
+        $theirs = @((Get-Process -Id $helper.Id).Modules | ForEach-Object { $_.FileName.ToLower() } | Sort-Object -Unique)
+        $mine = @((Get-Process -Id $foreign.Id).Modules | ForEach-Object { $_.FileName.ToLower() } | Sort-Object -Unique)
+        $common = @($theirs | Where-Object { $mine -contains $_ }).Count
+        if ($r.Out -match "\(pid $($helper.Id)\) has (\d+) modules, .*\(pid $($foreign.Id)\) has (\d+); (\d+) are the same files in both") {
+            Check 'modules --diff: the number of files both have matches Windows' (Near ([double]$Matches[3]) $common 0.1 3) "got $($Matches[3]), Windows $common"
+        } else { Check 'modules --diff: the number of files both have matches Windows' $false $r.Out }
+        $second = ($r.Out -split "only in pid $($foreign.Id)")[1]
+        Check 'modules --diff: a DLL only one process has is listed under that process, with its path' ($r.Code -eq 0 -and $second -match "apverify-foreign\.dll\s+\S+\s+$([regex]::Escape($foreignDll))" -and ($r.Out -split "only in pid $($foreign.Id)")[0] -notmatch 'apverify-foreign') $r.Out
+        $r = AP -t local modules $helper.Id --diff $foreign.Id --grep 'apverify-'
+        Check 'modules --diff --grep: only what matches' ($r.Out -match 'apverify-foreign\.dll' -and @($r.Out -split "`n" | Where-Object { $_ -match '\.dll\s' }).Count -eq 1) $r.Out
+        $r = AP -t local triage $foreign.Id
+        Check 'triage <app>: a DLL from outside the app''s folder, Windows and .NET is named' ($r.Out -match "(?m)^foreign\s+\d+ DLLs? in $($foreign.Id) from outside .*$([regex]::Escape($foreignDir)): apverify-foreign\.dll" -and $r.Out -notmatch '(?m)^foreign\s.*Windows Defender\\') $r.Out
+        $r = AP -t local triage $helper.Id
+        Check 'triage <app>: no such line for a process that has only its own and Windows'' DLLs' ($r.Out -notmatch '(?m)^foreign\s.*apverify') $r.Out
+    } else { Check 'modules --diff: the helper loaded its DLL' $false "exit $($foreign.ExitCode)" }
+    $r = AP -t local modules $helper.Id --diff $helper.Id
+    Check 'modules --diff: the same process twice is refused' ($r.Code -eq 2 -and $r.Out -match 'names the same process') $r.Out
+    $r = AP -t local modules $helper.Id --diff 'apverify-no-such-process'
+    Check 'modules --diff: a process that is not there is said, nothing compared' ($r.Code -ne 0 -and $r.Out -notmatch 'are the same files|Exception') $r.Out
+    Stop-Process -Id $foreign.Id -Force -ErrorAction SilentlyContinue
+
     $r = AP -t local threads $helper.Id --interval 500ms
     Check 'threads runs and names a start module' ($r.Code -eq 0 -and $r.Out -match '\.dll\+0x|\.exe\+0x') $r.Out
 
@@ -2315,6 +2353,32 @@ public static class DpiScale {
                 [void](AP -t verify kill gui); Start-Sleep 1
                 Check 'kill <job> closes an app started with --exe, and jobs shows its exit' (-not (Get-Process -Id $guiPid -ErrorAction SilentlyContinue) -and (AP -t verify jobs).Out -match "(?m)^\s*\d+\s+gui\s+$guiPid\s+exit ") (AP -t verify jobs).Out
 
+                # --unelevated: the program gets the rights of the person at the PC when agentprobe is elevated there.
+                # Which answer is right depends on where the suite runs: not elevated (nothing to give up), elevated
+                # with a desktop shell (its rights: integrity medium, or high where the shell itself is elevated),
+                # elevated without a shell (refused, nothing started). The program writes its own groups to a file:
+                # S-1-16-8192 is the medium integrity level, whatever the language of Windows.
+                $ws = (AP -t verify exec '(Get-Location).Path').Out.Trim()
+                $r = AP -t verify start --unelevated --name unel --cwd $ws --exe "$env:WINDIR\System32\cmd.exe" /c '%WINDIR%\System32\whoami.exe /groups > apverify-unel.txt'
+                [void](Wait-Until { Start-Sleep -Milliseconds 500; $script:unelGroups = (AP -t verify exec 'if (Test-Path apverify-unel.txt) { Get-Content apverify-unel.txt -Raw } else { "no file" }').Out; $script:unelGroups -match 'S-1-16-\d+' } 12)
+                $groups = $script:unelGroups
+                $suiteElevated = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+                $unelOk = if (-not $suiteElevated) { $r.Out -match 'job \d+ started' -and $r.Out -match 'agentprobe is not elevated here' -and $groups -match 'S-1-16-8192' }
+                          elseif ($r.Out -match 'no desktop shell') { $r.Code -ne 0 -and $r.Out -match 'Nothing was started' -and $groups -match 'no file' }
+                          elseif ($r.Out -match 'desktop shell itself runs elevated') { $groups -match 'S-1-16-12288' }
+                          else { $r.Out -match "started with the person's rights \(integrity medium\)" -and $r.Out -match 'not captured' -and $groups -match 'S-1-16-8192' -and $groups -notmatch 'S-1-16-12288' }
+                Check 'start --unelevated: the program has the rights the answer says (those of the desktop shell under an elevated agentprobe)' ($unelOk -and $r.Out -notmatch 'Exception') "elevated suite: $suiteElevated`n$($r.Out)`n$groups"
+                if ($r.Out -match 'job \d+ started') {
+                    $j = (AP -t verify jobs).Out
+                    Check 'start --unelevated: the job has the program''s exit code' ($j -match '(?m)^\s*\d+\s+unel\s+\d+\s+exit 0\s') $j
+                }
+                $r = AP -t verify start --unelevated --name unel2 'Write-Output apverify-unel'
+                Check 'start --unelevated without --exe or --lnk is refused, nothing started' ($r.Code -eq 2 -and $r.Out -match 'goes with --exe or --lnk' -and (AP -t verify jobs).Out -notmatch '(?m)^\s*\d+\s+unel2\s') $r.Out
+
+                # A local path that is empty (a variable that was not set) is said in words, not as an exception.
+                $r = AP -t verify push '' 'apverify-empty'
+                Check 'push of an empty local path is refused in words' ($r.Code -eq 2 -and $r.Out -match 'the local path is empty' -and $r.Out -match 'Nothing was sent' -and $r.Out -notmatch 'Exception') $r.Out
+
                 # A value that is not one is refused before anything is started.
                 $before = @(Get-Process winver -ErrorAction SilentlyContinue).Count
                 $r = AP -t verify start --name bad --measure --timeout soon --exe $gui
@@ -3431,7 +3495,7 @@ $t.Add_Tick({ if (Test-Path '__WORK__\rec-go.txt') { $script:t.Stop(); $script:l
     }
 }
 finally {
-    foreach ($p in @($helper, $leak, $form, $leak2, $watchParent) + $script:extra) { if ($p -and -not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } }
+    foreach ($p in @($helper, $foreign, $leak, $form, $leak2, $watchParent) + $script:extra) { if ($p -and -not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } }
     Pop-Location
     Remove-Item $work -Recurse -Force -ErrorAction SilentlyContinue
 }

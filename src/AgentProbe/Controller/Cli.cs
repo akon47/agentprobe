@@ -199,7 +199,7 @@ internal static partial class Cli
             case "push":
             {
                 if (args.Length is < 1 or > 2) return Fail("usage: agentprobe push <local-path> [remote-path]   (remote defaults to the session workspace)");
-                var local = Path.GetFullPath(args[0]);
+                if (FullLocalPath(args[0], out var notAPath) is not { } local) return Fail($"push: {notAPath} Nothing was sent.");
                 var remote = args.Length == 2 ? args[1] : Path.GetFileName(local.TrimEnd('\\', '/'));
                 return await DaemonAsync(new PipeMsg { Op = "push", Target = target, LocalPath = local, RemotePath = remote }, "push", full);
             }
@@ -434,7 +434,7 @@ internal static partial class Cli
 
             if (wholeScript && a == "--") break; // the script's arguments start here
 
-            if ((a is "--dismiss-firewall" or "--measure" && tool == "start") || (a == "--no-fold" && tool == "exec"))
+            if ((a is "--dismiss-firewall" or "--measure" or "--unelevated" && tool == "start") || (a == "--no-fold" && tool == "exec"))
             {
                 options.Add(a);
                 continue;
@@ -1037,6 +1037,30 @@ internal static partial class Cli
 
         known = false;
         return $"guide: no topic '{topic}'. Topics:\n{list}  guide all      everything\n";
+    }
+
+    /// <summary>
+    /// A path on this PC in full, or null with the reason. An empty word (a shell variable that was not set) or
+    /// characters no path has are an answer to give, not an exception to show.
+    /// </summary>
+    internal static string? FullLocalPath(string text, out string why)
+    {
+        why = "";
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            why = "the local path is empty (a variable that is not set in the command line?).";
+            return null;
+        }
+
+        try
+        {
+            return Path.GetFullPath(text);
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            why = $"'{text}' is not a path on this PC ({ex.Message.TrimEnd('.')}).";
+            return null;
+        }
     }
 
     private static int Fail(string message)

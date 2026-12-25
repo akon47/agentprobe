@@ -270,6 +270,16 @@ internal sealed class Job
 
     public int Pid { get; init; }
 
+    /// <summary>The program (or shell) the job runs, the arguments it got as one string, and the folder it started in.</summary>
+    public string FileName { get; init; } = "";
+
+    public string Arguments { get; init; } = "";
+
+    public string WorkingDirectory { get; init; } = "";
+
+    /// <summary>False for a program started with the person's rights (<c>start --unelevated</c>): what it writes is not read.</summary>
+    public bool CapturesOutput { get; init; } = true;
+
     public DateTime StartUtc { get; } = DateTime.UtcNow;
 
     public DateTime? EndUtc { get; set; }
@@ -344,11 +354,19 @@ internal sealed class JobManager(TargetRuntime runtime)
     /// and <c>kill</c> ends it. A GUI app started through a shell is not waited for, and the job would end at once.
     /// </summary>
     /// <param name="rawArguments">Arguments as one command-line string (what a shortcut holds); <paramref name="args"/> follow them.</param>
-    public Job StartExe(string exe, IReadOnlyList<string> args, string? cwd, string? name, IReadOnlyList<(string name, string value)>? env = null, string? rawArguments = null)
+    /// <param name="unelevated">Start it with the rights of the person at the PC instead of agentprobe's administrator rights.</param>
+    public Job StartExe(string exe, IReadOnlyList<string> args, string? cwd, string? name, IReadOnlyList<(string name, string value)>? env = null, string? rawArguments = null, bool unelevated = false)
     {
+        var folder = cwd ?? Path.GetDirectoryName(exe) ?? runtime.WorkDir;
+        if (unelevated)
+        {
+            var quoted = string.Join(' ', args.Select(QuoteArgument));
+            return StartUnelevated(exe, string.IsNullOrWhiteSpace(rawArguments) ? quoted : (rawArguments.Trim() + " " + quoted).TrimEnd(), folder, name, env);
+        }
+
         var psi = new ProcessStartInfo(exe)
         {
-            WorkingDirectory = cwd ?? Path.GetDirectoryName(exe) ?? runtime.WorkDir,
+            WorkingDirectory = folder,
             UseShellExecute = false,
             CreateNoWindow = true, // no console window for a console program; a GUI program shows its windows as usual
             RedirectStandardInput = true,
@@ -367,6 +385,36 @@ internal sealed class JobManager(TargetRuntime runtime)
         Apply(psi, env);
         var shown = string.IsNullOrWhiteSpace(rawArguments) ? string.Join(' ', args) : psi.Arguments;
         return Track(psi, (exe + " " + shown).TrimEnd(), name);
+    }
+
+    /// <summary>
+    /// The program with the token of the desktop shell: what the person at the PC gets when they start it. It is
+    /// opened while still suspended, so its exit code can be read however soon it ends. Its output is not captured.
+    /// </summary>
+    private Job StartUnelevated(string exe, string arguments, string folder, string? name, IReadOnlyList<(string name, string value)>? env)
+    {
+        var environment = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (System.Collections.DictionaryEntry e in Environment.GetEnvironmentVariables()) environment[(string)e.Key] = e.Value as string ?? "";
+        if (env != null)
+        {
+            foreach (var (n, v) in env) environment[n] = v;
+        }
+
+        Process? p = null;
+        var pid = Native.UnelevatedStart.Start(exe, arguments, folder, environment, id =>
+        {
+            p = Process.GetProcessById(id);
+            _ = p.SafeHandle;
+            p.EnableRaisingEvents = true;
+        });
+        var job = new Job
+        {
+            Id = Interlocked.Increment(ref _nextId), Command = (exe + " " + arguments).TrimEnd(), Name = name, Process = p!, Pid = pid,
+            FileName = exe, Arguments = arguments, WorkingDirectory = folder, CapturesOutput = false,
+        };
+        lock (_jobs) _jobs.Add(job);
+        Watch(job, Task.CompletedTask, null);
+        return job;
     }
 
     private static void Apply(ProcessStartInfo psi, IReadOnlyList<(string name, string value)>? env)
@@ -405,7 +453,11 @@ internal sealed class JobManager(TargetRuntime runtime)
         var p = new Process { StartInfo = psi, EnableRaisingEvents = true };
         p.Start();
         p.StandardInput.Close();
-        var job = new Job { Id = Interlocked.Increment(ref _nextId), Command = command, Name = name, Process = p, Pid = p.Id };
+        var job = new Job
+        {
+            Id = Interlocked.Increment(ref _nextId), Command = command, Name = name, Process = p, Pid = p.Id,
+            FileName = psi.FileName, Arguments = psi.Arguments, WorkingDirectory = psi.WorkingDirectory,
+        };
         lock (_jobs) _jobs.Add(job);
 
         // Windows PowerShell writes its error stream as CLIXML when stderr is redirected: the job keeps the
@@ -414,6 +466,14 @@ internal sealed class JobManager(TargetRuntime runtime)
         var pumps = Task.WhenAll(
             Shell.PumpAsync(p.StandardOutput.BaseStream, job.Append),
             Shell.PumpAsync(p.StandardError.BaseStream, text => job.Append(errors.Feed(text))).ContinueWith(_ => job.Append(errors.Flush()), TaskScheduler.Default));
+        Watch(job, pumps, scripts);
+        return job;
+    }
+
+    /// <summary>Notes the job's end: its exit code once its output has been read to the end, and its script files deleted.</summary>
+    private void Watch(Job job, Task pumps, IReadOnlyList<string>? scripts)
+    {
+        var p = job.Process;
         _ = Task.Run(async () =>
         {
             await p.WaitForExitAsync();
@@ -423,7 +483,6 @@ internal sealed class JobManager(TargetRuntime runtime)
             if (Shell.LeftRunning(p.Id, 0).Count == 0) Shell.DeleteScripts(scripts); // not while something it started may still read them
             runtime.Audit.Write($"job {job.Id} exited: {Native.ProcessDetails.ExitCodeName((uint)p.ExitCode)}  ({Format.Clip(job.Command, 80)})");
         });
-        return job;
     }
 
     public List<Job> List()
@@ -482,8 +541,8 @@ internal static class ExecTools
             """
             start [--name NAME] [--shell ..] [--cwd DIR] [--env NAME=VALUE]... <command>
             start [--name NAME] [--shell ..] [--cwd DIR] [--env NAME=VALUE]... -f <script> [args]   (-f - : from stdin)
-            start [--name NAME] [--cwd DIR] [--env NAME=VALUE]... [--replace IMAGE] [--dismiss-firewall] [--measure] --exe <path> [arguments for the program]
-            start [--name NAME] [--cwd DIR] [--env NAME=VALUE]... [--replace IMAGE] [--dismiss-firewall] [--measure] --lnk <shortcut.lnk> [more arguments]
+            start [--name NAME] [--cwd DIR] [--env NAME=VALUE]... [--replace IMAGE] [--dismiss-firewall] [--measure] [--unelevated] --exe <path> [arguments for the program]
+            start [--name NAME] [--cwd DIR] [--env NAME=VALUE]... [--replace IMAGE] [--dismiss-firewall] [--measure] [--unelevated] --lnk <shortcut.lnk> [more arguments]
               Returns a job id. The job keeps running if the connection drops. Read it with `logs`, stop it with `kill`.
               -f sends a local script and runs it as the job, as `exec -f` does: the way to send a command with
               quotes in it. A job that ends at once answers with the last lines it wrote. Windows PowerShell's
@@ -499,6 +558,13 @@ internal static class ExecTools
               the person at the PC starts the app from the desktop or the Start menu. `stat <shortcut.lnk>` shows
               those three without starting anything.
               --env sets an environment variable for the job; repeat it for more (--env COREHOST_TRACE=1).
+              --unelevated (with --exe or --lnk, before it) starts the program with the rights of the person at
+              the PC when agentprobe runs as administrator there, which otherwise makes everything it starts
+              elevated too. That is another environment: what other products put into every ordinary process
+              (a game overlay, a sound or input tool's hook) stays out of an elevated one, and drag and drop
+              from Explorer does not reach it. "It breaks for the person but not in the copy I started" is the
+              sign. The program gets the desktop shell's rights, as from the Start menu; the answer says which
+              it got. What it writes is not captured (`logs` says so); everything else about the job works.
               --replace IMAGE first closes the running instances of that program (MyApp.exe) the way a person
               does, by closing their windows, and waits for them to end (--replace-wait 15s): "swap the installed
               app for the build under test" in one command. When one does not close in time (an unsaved-changes
@@ -697,7 +763,7 @@ internal static class ExecTools
 
     private static async Task<int> StartCoreAsync(ToolContext ctx, string[] args)
     {
-        var a = ArgParser.Parse(args, "as-file", "dismiss-firewall", "measure");
+        var a = ArgParser.Parse(args, "as-file", "dismiss-firewall", "measure", "unelevated");
         var cwd = a.Get("cwd") is { } c ? ctx.Runtime.ResolvePath(c) : null;
         if (cwd != null && !Directory.Exists(cwd)) return ctx.Fail($"start: the folder {cwd} does not exist on the target.");
         var env = ParseEnv(ctx, "start", a);
@@ -705,6 +771,14 @@ internal static class ExecTools
         if ((a.Has("replace") || a.Flag("dismiss-firewall")) && !(a.Has("exe") || a.Has("lnk")))
             return ctx.Fail("start: --replace and --dismiss-firewall go with --exe or --lnk (a program that is started itself).");
         if (a.Has("replace") && string.IsNullOrWhiteSpace(a.Get("replace"))) return ctx.Fail("start: --replace needs the image name of the program to close first (MyApp.exe).");
+        if (a.Flag("unelevated") && !(a.Has("exe") || a.Has("lnk")))
+            return ctx.Fail("start: --unelevated goes with --exe or --lnk (a program that is started itself).");
+
+        // Only an elevated agentprobe starts programs elevated. Asked before anything is closed (--replace): without
+        // a desktop shell there are no rights of the person to take, and the app must not be left closed.
+        var unelevated = a.Flag("unelevated") && Environment.IsPrivilegedProcess;
+        if (unelevated && !Native.UnelevatedStart.HasShell)
+            return ctx.Fail("start: --unelevated: there is no desktop shell (explorer.exe) in this session to take the person's rights from. Nothing was started.");
         if (a.Has("replace-wait") && a.GetDuration("replace-wait") == null) return ctx.Fail($"start: --replace-wait wants a time like 15s, got '{a.Get("replace-wait")}'.");
         var measureFor = a.GetDuration("timeout") ?? TimeSpan.FromSeconds(60); // read before anything is started: a bad value refuses the whole command
 
@@ -746,13 +820,13 @@ internal static class ExecTools
                 if (startIn != null && !Directory.Exists(startIn))
                     return ctx.Fail($"start: the shortcut's \"Start in\" folder {startIn} does not exist on the target: nothing was started.");
                 if (await ReplaceFirstAsync() is { } notReplaced) return ctx.Fail(notReplaced);
-                job = ctx.Runtime.Jobs.StartExe(link.Target, a.Positionals, startIn, a.Get("name"), env, link.Arguments);
+                job = ctx.Runtime.Jobs.StartExe(link.Target, a.Positionals, startIn, a.Get("name"), env, link.Arguments, unelevated);
                 var folderNote = cwd != null ? " (--cwd, not the shortcut's)"
                     : link.WorkingDirectory.Length > 0 ? " (the shortcut's \"Start in\")"
                     : " (the shortcut names no \"Start in\" folder: the program's own folder was used, Explorer may use another)";
-                var shownArgs = job.Process.StartInfo.Arguments is { Length: > 0 } raw ? raw : string.Join(' ', a.Positionals.Select(JobManager.QuoteArgument));
-                ctx.Runtime.Audit.Write($"start --lnk: {shortcut} starts {link.Target}{(shownArgs.Length > 0 ? " " + Format.Clip(shownArgs, 200) : "")} in {job.Process.StartInfo.WorkingDirectory} (job {job.Id}, pid {job.Pid})");
-                ctx.Out.WriteLine($"job {job.Id} started (pid {job.Pid}): {Path.GetFileName(link.Target)}  cwd={job.Process.StartInfo.WorkingDirectory}{folderNote}");
+                var shownArgs = job.Arguments is { Length: > 0 } raw ? raw : string.Join(' ', a.Positionals.Select(JobManager.QuoteArgument));
+                ctx.Runtime.Audit.Write($"start --lnk: {shortcut} starts {link.Target}{(shownArgs.Length > 0 ? " " + Format.Clip(shownArgs, 200) : "")} in {job.WorkingDirectory} (job {job.Id}, pid {job.Pid})");
+                ctx.Out.WriteLine($"job {job.Id} started (pid {job.Pid}): {Path.GetFileName(link.Target)}  cwd={job.WorkingDirectory}{folderNote}");
                 ctx.Out.WriteLine($"  shortcut target {link.Target}" + (shownArgs.Length > 0 ? "  args: " + Format.Clip(shownArgs, 200) : "") + envNote);
             }
             else if (a.Get("exe") is { } exe)
@@ -760,8 +834,8 @@ internal static class ExecTools
                 var path = ctx.Runtime.ResolvePath(exe);
                 if (!File.Exists(path)) return ctx.Fail($"start: {path} does not exist on the target.");
                 if (await ReplaceFirstAsync() is { } notReplaced) return ctx.Fail(notReplaced);
-                job = ctx.Runtime.Jobs.StartExe(path, a.Positionals, cwd, a.Get("name"), env);
-                ctx.Out.WriteLine($"job {job.Id} started (pid {job.Pid}): {Path.GetFileName(path)}  cwd={job.Process.StartInfo.WorkingDirectory}" +
+                job = ctx.Runtime.Jobs.StartExe(path, a.Positionals, cwd, a.Get("name"), env, unelevated: unelevated);
+                ctx.Out.WriteLine($"job {job.Id} started (pid {job.Pid}): {Path.GetFileName(path)}  cwd={job.WorkingDirectory}" +
                                   (a.Positionals.Count > 0 ? "  args: " + Format.Clip(string.Join(' ', a.Positionals.Select(JobManager.QuoteArgument)), 200) : "") + envNote);
             }
             else
@@ -769,8 +843,10 @@ internal static class ExecTools
                 var command = a.Get("script") ?? string.Join(' ', a.Positionals);
                 if (string.IsNullOrWhiteSpace(command)) return ctx.Fail("start: no command given.");
                 job = ctx.Runtime.Jobs.Start(a.Get("shell") ?? "powershell", command, cwd ?? ctx.Runtime.WorkDir, a.Get("name"), a.Flag("as-file") ? a.Positionals : null, env);
-                ctx.Out.WriteLine($"job {job.Id} started (pid {job.Pid})  cwd={job.Process.StartInfo.WorkingDirectory}{envNote}");
+                ctx.Out.WriteLine($"job {job.Id} started (pid {job.Pid})  cwd={job.WorkingDirectory}{envNote}");
             }
+
+            if (direct) ctx.Out.Write(RightsNote(job, a.Flag("unelevated")));
 
             // A shell that only launched something is done within moments: say so now, instead of leaving a job
             // that looks like the app but is not. A program that was started itself and is gone within moments
@@ -793,7 +869,8 @@ internal static class ExecTools
                 for (var i = 0; i < 20 && job.ExitCode == null; i++) await Task.Delay(100, ctx.Ct);
                 var (last, total) = job.Tail(8);
                 var code = Native.ProcessDetails.ExitCodeName((uint)job.Process.ExitCode);
-                var wrote = total == 0 ? (job.ExitCode == null ? " It has written nothing so far." : " It wrote nothing.")
+                var wrote = !job.CapturesOutput ? " What it wrote was not captured (--unelevated)."
+                    : total == 0 ? (job.ExitCode == null ? " It has written nothing so far." : " It wrote nothing.")
                     : $" What it wrote{(total > last.Count ? $" (the last {last.Count} of {total} lines; `logs {job.Id} --all` has them all)" : "")}:";
                 ctx.Out.WriteLine(direct
                     ? $"[job {job.Id} already ended with exit {code}.{wrote}" + (total > 0 ? "" : job.Process.ExitCode == 0 ? "]" : " If nothing explains it: `deps <exe>`, and `deps <exe> --run` for a .NET app.]")
@@ -809,10 +886,32 @@ internal static class ExecTools
             SystemPrompts.Warn(ctx.Out);
             return 0;
         }
-        catch (Exception ex) when (ex is ArgumentException or System.ComponentModel.Win32Exception or IOException or UnauthorizedAccessException)
+        catch (Exception ex) when (ex is ArgumentException or System.ComponentModel.Win32Exception or IOException or UnauthorizedAccessException
+                                   || (unelevated && ex is InvalidOperationException))
         {
-            return ctx.Fail("start: " + ex.Message);
+            return ctx.Fail("start: " + ex.Message + (unelevated ? " Nothing was started." : ""));
         }
+    }
+
+    /// <summary>
+    /// With whose rights a program that was started itself runs, when that is worth a line: an elevated agentprobe
+    /// starts programs elevated, which is not how the person at the PC runs them.
+    /// </summary>
+    private static string RightsNote(Job job, bool asked)
+    {
+        if (!Environment.IsPrivilegedProcess)
+            return asked ? "  agentprobe is not elevated here: what it starts has the person's rights already (--unelevated changed nothing)\n" : "";
+        if (!asked)
+            return "  elevated, as agentprobe is here: what other products put into every ordinary process (an overlay, a hook) stays out of it, unlike the copy the person starts. --unelevated starts it their way\n";
+        var h = Native.ProcessDetails.Open(job.Pid);
+        var (_, integrity, elevated) = h != 0 ? Native.ProcessDetails.TokenInfo(h) : (null, null, null);
+        if (h != 0) Native.Win32.CloseHandle(h);
+        return elevated switch
+        {
+            false => $"  started with the person's rights (integrity {integrity}), not agentprobe's administrator rights; what it writes is not captured\n",
+            true => $"  the desktop shell itself runs elevated on this PC (User Account Control is off, or it is the built-in Administrator), so the program is elevated all the same (integrity {integrity}); what it writes is not captured\n",
+            null => "  started with the desktop shell's rights (its integrity could not be read: it has ended, or it is protected); what it writes is not captured\n",
+        };
     }
 
     /// <summary>
@@ -824,7 +923,7 @@ internal static class ExecTools
     {
         try
         {
-            using var image = new System.Reflection.PortableExecutable.PEReader(File.OpenRead(job.Process.StartInfo.FileName));
+            using var image = new System.Reflection.PortableExecutable.PEReader(File.OpenRead(job.FileName));
             if (image.PEHeaders.PEHeader?.Subsystem != System.Reflection.PortableExecutable.Subsystem.WindowsGui) return;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or BadImageFormatException)
@@ -960,7 +1059,7 @@ internal static class ExecTools
         ctx.Out.Write(text);
         if (text.Length > 0 && !text.EndsWith('\n')) ctx.Out.WriteLine();
         var state = job.ExitCode is { } code ? "exited " + Native.ProcessDetails.ExitCodeName((uint)code) : "still running";
-        ctx.Out.WriteLine($"[job {job.Id} {state}{(text.Length == 0 ? ", no new output" : "")}]");
+        ctx.Out.WriteLine($"[job {job.Id} {state}{(!job.CapturesOutput ? ", its output is not captured (started with --unelevated)" : text.Length == 0 ? ", no new output" : "")}]");
         return Task.FromResult(0);
     }
 
