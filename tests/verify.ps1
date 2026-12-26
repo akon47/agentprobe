@@ -2711,16 +2711,19 @@ Start-Sleep 60
                 $victimScript = Join-Path $work 'victim.ps1'
                 @"
 Add-Type -AssemblyName System.Windows.Forms
+Add-Type -Namespace ApVictim -Name Mem -MemberDefinition '[DllImport("kernel32.dll")] public static extern IntPtr VirtualAlloc(IntPtr address, UIntPtr size, uint type, uint protect); [DllImport("kernel32.dll")] public static extern bool VirtualFree(IntPtr address, UIntPtr size, uint type);'
 `$f = New-Object System.Windows.Forms.Form; `$f.Text = 'ApVerify Victim'; `$f.Show()
-`$chunks = New-Object Collections.ArrayList
 while (`$true) {
     [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 50
     if (Test-Path '$work\victim-allocate.txt') {
         Remove-Item '$work\victim-allocate.txt'
-        # In two pieces, the second far too large: filled up in small ones, the process stood right below its limit, and .NET ended it when PowerShell itself needed a little more.
-        try { foreach (`$size in 40MB, 760MB) { [void]`$chunks.Add((New-Object byte[] `$size)) }; Set-Content '$work\victim-result.txt' "allocated `$(`$chunks.Count)" }
-        catch { `$n = `$chunks.Count; `$chunks.Clear(); [GC]::Collect(); Set-Content '$work\victim-result.txt' "out of memory after `$n" }
-        `$chunks.Clear(); [GC]::Collect()
+        # Committed straight from Windows (MEM_COMMIT, 0x3000), in two pieces, the second far too large: Windows refuses
+        # that one and the process gets a null back. As .NET arrays, .NET itself ran short under the limit now and then
+        # (PowerShell needs a little more to handle the failure) and ended the process: seen on two machines.
+        `$got = @(); foreach (`$size in 40MB, 760MB) { `$p = [ApVictim.Mem]::VirtualAlloc([IntPtr]::Zero, [UIntPtr]::new([uint64]`$size), 0x3000, 4); if (`$p -eq [IntPtr]::Zero) { break }; `$got += `$p }
+        `$text = if (`$got.Count -eq 2) { 'allocated 2' } else { "out of memory after `$(`$got.Count)" }
+        foreach (`$p in `$got) { [void][ApVictim.Mem]::VirtualFree(`$p, [UIntPtr]::Zero, 0x8000) }
+        Set-Content '$work\victim-result.txt' `$text
     }
 }
 "@ | Set-Content $victimScript -Encoding UTF8
