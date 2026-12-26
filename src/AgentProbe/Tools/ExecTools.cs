@@ -207,13 +207,20 @@ internal static class Shell
     {
         foreach (var file in files ?? [])
         {
-            try
+            // The shell has ended, yet the file can be held for a moment more: a virus scanner reads a script that
+            // has just run. Tried again for half a second before it is left to go with the workspace at the end.
+            for (var attempt = 0; ; attempt++)
             {
-                File.Delete(file);
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-                // still held by something the command left running: it goes with the workspace at the end
+                try
+                {
+                    File.Delete(file);
+                    break;
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    if (attempt == 5) break;
+                    Thread.Sleep(100);
+                }
             }
         }
     }
@@ -474,13 +481,16 @@ internal sealed class JobManager(TargetRuntime runtime)
     private void Watch(Job job, Task pumps, IReadOnlyList<string>? scripts)
     {
         var p = job.Process;
+        // What the job starts is younger than this. Without it, a process that has run for days and whose parent, long
+        // gone, had the pid Windows now gave to this job counted as left running by it, and the script file stayed.
+        var startedAfter = DateTime.UtcNow.AddSeconds(-5).ToFileTimeUtc();
         _ = Task.Run(async () =>
         {
             await p.WaitForExitAsync();
             await Task.WhenAny(pumps, Task.Delay(2000));
             job.ExitCode = p.ExitCode;
             job.EndUtc = DateTime.UtcNow;
-            if (Shell.LeftRunning(p.Id, 0).Count == 0) Shell.DeleteScripts(scripts); // not while something it started may still read them
+            if (Shell.LeftRunning(p.Id, startedAfter).Count == 0) Shell.DeleteScripts(scripts); // not while something it started may still read them
             runtime.Audit.Write($"job {job.Id} exited: {Native.ProcessDetails.ExitCodeName((uint)p.ExitCode)}  ({Format.Clip(job.Command, 80)})");
         });
     }
@@ -630,6 +640,7 @@ internal static class ExecTools
         ProcessStartInfo psi;
         var scripts = new List<string>();
         var started = 0; // the shell's pid, once it runs
+        var startedAfter = DateTime.UtcNow.AddSeconds(-2).ToFileTimeUtc(); // what it starts is younger than this
         try
         {
             psi = Shell.Build(a.Get("shell") ?? "powershell", command, cwd, ctx.Runtime, a.Flag("as-file") ? a.Positionals : null, scripts.Add);
@@ -687,7 +698,7 @@ internal static class ExecTools
         {
             // Not while a program the script left running may still read it (a script that starts itself again):
             // then the file goes with the workspace when the session ends.
-            if (scripts.Count > 0 && (started == 0 || Shell.LeftRunning(started, 0).Count == 0)) Shell.DeleteScripts(scripts);
+            if (scripts.Count > 0 && (started == 0 || Shell.LeftRunning(started, startedAfter).Count == 0)) Shell.DeleteScripts(scripts);
         }
     }
 
