@@ -608,6 +608,9 @@ internal static partial class UiTools
     /// <returns>False when Windows did not deliver the request (a window of a program with higher rights).</returns>
     internal static bool Close(nint hwnd) => PostMessageW(hwnd, 0x0010, 0, 0) != 0; // WM_CLOSE
 
+    /// <summary>Posts a message without parameters to a window; false when Windows did not take it.</summary>
+    internal static bool Post(nint hwnd, uint message) => PostMessageW(hwnd, message, 0, 0) != 0;
+
     /// <summary>Brings a window to the foreground (restoring it when minimized). False when Windows refused.</summary>
     internal static bool BringToFront(nint hwnd)
     {

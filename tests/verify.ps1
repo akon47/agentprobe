@@ -758,11 +758,14 @@ Start-Sleep 7200
 
     # Does the PC reach its network: the gateway (ARP), the DNS servers (a query each), a well-known name, and what
     # Windows concludes. The answer is compared with what Windows itself says about the same adapter.
-    $route = Get-NetIPConfiguration -ErrorAction SilentlyContinue | Where-Object { $_.IPv4DefaultGateway -and $_.NetAdapter.Status -eq 'Up' } | Select-Object -First 1
+    # From the routing table, not Get-NetIPConfiguration: that one ends with an error of its own ("Exception setting
+    # NetAdapter") on a PC where two adapters answer for one interface, and took the whole suite with it once.
+    $upAdapters = @(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object Status -eq 'Up' | ForEach-Object { $_.ifIndex })
+    $route = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Where-Object { $upAdapters -contains $_.ifIndex -and $_.NextHop -ne '0.0.0.0' } | Sort-Object { $_.RouteMetric + $_.InterfaceMetric } | Select-Object -First 1
     $r = AP -t local triage
     $netLine = ($r.Out -split "`n" | Where-Object { $_ -match '^net\s' } | Select-Object -First 1)
     if ($route) {
-        $gw = $route.IPv4DefaultGateway.NextHop
+        $gw = $route.NextHop
         Check 'triage: a net line with the default gateway, whether it answers, the DNS lookup and what Windows concludes' ($netLine -match "gw $([regex]::Escape($gw)) (answers|does NOT answer|\(not checked)" -and $netLine -match 'www\.msftconnecttest\.com (resolves|not resolved)' -and $netLine -match 'Windows: ') $netLine
         $sys = (AP -t local sys).Out
         Check 'sys: each net line names the gateway, marked when it did not answer' ($sys -match "(?m)^net\s+.*gw $([regex]::Escape($gw))( \((no answer|not checked[^)]*)\))?( dns |\s*$)") $sys
@@ -1857,6 +1860,41 @@ if ($State -eq 'min') { $f.WindowState = 'Minimized' }
         [void](AP -t local click "@$px,$([int]$py - 45)" --hover)   # the pointer comes back after touch input
     } else { Check 'ui: button position for the touch checks' $false $press }
     }
+
+    # A button whose click handler opens a modal dialog itself, as most WinForms programs do it (the window above opens
+    # its dialog from a posted call): the click answers with the dialog, not when the dialog is closed, and the dialog
+    # can be read and closed right away. The handler of the second button works for a second before it shows the dialog.
+    $directFile = Join-Path $work 'direct.ps1'
+    @'
+Add-Type -AssemblyName System.Windows.Forms
+$f = New-Object Windows.Forms.Form; $f.Text = 'AP Verify Direct'; $f.Width = 360; $f.Height = 160; $f.StartPosition = 'Manual'; $f.Left = 200; $f.Top = 560
+function Add-Opener([string]$name, [string]$text, [int]$left, [int]$busyMs) {
+    $b = New-Object Windows.Forms.Button; $b.Name = $name; $b.Text = $text; $b.Left = $left; $b.Top = 20; $b.Width = 140; $b.Tag = $busyMs
+    $b.Add_Click({ param($sender)
+        $busy = [Diagnostics.Stopwatch]::StartNew(); while ($busy.ElapsedMilliseconds -lt [int]$sender.Tag) { }
+        $d = New-Object Windows.Forms.Form; $d.Text = 'AP Verify Direct Dialog'; $d.Width = 260; $d.Height = 120; $d.StartPosition = 'Manual'; $d.Left = 600; $d.Top = 560
+        $c = New-Object Windows.Forms.Button; $c.Name = 'closeDirect'; $c.Text = 'Close direct'; $c.Left = 20; $c.Top = 20; $c.Width = 120; $c.DialogResult = 'OK'; $d.Controls.Add($c)
+        [void]$d.ShowDialog($f)
+    })
+    $f.Controls.Add($b)
+}
+Add-Opener 'openDirect' 'Open direct' 20 0
+Add-Opener 'openSlow' 'Open slow' 180 1000
+[Windows.Forms.Application]::Run($f)
+'@ | Set-Content $directFile -Encoding UTF8
+    $direct = Start-Process powershell -ArgumentList '-NoProfile', '-STA', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-File', "`"$directFile`"" -PassThru
+    $script:extra += $direct
+    [void](AP -t local wait --window 'AP Verify Direct' --timeout 20s)
+    foreach ($case in @(@{ Button = 'Open direct'; What = 'at once' }, @{ Button = 'Open slow'; What = 'after its handler worked for a second' })) {
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        $r = AP -t local ui click $case.Button --window 'AP Verify Direct'
+        $took = $clock.Elapsed.TotalSeconds
+        Check "ui click on a button whose handler opens a modal dialog itself ($($case.What)): answers with the dialog and what is in it, not when the dialog is closed" ($r.Code -eq 0 -and $took -lt 15 -and $r.Out -match '(?m)^\s+\+ window "AP Verify Direct Dialog" \(powershell\.exe pid \d+\) opened' -and $r.Out -match '(?m)^\s+Button "Close direct" #closeDirect\s*$') "$([math]::Round($took, 1))s`n$($r.Out)"
+        $clock.Restart()
+        $r = AP -t local ui click 'Close direct' --window 'AP Verify Direct Dialog'
+        Check "ui click in that dialog ($($case.What)): it is closed within moments" ($r.Code -eq 0 -and $clock.Elapsed.TotalSeconds -lt 10 -and $r.Out -match 'window "AP Verify Direct Dialog" \(powershell\.exe pid \d+\) closed') "$([math]::Round($clock.Elapsed.TotalSeconds, 1))s`n$($r.Out)"
+    }
+    Stop-Process -Id $direct.Id -Force -ErrorAction SilentlyContinue
 
     # A modal dialog disables the window it belongs to: `windows` says so, and a click on that window names it.
     Remove-Item $clickFile -ErrorAction SilentlyContinue

@@ -1262,13 +1262,26 @@ internal static unsafe partial class UiaTools
                         break;
                     }
 
+                    // A WinForms button is clicked by a message posted to it, not by Invoke. Invoke runs the click handler
+                    // inside the call, and a handler that opens a modal dialog itself (the ordinary way there) does not
+                    // return until that dialog is closed: `ui click` stood still for its whole time limit and then said
+                    // it had not finished, and for as long as the dialog stayed open UI Automation answered for that
+                    // program only after long waits (15 s to read the dialog, seen). The posted BM_CLICK runs the same
+                    // handler from the program's own message loop.
+                    if (patternId == 10000 && node.Type == 50000 && WinFormsButton(node.Element) is var button && button != 0)
+                    {
+                        if (!logged) ctx.Runtime.Audit.Write($"ui click {label}");
+                        logged = true;
+                        if (UiTools.Post(button, 0x00F5)) return (0, $"{what} {label}"); // BM_CLICK
+                    }
+
                     var p = Pattern(node.Element, patternId, iid);
                     if (p == 0) continue;
                     if (patternId == 10000) hadInvoke = true;
                     if (!logged) ctx.Runtime.Audit.Write($"ui click {label}"); // before the call: a button that opens a dialog may not return for a while
                     logged = true;
-                    var hr = ((delegate* unmanaged[Stdcall]<nint, int>)(*(void***)p)[3])(p); // Invoke / Select
-                    Release(p);
+                    if (!ActWithin(p, ActionPatience, out var hr)) // Invoke / Select
+                        return (0, $"{what} {label} (its action has not come back after {ActionPatience.TotalSeconds:0.#}s: the program is still in its click handler, as it is for as long as a dialog it opened there stays open)");
                     if (hr >= 0) return (0, $"{what} {label}");
                     refused = $" (its own action answered 0x{hr:X8} first, and may have had an effect)";
                 }
@@ -1303,6 +1316,49 @@ internal static unsafe partial class UiaTools
 
     [LibraryImport("ole32.dll")]
     private static partial int CoInitializeEx(nint reserved, uint model);
+
+    /// <summary>How long a control's own action is waited for before the answer goes on without it.</summary>
+    private static readonly TimeSpan ActionPatience = TimeSpan.FromSeconds(1.5);
+
+    /// <summary>
+    /// Calls a pattern's action (Invoke, Select) and waits for it only so long. A button whose click handler opens a
+    /// modal dialog itself (the ordinary way in WinForms) does not return from Invoke until that dialog is closed:
+    /// waited for, `ui click` stood still for its whole time limit and then said it had not finished, with the dialog
+    /// open on the screen. The call goes on on its own thread and lets go of the pattern when it comes back.
+    /// </summary>
+    /// <returns>False when the action has not come back in time; <paramref name="hr"/> is then not known.</returns>
+    private static bool ActWithin(nint pattern, TimeSpan limit, out int hr)
+    {
+        var result = 0;
+        var thread = new Thread(() =>
+        {
+            CoInitializeEx(0, 0); // multithreaded apartment, as the caller's: the pattern can be used from here
+            result = ((delegate* unmanaged[Stdcall]<nint, int>)(*(void***)pattern)[3])(pattern);
+            Release(pattern);
+            Interlocked.Decrement(ref _actionsOutstanding);
+        }) { IsBackground = true, Name = "ui action" };
+        Interlocked.Increment(ref _actionsOutstanding);
+        thread.Start();
+        var returned = thread.Join(limit);
+        hr = returned ? result : 0;
+        return returned;
+    }
+
+    /// <summary>
+    /// Actions that have not come back yet. While there is one, UI Automation answers for that program only when the
+    /// action returns: what changed is then told from the windows alone, which Windows itself lists.
+    /// </summary>
+    private static int _actionsOutstanding;
+
+    /// <summary>The window of a WinForms button behind an element, or 0 when it is not one.</summary>
+    private static nint WinFormsButton(nint element)
+    {
+        var hwnd = (nint)(StateProperty(element, 30020) ?? 0); // NativeWindowHandle
+        if (hwnd == 0) return 0;
+        var name = stackalloc char[128];
+        var length = Win32.GetClassName(hwnd, name, 128);
+        return length > 0 && new string(name, 0, length).StartsWith("WindowsForms10.BUTTON", StringComparison.OrdinalIgnoreCase) ? hwnd : 0;
+    }
 
     [LibraryImport("ole32.dll")]
     private static partial void CoUninitialize();

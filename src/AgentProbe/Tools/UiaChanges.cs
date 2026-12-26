@@ -221,6 +221,8 @@ internal static unsafe partial class UiaTools
     /// <summary>Waits for the screen to settle (up to 1.5 s), then says what is different from <paramref name="watch"/>.</summary>
     private static string Changes(nint automation, UiWatch watch)
     {
+        // An action that has not come back holds UI Automation for that program until it does: the windows are compared.
+        if (Volatile.Read(ref _actionsOutstanding) > 0) automation = 0;
         var sw = Stopwatch.StartNew();
         var beforeSignature = Signature(watch.Windows);
         var now = watch.Windows;
@@ -230,6 +232,7 @@ internal static unsafe partial class UiaTools
         // A window that opens is read as soon as it is seen: a toast or a short message can be gone again before the
         // screen has settled, and what it said is the point of it.
         var appeared = new Dictionary<nint, (WindowInfo window, bool popup, List<UiEntry>? inside, bool cut, bool tried)>();
+        var stillBusy = false;
         while (true)
         {
             Thread.Sleep(90);
@@ -256,8 +259,31 @@ internal static unsafe partial class UiaTools
             if (read) now = Noticeable();
             var current = Signature(now);
             if (current != signature) (signature, stableSince) = (current, sw.Elapsed);
-            if (sw.ElapsedMilliseconds >= 450 && sw.Elapsed - stableSince >= TimeSpan.FromMilliseconds(250)) break;
-            if (sw.ElapsedMilliseconds >= 1500) break;
+            // Nothing moves any more. That means "nothing changed" only when the program has had its turn: while its
+            // window does not answer, it has not come to the input yet or is in the middle of acting on it (a handler
+            // that works for a second before it shows its dialog, any program on a PC that is busy). The look goes on
+            // for as long as that lasts, within twice the usual limit.
+            var settled = sw.ElapsedMilliseconds >= 450 && sw.Elapsed - stableSince >= TimeSpan.FromMilliseconds(250);
+            var answers = !settled || watch.Hwnd == 0 || !Win32.IsWindow(watch.Hwnd) || Win32.SendMessageTimeoutW(watch.Hwnd, 0, 0, 0, 0x0002, 60, out _) != 0; // WM_NULL, abort if hung
+            if (settled && answers) break;
+            if (sw.ElapsedMilliseconds >= (settled ? 3000 : 1500))
+            {
+                stillBusy = settled;
+                break;
+            }
+        }
+
+        // The controls of the window that was acted on are read before the windows are compared, and the windows are
+        // looked at once more after that read: it can take a second on a busy PC, and a dialog that opened meanwhile
+        // was told as new controls of its owner (UI Automation lists it there too), not as the window that opened.
+        var stillThere = watch.Hwnd != 0 && Win32.IsWindowVisible(watch.Hwnd);
+        var readAfter = watch.Controls != null && stillThere && automation != 0;
+        List<UiEntry>? after = null;
+        var cutAfter = false;
+        if (readAfter)
+        {
+            after = Snapshot(automation, watch.Hwnd, WatchNodes, out cutAfter);
+            now = Noticeable();
         }
 
         var lines = new List<string>();
@@ -340,11 +366,9 @@ internal static unsafe partial class UiaTools
 
         // The controls of the window that was acted on.
         var compared = false;
-        var stillThere = watch.Hwnd != 0 && Win32.IsWindowVisible(watch.Hwnd);
         var note = watch.WhyNoControls;
-        if (watch.Controls != null && stillThere && automation != 0)
+        if (readAfter)
         {
-            var after = Snapshot(automation, watch.Hwnd, WatchNodes, out var cutAfter);
             if (after == null)
             {
                 note = "its controls were not compared: UI Automation could not read the window afterwards";
@@ -353,12 +377,13 @@ internal static unsafe partial class UiaTools
             {
                 compared = true;
                 var partial = watch.ControlsCut || cutAfter;
-                var changes = DiffEntries(watch.Controls, after, watch.SkipKey, onlyChanged: partial);
+                var controls = watch.Controls!; // read before, or nothing would have been read after
+                var changes = DiffEntries(controls, after, watch.SkipKey, onlyChanged: partial);
 
                 // Said already: what an opened window holds, and that this window became disabled or enabled.
                 changes.RemoveAll(c => c.StartsWith("+ ", StringComparison.Ordinal) && inOpened.Contains(c[2..]));
-                if (watch.Controls.Count > 0 && now.FirstOrDefault(w => w.Hwnd == watch.Hwnd) is { } self && watch.Windows.FirstOrDefault(w => w.Hwnd == watch.Hwnd) is { } selfBefore && self.Disabled != selfBefore.Disabled)
-                    changes.RemoveAll(c => c.StartsWith("~ " + watch.Controls[0].Key + " ", StringComparison.Ordinal) && c.Contains("(disabled)", StringComparison.Ordinal));
+                if (controls.Count > 0 && now.FirstOrDefault(w => w.Hwnd == watch.Hwnd) is { } self && watch.Windows.FirstOrDefault(w => w.Hwnd == watch.Hwnd) is { } selfBefore && self.Disabled != selfBefore.Disabled)
+                    changes.RemoveAll(c => c.StartsWith("~ " + controls[0].Key + " ", StringComparison.Ordinal) && c.Contains("(disabled)", StringComparison.Ordinal));
                 foreach (var c in changes.Take(WatchLines)) lines.Add(c);
                 if (changes.Count > WatchLines) lines.Add($"… {changes.Count - WatchLines} more controls of that window changed (`ui{(watch.Title.Length > 0 ? " \"" + Format.Clip(watch.Title, 40) + "\"" : "")}` lists them)");
                 if (partial) note = $"the window has more controls than were compared (the first {WatchEntries}, read within 2.5s): controls that appeared or went are not reported, only ones that read differently";
@@ -369,6 +394,8 @@ internal static unsafe partial class UiaTools
             note = "its controls were not compared: UI Automation did not answer in time";
         }
 
+        if (stillBusy)
+            note = (note.Length > 0 ? note + "; " : "") + "the program's window did not answer for the whole look: it was still busy, and what it shows after that is not in this answer";
         var took = (sw.Elapsed.TotalSeconds).ToString("0.0", System.Globalization.CultureInfo.InvariantCulture);
         if (lines.Count == 0)
         {
