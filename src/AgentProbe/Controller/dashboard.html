@@ -337,7 +337,7 @@ const store = (k, v) => { if (v === undefined) return localStorage.getItem('ap.'
 // ---------- language: follows the browser (i.e. the OS) unless the user picked one
 const I18N = {
   en: {
-    f_all: 'All', f_online: 'Online', f_busy: 'Busy', f_offline: 'Offline', pcs: 'PCs', online: 'online', busy: 'busy', offline: 'offline', idle: 'idle', live: 'live', lost: 'agentprobe does not answer on this PC', noanswer: 'agentprobe did not answer. Is it still running on this PC?',
+    f_all: 'All', this_pc: 'this PC', f_online: 'Online', f_busy: 'Busy', f_offline: 'Offline', pcs: 'PCs', online: 'online', busy: 'busy', offline: 'offline', idle: 'idle', live: 'live', lost: 'agentprobe does not answer on this PC', noanswer: 'agentprobe did not answer. Is it still running on this PC?',
     reopen: 'This page belongs to an agentprobe that has ended. Open it again: agentprobe dashboard',
     tt_lang: 'Language', tt_theme: 'Light / dark (T)', tt_close: 'Close (Esc)',
     noscreen: 'No picture came back: the PC is locked, paused or does not answer.', shot_old: 'The picture below is from {0}.',
@@ -372,7 +372,7 @@ const I18N = {
     ag_3: 'What the agent reads', ag_3d: 'This is the output of `agentprobe guide`. It is built into the exe, so it always matches this version.',
   },
   ko: {
-    f_all: '전체', f_online: '연결됨', f_busy: '작업 중', f_offline: '오프라인', pcs: '대', online: '연결됨', busy: '작업 중', offline: '오프라인', idle: '대기', live: '실시간', lost: '이 PC의 agentprobe가 응답하지 않습니다', noanswer: 'agentprobe가 응답하지 않았습니다. 이 PC에서 아직 실행 중인지 확인하세요.',
+    f_all: '전체', this_pc: '이 PC', f_online: '연결됨', f_busy: '작업 중', f_offline: '오프라인', pcs: '대', online: '연결됨', busy: '작업 중', offline: '오프라인', idle: '대기', live: '실시간', lost: '이 PC의 agentprobe가 응답하지 않습니다', noanswer: 'agentprobe가 응답하지 않았습니다. 이 PC에서 아직 실행 중인지 확인하세요.',
     reopen: '이미 끝난 agentprobe의 페이지입니다. 다시 여세요: agentprobe dashboard',
     tt_lang: '언어', tt_theme: '밝게 / 어둡게 (T)', tt_close: '닫기 (Esc)',
     noscreen: '화면을 받지 못했습니다. PC가 잠겨 있거나 일시 멈춤 상태이거나 응답하지 않습니다.', shot_old: '아래 화면은 {0}에 받은 것입니다.',
@@ -541,7 +541,7 @@ async function load() {
     // 403: agentprobe was stopped and started again, and this page still has the old one's key.
     if (r.status === 403) { stale = true; throw 0; }
     if (!r.ok) throw 0;
-    data = await r.json(); failures = 0; loaded = true;
+    data = await r.json(); for (const t of data) if (t.local === '1') t.address = T('this_pc'); failures = 0; loaded = true;
     if (pendingOpen) { const t = data.find(x => x.name.toLowerCase() === pendingOpen.toLowerCase()); pendingOpen = null; if (t) return open(t.id); }
   } catch { failures++; }
   const lost = stale || failures > 1, conn = $('#conn'); conn.classList.toggle('lost', lost); $('.app').classList.toggle('lost', lost);
@@ -587,7 +587,7 @@ function header() {
   $('#d-dot').className = 'dot ' + t.state; $('#d-name').textContent = t.name;
   const r = $('#d-rights'); r.textContent = rightsText(t); r.className = 'tag' + (t.admin === '1' ? ' admin' : '');
   $('#d-sub').textContent = `${t.user}@${t.machine} · ${t.address} · ${t.os} · ${stateText(t)} · agentprobe ${t.version}`;
-  const u = $('#d-update'); u.hidden = !info || t.state === 'offline' || t.version === info.version; if (!u.hidden) u.textContent = T('upd_t_btn', info.version);
+  const u = $('#d-update'); $('#d-rename').hidden = t.local === '1'; u.hidden = !info || t.local === '1' || t.state === 'offline' || t.version === info.version; if (!u.hidden) u.textContent = T('upd_t_btn', info.version);
 }
 function open(id) { sel = id; $('#drawer').classList.add('open'); header(); showTab(tab); render(); }
 function close() { sel = null; $('#drawer').classList.remove('open'); render(); }

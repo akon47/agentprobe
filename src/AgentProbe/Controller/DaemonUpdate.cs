@@ -31,12 +31,12 @@ internal sealed partial class Daemon
 
     /// <summary>Connected PCs whose agentprobe is another version than this PC's, as "name (version)".</summary>
     public List<string> OtherVersions() =>
-        _targets.Values.Where(r => r.Online && r.Version != AppInfo.Version).OrderBy(r => r.Name, StringComparer.OrdinalIgnoreCase).Select(r => $"{r.Name} ({r.Version})").ToList();
+        _targets.Values.Where(r => r.Online && !r.IsLocal && r.Version != AppInfo.Version).OrderBy(r => r.Name, StringComparer.OrdinalIgnoreCase).Select(r => $"{r.Name} ({r.Version})").ToList();
 
     public (int online, int busy) Load()
     {
         var online = _targets.Values.Where(r => r.Online).ToList();
-        return (online.Count, online.Sum(r => r.Connection!.Busy));
+        return (online.Count(r => !r.IsLocal), online.Sum(r => r.Connection!.Busy)); // the session on this PC is no PC to update, but its command can be cut off
     }
 
     private static void WaitForExit(int pid, int milliseconds)
@@ -173,6 +173,13 @@ internal sealed partial class Daemon
                 await output(L(
                     $"{online} connected PC{(online == 1 ? "" : "s")} will reconnect by {(online == 1 ? "itself" : "themselves")} within seconds. `agentprobe -t all update` brings them to {latest.Version} too.\n",
                     $"연결된 PC {online}대는 몇 초 안에 스스로 다시 연결됩니다. `agentprobe -t all update`로 그 PC들도 {latest.Version}(으)로 올릴 수 있습니다.\n"));
+            }
+
+            if (LocalConnection != null)
+            {
+                await output(L(
+                    $"The session on this PC (-t local) goes on as {AppInfo.Version}. The next one is {latest.Version}: agentprobe -t local end\n",
+                    $"이 PC의 세션(-t local)은 {AppInfo.Version}(으)로 계속 돕니다. 끝내고 다시 시작하면 {latest.Version}이(가) 됩니다: agentprobe -t local end\n"));
             }
 
             LeaveSoon();
@@ -334,6 +341,13 @@ internal sealed partial class Daemon
         string L(string english, string korean) => ko ? korean : english;
         var name = t.DisplayName;
         var theirs = t.Info.GetValueOrDefault("ver", "?");
+        if (t.IsLocal)
+        {
+            return (2, L(
+                $"local is the session on this PC, and runs this PC's own agentprobe: `agentprobe update` updates that. The session ({theirs}) runs the new one after `agentprobe -t local end`.",
+                $"local은 이 PC의 세션이라 이 PC의 agentprobe를 그대로 씁니다. `agentprobe update`가 그것을 업데이트합니다. 지금 세션({theirs})은 `agentprobe -t local end` 다음부터 새 버전으로 돕니다."));
+        }
+
         if (theirs == AppInfo.Version && !force)
         {
             // Same number is not proof of the same file (two builds of one version), but it is the normal case.

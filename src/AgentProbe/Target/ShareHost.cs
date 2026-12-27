@@ -62,7 +62,10 @@ internal sealed partial class ShareHost
         _langAsked = args.Get("lang");
         if (_langAsked != null) Lang.Set(_langAsked);
         IsResume = args.Flag("resume");
+        LocalSession.IsThisProcess = _local = args.Flag("local");
     }
+
+    private readonly bool _local; // the session on the developer PC itself (see LocalSession)
 
     private string? Label { get; set; }
 
@@ -136,6 +139,13 @@ internal sealed partial class ShareHost
                 $"share: {unknown} 옵션은 없습니다{(meant != null ? $" (--{meant} 옵션을 뜻하셨나요?)" : "")}. 공유하지 않았습니다. 옵션: --yes, --trust <키>, --name <이름>, --read-only, --minimized, --lang en|ko, --dry-run. 개발 PC의 주소는 옵션 없이 적습니다.");
         }
 
+        if (args.Flag("local") && argv.Length != 1)
+        {
+            return Lang.T(
+                "share: --local is what agentprobe starts the session on this PC with, and takes nothing else. For an app on this PC: agentprobe -t local start --exe <path>. Nothing was shared.",
+                "share: --local은 agentprobe가 이 PC의 세션을 시작할 때 쓰는 것이라 다른 옵션과 함께 쓸 수 없습니다. 이 PC의 앱을 테스트하려면: agentprobe -t local start --exe <경로>. 공유하지 않았습니다.");
+        }
+
         if (args.Get("trust") is { } trust && trust.Replace("-", "").Length != 16)
         {
             // A shortened key would accept every developer PC whose key merely starts the same way.
@@ -152,7 +162,10 @@ internal sealed partial class ShareHost
         Controller.Updater.CleanupOld();
 
         // Two instances on one PC would fight over the workspace, the banner and the resume-after-reboot state.
-        using var single = new Mutex(true, $"Local\\{AppInfo.Name}-share{AppInfo.Instance}", out var first);
+        // (The session on a developer PC itself is apart: such a PC can be shared with another one at the same time.)
+        var local = args.Flag("local");
+        using var single = new Mutex(true, local ? LocalSession.MutexName : LocalSession.ShareMutexName, out var first);
+        if (!first && local) return 1; // started twice in the same moment: the other one is the session
         if (!first)
         {
             Console.WriteLine(Lang.T(
@@ -175,7 +188,7 @@ internal sealed partial class ShareHost
     }
 
     /// <summary>The options of `share` that take no value, and the ones that take one (--resume and --after are what agentprobe gives itself).</summary>
-    private static readonly string[] Switches = ["yes", "resume", "dry-run", "minimized", "read-only"];
+    private static readonly string[] Switches = ["yes", "resume", "dry-run", "minimized", "read-only", "local"];
     private static readonly string[] Valued = ["trust", "controller", "name", "lang", "after"];
 
     /// <summary>The first option that wants a value and is followed by another option or by nothing; null when there is none.</summary>
@@ -281,6 +294,16 @@ internal sealed partial class ShareHost
             if (Label == null && state.Label.Length > 0) Label = state.Label;
             if (_langAsked == null && state.Lang.Length > 0) Lang.Set(_langAsked = state.Lang);
         }
+        else if (_local)
+        {
+            // This user's own developer PC key, for both ends: only a process of this user can read it. Nothing is
+            // looked for on the network, and no other key and no other address is ever accepted.
+            _identity = Identity.LoadOrCreate(Path.Combine(AppInfo.StateDir, "controller.key"));
+            _trustedKey = _identity.PublicKey;
+            _trustedFingerprint = _identity.Fingerprint;
+            _lastEndpoint = new IPEndPoint(IPAddress.Loopback, AppInfo.Port);
+            _controllerName = "this PC (-t local)"; // for the log
+        }
         else
         {
             _identity = TargetIdentity.Load(out _keyKept);
@@ -288,7 +311,7 @@ internal sealed partial class ShareHost
 
         try
         {
-            Console.Title = Lang.T("agentprobe - sharing this PC", "agentprobe - 이 PC 공유 중");
+            Console.Title = _local ? Lang.T("agentprobe - testing on this PC", "agentprobe - 이 PC에서 테스트 중") : Lang.T("agentprobe - sharing this PC", "agentprobe - 이 PC 공유 중");
         }
         catch (IOException)
         {
@@ -298,13 +321,16 @@ internal sealed partial class ShareHost
         _runtime = new TargetRuntime(Label, workDir)
         {
             ReadOnly = ReadOnlyShare,
-            PrepareReboot = PrepareReboot,
-            UpdateTo = UpdateTo,
-            Elevate = Elevate,
-            RequestEnd = removeExe => _ = Task.Run(() => End(removeExe, askedToEnd: true)),
+            IsLocal = _local,
+            PrepareReboot = _local ? null : PrepareReboot, // what these leave behind for the next start belongs to a shared PC
+            UpdateTo = _local ? null : UpdateTo,
+            Elevate = _local ? null : Elevate,
+            RequestEnd = removeExe => _ = Task.Run(() => End(removeExe && !_local, askedToEnd: true)),
         };
         _instance = this;
-        Tools.TraceTools.TakeOverLeftovers(_runtime, IsResume);
+
+        // Not while the other kind of session runs on this PC: what it has changed is no leftover.
+        if (!LocalSession.OtherKindRuns) Tools.TraceTools.TakeOverLeftovers(_runtime, IsResume);
         WatchLogoffAndShutdown();
         ConsoleLog.Start();
         if (resumedHistory != null) _runtime.SeedHistory(resumedHistory, _resumedAfterUpdate ? "update" : "reboot");
@@ -330,8 +356,8 @@ internal sealed partial class ShareHost
         Badge.SessionEnding = () => End(false, windowsIsEnding: true);
 
         PrintBanner();
-        KeepAwake(true);
-        _runtime.Audit.Write(_resumedAfterUpdate ? $"sharing resumed as agentprobe {AppInfo.Version} after an update"
+        if (!_local) KeepAwake(true); // a session forgotten on one's own PC must not keep it from sleeping
+        _runtime.Audit.Write(_local ? $"session on this PC started by {Environment.UserName} (-t local)" : _resumedAfterUpdate ? $"sharing resumed as agentprobe {AppInfo.Version} after an update"
             : IsResume ? "sharing resumed after reboot"
             : $"sharing started by {Environment.UserName}");
 
@@ -341,7 +367,7 @@ internal sealed partial class ShareHost
             if (WorkFolders.RemoveLeftovers(workDirInUse) is { } removed) _runtime.Audit.Write(removed);
         });
 
-        var probing = Task.Run(() => Discovery.ProbeAsync(OnControllerSeen, _extraHosts, () => _connected, _stop.Token));
+        var probing = _local ? Task.CompletedTask : Task.Run(() => Discovery.ProbeAsync(OnControllerSeen, _extraHosts, () => _connected, _stop.Token));
         try
         {
             await ConnectLoopAsync();
@@ -366,9 +392,11 @@ internal sealed partial class ShareHost
         var name = $"{Environment.MachineName}{(Label != null ? $" \"{Label}\"" : "")}";
         var who = (Environment.IsPrivilegedProcess ? Lang.T("administrator", "관리자 권한") : Lang.T("standard user rights", "일반 사용자 권한")) + ReadOnlyNote;
         TargetScreen.Start(
-            () => Lang.T($"agentprobe {AppInfo.Version}  -  sharing this PC: {name}, user {Environment.UserName} ({who})", $"agentprobe {AppInfo.Version}  -  이 PC 공유 중: {name}, 사용자 {Environment.UserName} ({who})"),
+            () => _local
+                ? Lang.T($"agentprobe {AppInfo.Version}  -  testing on this PC ({who})", $"agentprobe {AppInfo.Version}  -  이 PC에서 테스트 중 ({who})")
+                : Lang.T($"agentprobe {AppInfo.Version}  -  sharing this PC: {name}, user {Environment.UserName} ({who})", $"agentprobe {AppInfo.Version}  -  이 PC 공유 중: {name}, 사용자 {Environment.UserName} ({who})"),
             _runtime.Audit.FilePath ?? Lang.T("(log file unavailable)", "(로그 파일을 만들 수 없음)"),
-            () => new TargetScreen.State(_connected, _runtime.Paused, _controllerName),
+            () => new TargetScreen.State(_connected, _runtime.Paused, _controllerName, _local),
             SetPaused,
             () => _ = Task.Run(() => End(false))); // not on the screen's own thread, which ending waits for
     }
@@ -379,7 +407,13 @@ internal sealed partial class ShareHost
     {
         var name = $"{Environment.MachineName}{(Label != null ? $" \"{Label}\"" : "")}";
         var log = _runtime.Audit.FilePath ?? Lang.T("(log file unavailable)", "(로그 파일을 만들 수 없음)");
-        if (Lang.Korean)
+        if (_local)
+        {
+            Console.WriteLine(Lang.T($"agentprobe {AppInfo.Version}  -  testing on this PC", $"agentprobe {AppInfo.Version}  -  이 PC에서 테스트 중"));
+            Console.WriteLine(Lang.T($"  What `agentprobe -t local ...` does here is listed below and saved to {log}", $"  `agentprobe -t local ...`이 여기서 한 일이 아래에 나오고 여기에 남습니다: {log}"));
+            Console.WriteLine(Lang.T("  Close this window to end it: what it started is stopped and what it changed is put back.", "  끝내려면 이 창을 닫으세요. 시작한 프로그램은 멈추고 바꾼 설정은 되돌립니다."));
+        }
+        else if (Lang.Korean)
         {
             var who = (Environment.IsPrivilegedProcess ? "관리자 권한" : "일반 사용자 권한") + ReadOnlyNote;
             Console.WriteLine($"agentprobe {AppInfo.Version}  -  이 PC 공유 중: {name}, 사용자 {Environment.UserName} ({who})");
@@ -472,8 +506,17 @@ internal sealed partial class ShareHost
         var ct = _stop.Token;
         var announcedWaiting = false;
         var wasConnected = false;
+        var lastUp = DateTime.UtcNow;
         while (!ct.IsCancellationRequested)
         {
+            if (_runtime.Paused) lastUp = DateTime.UtcNow; // the person here has it on hold: that is no waiting
+            if (_local && DateTime.UtcNow - lastUp > LocalSession.GiveUpAfter)
+            {
+                _runtime.Audit.Write($"agentprobe's background process has been gone for {Format.Duration(LocalSession.GiveUpAfter)}: ending the session");
+                _ = Task.Run(() => End(false));
+                await Task.Delay(Timeout.Infinite, ct);
+            }
+
             if (_trustedFingerprint == null)
             {
                 var chosen = await ChooseControllerAsync(ct);
@@ -503,6 +546,20 @@ internal sealed partial class ShareHost
                     await tcp.ConnectAsync(endpoint, connectCts.Token);
                 }
 
+                // A session with administrator rights serves a background process that has them too, and no other: every
+                // program of this user can read the key, and would get those rights through it.
+                if (_local && Environment.IsPrivilegedProcess)
+                {
+                    var elevated = Tools.NetTools.PeerIsElevated((IPEndPoint)tcp.Client.LocalEndPoint!, (IPEndPoint)tcp.Client.RemoteEndPoint!);
+                    if (elevated == null) throw new IOException("whose connection this is cannot be told");
+                    if (elevated == false)
+                    {
+                        _runtime.Audit.Write("agentprobe's background process has no administrator rights any more: ending this session, which has them");
+                        _ = Task.Run(() => End(false));
+                        await Task.Delay(Timeout.Infinite, ct);
+                    }
+                }
+
                 tcp.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true);
                 await using var channel = await HandshakeAsync(tcp.GetStream(), ct);
                 _trustedKey = channel.PeerPublicKey;
@@ -511,11 +568,7 @@ internal sealed partial class ShareHost
                 (announcedWaiting, wasConnected) = (false, true);
 
                 _runtime.Audit.Write($"connected to {_controllerName} at {endpoint.Address}  key {channel.PeerFingerprint}");
-                Badge.Show(
-                    _runtime.Paused ? Lang.T($"Remote control PAUSED  -  {_controllerName}", $"원격 제어 일시 멈춤  -  {_controllerName}")
-                        : Lang.T($"Remote control active  -  {_controllerName}", $"원격 제어 중  -  {_controllerName}"),
-                    _runtime.Paused ? Lang.T("agentprobe: paused here. Press Enter in its window to resume.", "agentprobe: 여기서 일시 멈춤. 계속하려면 agentprobe 창에서 Enter를 누르세요.")
-                        : Lang.T("agentprobe: this PC is being controlled remotely. Close its window to stop.", "agentprobe: 이 PC가 원격으로 제어되고 있습니다. 멈추려면 agentprobe 창을 닫으세요."));
+                ShowBadge();
                 var session = new TargetSession(channel, _runtime, _controllerName, a => Badge.SetDetail(DateTime.Now.ToString("HH:mm:ss") + "  " + a));
                 _connected = true;
                 StartScreen();
@@ -527,6 +580,7 @@ internal sealed partial class ShareHost
                 finally
                 {
                     _connected = false;
+                    lastUp = DateTime.UtcNow;
                     Badge.Hide();
                 }
 
@@ -801,14 +855,20 @@ internal sealed partial class ShareHost
                 : Lang.T("  == Resumed. ==", "  == 다시 받습니다. =="));
         }
 
-        if (_connected)
-        {
-            Badge.Show(
-                paused ? Lang.T($"Remote control PAUSED  -  {_controllerName}", $"원격 제어 일시 멈춤  -  {_controllerName}")
-                    : Lang.T($"Remote control active  -  {_controllerName}", $"원격 제어 중  -  {_controllerName}"),
-                paused ? Lang.T("agentprobe: paused here. Press Enter in its window to resume.", "agentprobe: 여기서 일시 멈춤. 계속하려면 agentprobe 창에서 Enter를 누르세요.")
-                    : Lang.T("agentprobe: this PC is being controlled remotely. Close its window to stop.", "agentprobe: 이 PC가 원격으로 제어되고 있습니다. 멈추려면 agentprobe 창을 닫으세요."));
-        }
+        if (_connected) ShowBadge();
+    }
+
+    /// <summary>The banner, as things are now. On one's own PC it says so; it is there all the same.</summary>
+    private void ShowBadge()
+    {
+        var paused = _runtime.Paused;
+        Badge.Show(
+            _local ? (paused ? Lang.T("agentprobe PAUSED on this PC", "이 PC의 agentprobe 일시 멈춤") : Lang.T("agentprobe is testing on this PC", "agentprobe가 이 PC에서 테스트 중"))
+                : paused ? Lang.T($"Remote control PAUSED  -  {_controllerName}", $"원격 제어 일시 멈춤  -  {_controllerName}")
+                : Lang.T($"Remote control active  -  {_controllerName}", $"원격 제어 중  -  {_controllerName}"),
+            paused ? Lang.T("agentprobe: paused here. Press Enter in its window to resume.", "agentprobe: 여기서 일시 멈춤. 계속하려면 agentprobe 창에서 Enter를 누르세요.")
+                : _local ? Lang.T("Started with -t local. Close its window in the taskbar to stop.", "-t local로 시작했습니다. 멈추려면 작업 표시줄의 agentprobe 창을 닫으세요.")
+                : Lang.T("agentprobe: this PC is being controlled remotely. Close its window to stop.", "agentprobe: 이 PC가 원격으로 제어되고 있습니다. 멈추려면 agentprobe 창을 닫으세요."));
     }
 
     private Dictionary<string, string> BuildHello()
@@ -1125,7 +1185,7 @@ internal sealed partial class ShareHost
             // find it back at the next logon without having been asked.
             _runtime.Audit.Write(_runtime.RebootPending ? "sharing stopped before the requested reboot happened; the resume entry was removed, so it does not come back after a reboot" : "sharing stopped");
             _runtime.Cleanup();
-            Resume.Unregister();
+            if (!_local) Resume.Unregister(); // that of a PC shared with another one at the same time is not ours
             if (removeExe)
             {
                 TargetIdentity.Forget();

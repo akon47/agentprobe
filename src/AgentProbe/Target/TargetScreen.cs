@@ -30,7 +30,7 @@ internal static partial class TargetScreen
     }
 
     /// <summary>What the header says, asked for at every redraw.</summary>
-    public sealed record State(bool Connected, bool Paused, string Controller);
+    public sealed record State(bool Connected, bool Paused, string Controller, bool Local = false);
 
     private readonly record struct Row(string Text, int Indent, int Entry, int Button, string Sgr);
 
@@ -181,7 +181,10 @@ internal static partial class TargetScreen
         // The header: who, what state, where the log is, and the buttons. It never scrolls away.
         _header = [];
         var state = _shown;
-        var tag = state.Paused ? Lang.T(" PAUSED: remote commands are refused ", " 일시 멈춤: 원격 명령을 받지 않음 ")
+        var tag = state is { Local: true, Paused: true } ? Lang.T(" PAUSED: commands are refused ", " 일시 멈춤: 명령을 받지 않음 ")
+            : state is { Local: true, Connected: true } ? Lang.T(" running: agentprobe -t local ", " 실행 중: agentprobe -t local ")
+            : state.Local ? Lang.T(" waiting for agentprobe's background process ", " agentprobe 백그라운드 프로세스를 기다리는 중 ")
+            : state.Paused ? Lang.T(" PAUSED: remote commands are refused ", " 일시 멈춤: 원격 명령을 받지 않음 ")
             : state.Connected ? Lang.T($" CONTROLLED by {state.Controller} ", $" 원격 제어 중: {state.Controller} ")
             : Lang.T(" not connected: waiting for the developer PC ", " 연결 끊김: 개발 PC를 기다리는 중 ");
         var title = _title?.Invoke() ?? "agentprobe";
@@ -196,13 +199,18 @@ internal static partial class TargetScreen
             _header.Add(new Row("\u0001" + Home.Clip(tag, cells), 0, -1, 0, ""));
         }
 
-        foreach (var part in Wrap(Lang.T($"What the other PC changes, reads from files or sees of the screen is listed below and saved to {_logPath}", $"다른 PC에서 바꾸거나, 파일을 읽거나, 화면을 본 일이 아래에 나오고 다음 파일에 남습니다: {_logPath}"), cells))
+        foreach (var part in Wrap(state.Local ? Lang.T($"What `agentprobe -t local ...` does on this PC is listed below and saved to {_logPath}", $"`agentprobe -t local ...`이 이 PC에서 한 일이 아래에 나오고 다음 파일에 남습니다: {_logPath}") : Lang.T($"What the other PC changes, reads from files or sees of the screen is listed below and saved to {_logPath}", $"다른 PC에서 바꾸거나, 파일을 읽거나, 화면을 본 일이 아래에 나오고 다음 파일에 남습니다: {_logPath}"), cells))
             _header.Add(new Row(part, 0, -1, 0, "90"));
         _header.Add(state.Paused
             ? new Row(Lang.T(" [Enter] Resume ", " [Enter] 다시 받기 "), 0, -1, ButtonResume, "")
-            : new Row(Lang.T(" [Space] Pause remote commands ", " [스페이스] 원격 명령 잠깐 멈추기 "), 0, -1, ButtonPause, ""));
+            : new Row(state.Local ? Lang.T(" [Space] Pause ", " [스페이스] 잠깐 멈추기 ") : Lang.T(" [Space] Pause remote commands ", " [스페이스] 원격 명령 잠깐 멈추기 "), 0, -1, ButtonPause, ""));
         if (File.Exists(_logPath)) _header.Add(new Row(Lang.T(" [Click] Open the log file ", " [클릭] 로그 파일 열기 "), 0, -1, ButtonLog, ""));
-        _header.Add(new Row(Lang.T("Close this window to stop sharing. Nothing is installed.", "공유를 끝내려면 이 창을 닫으세요. 설치되는 것은 없습니다."), 0, -1, 0, "90"));
+        if (state.Local)
+        {
+            foreach (var part in Wrap(Lang.T("Close this window to end it: what it started is stopped, what it changed is put back.", "끝내려면 이 창을 닫으세요. 시작한 프로그램은 멈추고 바꾼 설정은 되돌립니다."), cells))
+                _header.Add(new Row(part, 0, -1, 0, "90"));
+        }
+        else _header.Add(new Row(Lang.T("Close this window to stop sharing. Nothing is installed.", "공유를 끝내려면 이 창을 닫으세요. 설치되는 것은 없습니다."), 0, -1, 0, "90"));
 
         // The list: one row per line, or all of it for a line that was clicked open.
         _rows = [];

@@ -26,7 +26,7 @@ internal static class DumpTool
               Open it with WinDbg / Visual Studio / dotnet-dump on the developer PC. The process keeps running.
               --keep-remote leaves the dump in the session workspace on the target and prints its path instead of
               sending it (a full dump is often gigabytes: analyse it there, or `pull` it later). It goes with the
-              workspace at `end`.
+              workspace at `end`. With -t local it is written to the folder you are in, and stays.
             """, DumpAsync),
     ];
 
@@ -85,7 +85,7 @@ internal static class DumpTool
         var full = a.Flag("full");
         var keep = a.Flag("keep-remote");
         var file = keep
-            ? Path.Combine(ctx.Runtime.WorkDir, $"{Path.GetFileNameWithoutExtension(p.Name)}-{p.Pid}-{DateTime.Now:HHmmss}.dmp")
+            ? Path.Combine(ctx.Runtime.BaseDir, $"{Path.GetFileNameWithoutExtension(p.Name)}-{p.Pid}-{DateTime.Now:HHmmss}.dmp")
             : Path.Combine(Path.GetTempPath(), $"{AppInfo.Name}-{Guid.NewGuid():N}.dmp");
         try
         {

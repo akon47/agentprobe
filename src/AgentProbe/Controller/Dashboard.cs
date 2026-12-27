@@ -301,6 +301,7 @@ internal sealed class Dashboard(Daemon daemon)
                 ["name"] = r.Name,
                 ["machine"] = r.Machine,
                 ["user"] = r.User,
+                ["local"] = r.IsLocal ? "1" : "0",
                 ["address"] = r.Address,
                 ["os"] = r.Os,
                 ["version"] = r.Version,

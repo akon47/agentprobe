@@ -93,6 +93,25 @@ broadcast nor multicast. `agentprobe share --dry-run` lists where it looks and w
 behind a router or on a larger VPN is not found that way; start it with the address instead:
 `agentprobe share 192.168.0.20`.
 
+## An app on your own PC
+
+No second PC is needed to let an agent test what it has just built. `-t local` is this PC:
+
+```powershell
+agentprobe -t local start --exe bin\Debug\MyApp.exe    # paths are relative to the folder you are in
+agentprobe -t local ui click Save --window MyApp       # drive it, and hear what changed
+agentprobe -t local watch start MyApp                  # leaks, crashes, hangs
+agentprobe -t local end                                # stop it and put back what was changed
+```
+
+The first command that needs one starts a session on this PC: a window in the taskbar with the activity log, and the
+same banner as on a tested PC. It ends with `end`, by closing that window, or with `agentprobe stop`. Nobody has to
+approve it, because it is your own account on your own PC: it connects to `127.0.0.1` only and proves itself with your key.
+It is used only when it is named. A command without `-t`, or with `-t all`, never runs on your PC, and `reboot` is refused there.
+Clicks and keys sent as real input use your mouse and keyboard; `agentprobe guide local` tells agents to prefer the ways that do not.
+
+To see whether it runs on a PC without your tools and runtimes, share another PC as above.
+
 ## Why not just SSH?
 
 | | SSH | agentprobe |

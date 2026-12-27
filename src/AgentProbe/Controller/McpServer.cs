@@ -380,7 +380,7 @@ internal static class McpServer
                 if (args.ValueKind == JsonValueKind.Object && args.TryGetProperty("diff", out var df) && df.ValueKind == JsonValueKind.True) shotArgs.Add("--diff");
                 try
                 {
-                    var (code, text) = await DaemonAsync(new PipeMsg { Op = "run", Target = Arg(args, "target") ?? Cli.DefaultTarget(), Tool = "screenshot", Args = [.. shotArgs], LocalPath = file });
+                    var (code, text) = await ClientSide.RemoteAsync(Arg(args, "target") ?? Cli.DefaultTarget(), "screenshot", [.. shotArgs], file);
                     if (code != 0 || !File.Exists(file))
                     {
                         await TextAsync(id, text, code != 0); // no file and no error: nothing changed since the last one (--diff)

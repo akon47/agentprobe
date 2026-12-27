@@ -46,6 +46,9 @@ internal sealed class TargetRecord
     public TargetConnection? Connection { get; set; }
 
     public bool Online => Connection is { Alive: true };
+
+    /// <summary>The session on this PC itself (-t local), not another PC.</summary>
+    public bool IsLocal => Key == Target.LocalSession.Name;
 }
 
 /// <summary>
@@ -202,7 +205,12 @@ internal sealed partial class Daemon
 
             await using (channel)
             {
-                var conn = new TargetConnection(channel, remote, hello);
+                // This PC's own key: the session on this PC. The key is this user's and the connection comes from this
+                // PC; the same key from anywhere else is somebody who has a copy of it.
+                var isLocal = channel.PeerPublicKey.AsSpan().SequenceEqual(_identity.PublicKey);
+                if (isLocal && !IPAddress.IsLoopback(remote)) throw new AuthenticationFailedException("this PC's own key, from another address");
+                if (!isLocal && hello.GetValueOrDefault("machine") == Target.LocalSession.Name) throw new InvalidDataException("a PC that calls itself the session on this PC");
+                var conn = new TargetConnection(channel, remote, hello) { IsLocal = isLocal };
                 var record = Register(conn);
                 Log($"target connected: {record.Name} ({conn.Machine}, {remote}) key {conn.Fingerprint}");
 
@@ -240,6 +248,11 @@ internal sealed partial class Daemon
                     watchdogStop.Cancel();
                     record.LastSeenUtc = DateTime.UtcNow;
                     record.LastCommand = conn.LastCommand.Length > 0 ? conn.LastCommand : record.LastCommand;
+                    lock (_targets)
+                    {
+                        if (record.IsLocal && record.Connection == conn) _targets.TryRemove(record.Key, out _); // over, not a PC that is away
+                    }
+
                     Log($"target disconnected: {record.Name}");
                 }
             }
@@ -260,6 +273,15 @@ internal sealed partial class Daemon
         var machineId = conn.MachineId;
         lock (_targets)
         {
+            if (conn.IsLocal)
+            {
+                conn.RecordKey = conn.DisplayName = Target.LocalSession.Name;
+                var here = _targets.GetOrAdd(conn.RecordKey, k => new TargetRecord { Key = k, MachineId = k, Name = k });
+                if (here.Connection is { Alive: true } stale && stale != conn) stale.Abort();
+                Fill(here, conn);
+                return here;
+            }
+
             // Normally one record per machine id. If a live connection with a DIFFERENT key already holds that id,
             // this is another PC reporting the same id (cloned disk image): give it its own record instead of
             // letting it take the first one's place.
@@ -317,18 +339,159 @@ internal sealed partial class Daemon
             if (record.Connection is { Alive: true } previous && previous != conn) previous.Abort();
 
             record.Name = name;
-            record.Machine = conn.Machine;
-            record.User = conn.Info.GetValueOrDefault("user", "?");
-            record.Address = conn.Address.ToString();
-            record.OtherAddresses = OtherAddressesOf(conn, record.Address);
-            record.Os = conn.Info.GetValueOrDefault("os", "?");
-            record.Version = conn.Info.GetValueOrDefault("ver", "?");
-            record.Admin = conn.IsAdmin;
-            record.ReadOnly = conn.Info.GetValueOrDefault("ro") == "1";
-            record.LastSeenUtc = DateTime.UtcNow;
-            record.Connection = conn;
+            Fill(record, conn);
             return record;
         }
+    }
+
+    private static void Fill(TargetRecord record, TargetConnection conn)
+    {
+        record.Machine = conn.Machine;
+        record.User = conn.Info.GetValueOrDefault("user", "?");
+        record.Address = conn.IsLocal ? "this PC" : conn.Address.ToString();
+        record.OtherAddresses = conn.IsLocal ? [] : OtherAddressesOf(conn, record.Address);
+        record.Os = conn.Info.GetValueOrDefault("os", "?");
+        record.Version = conn.Info.GetValueOrDefault("ver", "?");
+        record.Admin = conn.IsAdmin;
+        record.ReadOnly = conn.Info.GetValueOrDefault("ro") == "1";
+        record.LastSeenUtc = DateTime.UtcNow;
+        record.Connection = conn;
+    }
+
+    private readonly SemaphoreSlim _localGate = new(1, 1);
+
+    private TargetConnection? LocalConnection => _targets.GetValueOrDefault(Target.LocalSession.Name) is { Online: true, Connection.Ending: false } r ? r.Connection : null;
+
+    /// <summary>
+    /// For a command with -t local: the session on this PC is there when this returns null, started if need be (and
+    /// said). Otherwise the exit code; why has been said then.
+    /// </summary>
+    private async Task<int?> EnsureLocalAsync(PipeMsg req, bool ko, Func<string, Task> err, CancellationToken ct)
+    {
+        string L(string english, string korean) => ko ? korean : english;
+        if (req.Op == "run" && Target.LocalSession.Refusal(req.Tool, req.Args ?? []) is { } refused)
+        {
+            await err(refused);
+            return 2;
+        }
+
+        if (req.Op == "push" && LocalPushRefusal(req) is { } noPush)
+        {
+            await err(noPush);
+            return 2;
+        }
+
+        if (LocalConnection != null) return null;
+        async Task<int> NoneAsync()
+        {
+            await err(L($"{req.Tool}: no session is running on this PC, so there is nothing to show or end. A command that needs one starts it: agentprobe -t local start --exe <path>",
+                $"{req.Tool}: 이 PC에서 실행 중인 세션이 없어 보여 주거나 끝낼 것이 없습니다. 세션이 필요한 명령이 자동으로 시작합니다: agentprobe -t local start --exe <경로>"));
+            return 3;
+        }
+
+        await _localGate.WaitAsync(ct); // two commands at once start one session
+        try
+        {
+            // One that is there may be about to connect again, or about to end: then the next one is started.
+            var started = false;
+            for (var until = DateTime.UtcNow.AddSeconds(30); LocalConnection == null; await Task.Delay(50, ct))
+            {
+                if (!started && !Target.LocalSession.Exists())
+                {
+                    if (req.Op == "run" && Target.LocalSession.NeedsOneRunning(req.Tool)) return await NoneAsync();
+                    if (Target.LocalSession.Start() is { } why)
+                    {
+                        await err(L($"Could not start a session on this PC: {why} Nothing was run.", $"이 PC에서 세션을 시작하지 못했습니다: {why} 아무것도 실행하지 않았습니다."));
+                        return 3;
+                    }
+
+                    started = true;
+                    until = DateTime.UtcNow.AddSeconds(30);
+                }
+
+                if (DateTime.UtcNow < until) continue;
+                await err(L("The session on this PC did not connect within 30 s. Nothing was run. Look at its window in the taskbar, or close it and try again.",
+                    "이 PC의 세션이 30초 안에 연결되지 않았습니다. 아무것도 실행하지 않았습니다. 작업 표시줄의 agentprobe 창을 확인하거나, 닫고 다시 시도하세요."));
+                return 3;
+            }
+
+            if (started)
+            {
+                Log("session on this PC started");
+                await err(L("[started a session on this PC (its window is in the taskbar). `agentprobe -t local end` ends it: what it started is stopped, what it changed is put back]",
+                    "[이 PC에서 세션을 시작했습니다 (창은 작업 표시줄에 있습니다). `agentprobe -t local end`로 끝내면 시작한 프로그램은 멈추고 바꾼 설정은 되돌립니다]"));
+            }
+
+            return null;
+        }
+        finally
+        {
+            _localGate.Release();
+        }
+    }
+
+    /// <summary>Its workspace is no place to look for a file that is on this PC already, and is deleted at the end.</summary>
+    private static string? LocalPushRefusal(PipeMsg req)
+    {
+        var to = Environment.ExpandEnvironmentVariables(req.RemotePath ?? "");
+        if (!Path.IsPathFullyQualified(to))
+            return "push: with -t local the files are on this PC already: use them where they are (agentprobe -t local start --exe <path>). To copy them somewhere, give a full path to copy to. Nothing was copied.";
+        return string.Equals(Path.GetFullPath(to).TrimEnd('\\'), Path.GetFullPath(req.LocalPath!).TrimEnd('\\'), StringComparison.OrdinalIgnoreCase)
+            ? $"push: {req.LocalPath} would be copied onto itself. Nothing was copied." : null;
+    }
+
+    /// <summary>`end` for the session on this PC answers once it is gone, so that the next command cannot meet it while it closes.</summary>
+    private async Task<int> RunLocalEndAsync(TargetConnection t, PipeMsg req, RunSink sink, CancellationToken ct)
+    {
+        var code = -1;
+        t.Ending = true;
+        try
+        {
+            code = await RunOneAsync(t, req, sink, ct);
+            for (var until = DateTime.UtcNow.AddSeconds(15); code == 0 && Target.LocalSession.Exists() && DateTime.UtcNow < until;) await Task.Delay(50, ct);
+        }
+        finally
+        {
+            // Paused, or refused: it goes on. Cancelled: it may be ending all the same, which shows in a moment.
+            if (code != 0 && !ct.IsCancellationRequested) t.Ending = false;
+            else if (code != 0) _ = Task.Delay(3000).ContinueWith(_ => t.Ending = false);
+        }
+
+        return code;
+    }
+
+    /// <summary>`stop`: the session on this PC would be left without this process, so it ends first, and what became of it is said.</summary>
+    private async Task EndLocalAsync(bool ko, Func<string, Task> output)
+    {
+        if (!Target.LocalSession.Exists()) return;
+        var said = new StringBuilder();
+        if (LocalConnection is { } conn)
+        {
+            Task Add(string s)
+            {
+                lock (said) said.Append(s);
+                return Task.CompletedTask;
+            }
+
+            using var limit = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
+            limit.CancelAfter(TimeSpan.FromSeconds(30));
+            try
+            {
+                await RunOneAsync(conn, new PipeMsg { Op = "run", Tool = "end", Args = [] }, new RunSink(Add, Add, _ => Task.CompletedTask, _ => Task.CompletedTask), limit.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                // said below
+            }
+        }
+        else
+        {
+            for (var until = DateTime.UtcNow.AddSeconds(8); Target.LocalSession.Exists() && DateTime.UtcNow < until;) await Task.Delay(50); // ending already
+        }
+
+        var still = Target.LocalSession.Exists();
+        await output((ko ? "이 PC의 세션: " : "session on this PC: ") + (still
+            ? (ko ? "아직 실행 중입니다. 작업 표시줄의 그 창을 닫아 끝내세요. " : "still running: close its window in the taskbar to end it. ") : "") + said.ToString().Trim().Replace("session ended: ", "ended: ", StringComparison.Ordinal) + "\n");
     }
 
     private void LoadLabels()
@@ -467,6 +630,7 @@ internal sealed partial class Daemon
     {
         note = "";
         var machineId = key;
+        if (key == Target.LocalSession.Name) return ko ? "이 PC의 세션 이름은 항상 local입니다" : "the session on this PC is always called local";
         lock (_targets)
         {
             if (!_targets.TryGetValue(key, out var record)) return ko ? "그런 PC가 없습니다" : "no such target";
@@ -540,16 +704,21 @@ internal sealed partial class Daemon
         string L(string english, string korean) => ko ? korean : english;
         error = "";
         notice = "";
-        var online = _targets.Values.Where(r => r.Online).OrderBy(r => r.Name, StringComparer.OrdinalIgnoreCase).ToList();
-        if (online.Count == 0)
+        // The session on this PC is reached by its name alone: a command meant for a test PC, or for all of them, must
+        // never run on the PC somebody works on.
+        var online = _targets.Values.Where(r => r.Online && !r.IsLocal).OrderBy(r => r.Name, StringComparer.OrdinalIgnoreCase).ToList();
+        var parts = (spec ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (online.Count == 0 && !parts.Any(Target.LocalSession.IsName))
         {
             error = L(
                 "No target PC is connected. Nothing was run. A person has to do this at the PC to test (an agent asks its user):\n" +
                 $"run agentprobe.exe there (same network or VPN), pick \"Share this PC\", and allow {Environment.MachineName} (key {_identity.Fingerprint}).\n" +
-                $"If it does not find this PC, start it there as: agentprobe share <one of: {string.Join(", ", LocalAddresses().Select(a => a.Split(' ')[0]))}>, or let the user run `agentprobe setup` here once (it opens the firewall port and asks for administrator rights).",
+                $"If it does not find this PC, start it there as: agentprobe share <one of: {string.Join(", ", LocalAddresses().Select(a => a.Split(' ')[0]))}>, or let the user run `agentprobe setup` here once (it opens the firewall port and asks for administrator rights).\n" +
+                "For an app on this PC itself, say so: -t local (it is never taken without its name).",
                 "연결된 대상 PC가 없습니다. 아무것도 실행하지 않았습니다. 테스트할 PC(같은 네트워크 또는 VPN)에서 agentprobe.exe를 실행하고\n" +
                 $"\"이 PC 공유\"를 고른 뒤 {Environment.MachineName} (키 {_identity.Fingerprint})을(를) 허용하세요.\n" +
-                $"그 PC가 이 PC를 찾지 못하면 거기서: agentprobe share <다음 중 하나: {string.Join(", ", LocalAddresses().Select(a => a.Split(' ')[0]))}>, 또는 여기서 `agentprobe setup`을 한 번 실행하세요 (방화벽 포트를 열며 관리자 권한을 묻습니다).");
+                $"그 PC가 이 PC를 찾지 못하면 거기서: agentprobe share <다음 중 하나: {string.Join(", ", LocalAddresses().Select(a => a.Split(' ')[0]))}>, 또는 여기서 `agentprobe setup`을 한 번 실행하세요 (방화벽 포트를 열며 관리자 권한을 묻습니다).\n" +
+                "이 PC에 있는 앱이라면 -t local을 붙이세요 (이름을 주지 않으면 이 PC에서는 실행하지 않습니다).");
             return [];
         }
 
@@ -592,10 +761,20 @@ internal sealed partial class Daemon
         }
 
         var result = new List<TargetConnection>();
-        foreach (var part in spec.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        foreach (var part in parts)
         {
             List<TargetRecord> match;
-            if (part is "all" or "*") match = online;
+            if (Target.LocalSession.IsName(part))
+            {
+                match = _targets.Values.Where(r => r is { IsLocal: true, Online: true, Connection.Ending: false }).ToList();
+                if (match.Count == 0)
+                {
+                    error = L("No session is running on this PC (-t local). Nothing was run. A command with -t local alone starts one when it needs it: agentprobe -t local start --exe <path>",
+                        "이 PC에서 실행 중인 세션이 없습니다 (-t local). 아무것도 실행하지 않았습니다. -t local만 준 명령이 필요할 때 시작합니다: agentprobe -t local start --exe <경로>");
+                    return [];
+                }
+            }
+            else if (part is "all" or "*") match = online;
             else if (part.Contains('*'))
             {
                 var re = new System.Text.RegularExpressions.Regex(
@@ -759,6 +938,7 @@ internal sealed partial class Daemon
                 return 0;
 
             case "stop":
+                await EndLocalAsync(ko, Out);
                 await Out(L("daemon stopped\n", "백그라운드 프로세스를 종료했습니다\n"));
                 _ = Task.Run(async () =>
                 {
@@ -780,10 +960,12 @@ internal sealed partial class Daemon
                 if (online > 0 || others > 0 || viewed)
                 {
                     await Out(L(
-                        "daemon kept running: " + (online > 0 ? $"{online} target PC{(online == 1 ? " is" : "s are")} connected"
+                        "daemon kept running: " + (online == 1 && LocalConnection != null ? "the session on this PC is running (agentprobe -t local end ends it)"
+                            : online > 0 ? $"{online} target PC{(online == 1 ? " is" : "s are")} connected"
                             : others > 0 ? "another agentprobe command is in progress"
                             : "the dashboard was used in a browser within the last 90 s") + "\n",
-                        "백그라운드 프로세스를 그대로 둡니다: " + (online > 0 ? $"대상 PC {online}대가 연결되어 있습니다"
+                        "백그라운드 프로세스를 그대로 둡니다: " + (online == 1 && LocalConnection != null ? "이 PC의 세션이 실행 중입니다 (agentprobe -t local end로 끝냅니다)"
+                            : online > 0 ? $"대상 PC {online}대가 연결되어 있습니다"
                             : others > 0 ? "다른 agentprobe 명령이 실행 중입니다"
                             : "최근 90초 안에 브라우저에서 대시보드를 사용했습니다") + "\n"));
                     return 0;
@@ -802,7 +984,7 @@ internal sealed partial class Daemon
 
             case "home": // what the start screen needs, as key=value lines
                 await Out($"url=http://127.0.0.1:{DashboardPort}/?k={DashboardToken}\nkey={_identity.Fingerprint}\naddr={string.Join(", ", LocalAddresses().Select(a => a.Split(' ')[0]))}" +
-                          $"\ntargets={string.Join(", ", _targets.Values.Where(r => r.Online).Select(r => r.Name).Order(StringComparer.OrdinalIgnoreCase))}" +
+                          $"\ntargets={string.Join(", ", _targets.Values.Where(r => r.Online && !r.IsLocal).Select(r => r.Name).Order(StringComparer.OrdinalIgnoreCase))}" +
                           $"\nupdate={NewerVersion}\nother={string.Join(", ", OtherVersions())}\nversion={AppInfo.Version}\n");
                 return 0;
 
@@ -850,6 +1032,8 @@ internal sealed partial class Daemon
                     return 2;
                 }
 
+                if (Target.LocalSession.IsName(req.Target) && await EnsureLocalAsync(req, ko, Err, ct) is { } notLocal) return notLocal;
+
                 // Ending or rebooting a PC is never done on a remembered target: with several connected it needs a name.
                 var targets = Resolve(req.Target, out var error, out var notice, ko, inUseCounts: req.Tool is not ("end" or "reboot" or "selfupdate"));
                 if (targets.Count == 0)
@@ -859,7 +1043,8 @@ internal sealed partial class Daemon
                 }
 
                 // Naming another PC ends "the target in use": the next unnamed command has to choose again.
-                if (!string.IsNullOrEmpty(req.Target) && targets.Any(t => t.RecordKey != _implicitKey)) _implicitKey = "";
+                // (Not the session on this PC, which is never used without its name.)
+                if (!string.IsNullOrEmpty(req.Target) && targets.Any(t => t.RecordKey != _implicitKey && !t.IsLocal)) _implicitKey = "";
                 if (req.Tool == "end" && targets.Any(t => t.RecordKey == _implicitKey)) _implicitKey = "";
 
                 if (notice.Length > 0) await Err(notice); // which PC it went to: on stderr, so that output saved to a file (history --as-steps) stays clean
@@ -941,6 +1126,7 @@ internal sealed partial class Daemon
             return "연결된 대상 PC가 없습니다.\n" +
                    "  1. 테스트할 PC에 agentprobe.exe를 복사해 실행하고 \"이 PC 공유\"를 고릅니다 (같은 네트워크 또는 VPN).\n" +
                    "  2. 거기서 이 PC를 승인합니다 (" + Environment.MachineName + ", 키 " + _identity.Fingerprint + ").\n" +
+                   "이 PC에 있는 앱을 테스트하려면 다른 PC가 필요 없습니다: agentprobe -t local start --exe <경로>\n" +
                    "대상이 이 PC를 찾지 못하면: 여기서 `agentprobe setup`을 한 번 실행하거나(방화벽), 대상에서\n" +
                    "  agentprobe share <이 PC의 주소>     (대상에서 `agentprobe share --dry-run`을 실행하면 어디를 찾는지 보여 줍니다)\n" +
                    "이 PC의 주소: " + string.Join(", ", LocalAddresses()) + "\n" + UpdateNotes(ko);
@@ -951,6 +1137,7 @@ internal sealed partial class Daemon
             return "No target PC is connected.\n" +
                    "  1. Copy agentprobe.exe to the PC you want to test and run it (same network or VPN).\n" +
                    "  2. Approve this PC there (" + Environment.MachineName + ", key " + _identity.Fingerprint + ").\n" +
+                   "An app on this PC itself needs no other PC: agentprobe -t local start --exe <path>   (`agentprobe guide local`)\n" +
                    "If the target cannot find this PC: the user runs `agentprobe setup` here once (firewall, asks for admin rights), or on the target\n" +
                    "  agentprobe share <address-of-this-pc>     (`agentprobe share --dry-run` there shows where it looks)\n" +
                    "This PC's addresses: " + string.Join(", ", LocalAddresses()) + "\n" + UpdateNotes(ko);
@@ -972,7 +1159,7 @@ internal sealed partial class Daemon
 
         // A PC with several adapters is often known by another address than the one it connects from. What it
         // reports now: a target sends its addresses again when they change.
-        foreach (var r in records.Where(r => r.Online)) r.OtherAddresses = OtherAddressesOf(r.Connection!, r.Address);
+        foreach (var r in records.Where(r => r.Online && !r.IsLocal)) r.OtherAddresses = OtherAddressesOf(r.Connection!, r.Address);
         var others = records.Where(r => r.Online && r.OtherAddresses.Count > 0).Select(r => $"{r.Name} {string.Join(", ", r.OtherAddresses)}").ToList();
         var also = others.Count == 0 ? "" : (ko
             ? "ADDRESS는 각 PC가 접속해 온 주소입니다. 그 PC가 알려 온 다른 주소: "
@@ -982,7 +1169,10 @@ internal sealed partial class Daemon
             ? $"paused: {string.Join(", ", paused)}의 사용자가 원격 명령을 잠시 멈췄습니다. 그 PC에서 다시 풀 때까지 명령은 거절됩니다 (종료 코드 5).\n"
             : $"paused: the person at {string.Join(", ", paused)} has paused remote commands there. They are refused (exit 5) until that person resumes.\n");
         var keys = string.Concat(records.Where(r => r.Online && r.Connection!.KeyNote != null).Select(r => (ko ? r.Connection!.KeyNote!.Value.ko : r.Connection!.KeyNote!.Value.en) + "\n"));
-        return t.ToString() + keys + pausedNote + also + UpdateNotes(ko);
+        var only = !records.Any(r => r.IsLocal) ? "" : ko
+            ? "local은 이 PC에서 도는 세션입니다. -t local을 준 명령만 여기서 실행됩니다" + (records.Any(r => r.Online && !r.IsLocal) ? ".\n" : ". 연결된 다른 PC는 없습니다.\n")
+            : "local is the session on this PC: only commands with -t local run there" + (records.Any(r => r.Online && !r.IsLocal) ? ".\n" : ". No other PC is connected.\n");
+        return t.ToString() + only + keys + pausedNote + also + UpdateNotes(ko);
     }
 
     /// <summary>One line per thing that can be updated: this PC from a newer release, a connected PC from this PC.</summary>
@@ -998,6 +1188,14 @@ internal sealed partial class Daemon
 
         foreach (var r in _targets.Values.Where(r => r.Online && r.Version != AppInfo.Version).OrderBy(r => r.Name, StringComparer.OrdinalIgnoreCase))
         {
+            if (r.IsLocal)
+            {
+                sb.Append(ko
+                    ? $"이 PC의 세션(local)은 agentprobe {r.Version}(으)로 돌고 있습니다. 끝내고 다시 시작하면 {AppInfo.Version}이(가) 됩니다: agentprobe -t local end\n"
+                    : $"the session on this PC (local) still runs agentprobe {r.Version}; the next one is {AppInfo.Version}: agentprobe -t local end\n");
+                continue;
+            }
+
             sb.Append(ko
                 ? $"{r.Name}은(는) agentprobe {r.Version}입니다 (이 PC는 {AppInfo.Version}): agentprobe -t {r.Name} update\n"
                 : $"{r.Name} runs agentprobe {r.Version} (this PC has {AppInfo.Version}): agentprobe -t {r.Name} update\n");
@@ -1013,6 +1211,7 @@ internal sealed partial class Daemon
 
     private async Task<int> RunOneAsync(TargetConnection t, PipeMsg req, RunSink sink, CancellationToken ct, string? blobPrefix = null)
     {
+        if (t is { IsLocal: true, Ending: false } && req is { Op: "run", Tool: "end" }) return await RunLocalEndAsync(t, req, sink, ct);
         var description = req.Op == "push" ? $"push {req.RemotePath}" : $"{req.Tool} {string.Join(' ', (req.Args ?? []).Where(a => a != "--script"))}".Trim();
 
         // Prepare a push before talking to the target: a problem with the local file is this PC's problem,
@@ -1023,6 +1222,12 @@ internal sealed partial class Daemon
         if (req.Op == "push")
         {
             var local = req.LocalPath!;
+            if (t.IsLocal && LocalPushRefusal(req) is { } refused)
+            {
+                await sink.Err(refused);
+                return 2;
+            }
+
             try
             {
                 isFolder = Directory.Exists(local);
@@ -1087,7 +1292,7 @@ internal sealed partial class Daemon
             }
             else
             {
-                await t.Channel.SendAsync(new Msg { Type = "run", Id = id, Tool = req.Tool, Args = req.Args ?? [], Background = req.Background }, ct);
+                await t.Channel.SendAsync(new Msg { Type = "run", Id = id, Tool = req.Tool, Args = req.Args ?? [], Background = req.Background, Cwd = t.IsLocal ? req.Cwd : null, Env = t.IsLocal ? req.Env : null }, ct);
             }
 
             await foreach (var reply in replies.ReadAllAsync(ct))

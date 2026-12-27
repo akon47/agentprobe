@@ -11,7 +11,8 @@ projects in code, comments, docs, tests, examples or commit messages. Use neutra
 
 `src/AgentProbe/`: `Program.cs` picks the role (share = target, daemon, CLI). `Transport/` is the handshake and
 encrypted frames, `Target/` the shared PC's side, `Controller/` the developer PC's side (daemon, CLI, MCP, dashboard,
-`Home.cs` start screen), `Tools/` one file per tool group, `Native/` P/Invoke and snapshots.
+`Home.cs` start screen), `Tools/` one file per tool group, `Native/` P/Invoke and snapshots. `Target/LocalSession.cs` is
+`-t local`: a target's side started on the developer PC itself, reached only when it is named.
 
 ## Commands
 

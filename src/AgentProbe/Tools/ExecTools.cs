@@ -85,6 +85,7 @@ internal static class Shell
                 throw new ArgumentException($"Unknown shell '{shell}'. Use powershell, pwsh, ps32 or cmd.");
         }
 
+        runtime.UseCallerEnvironment(psi);
         return psi;
     }
 
@@ -578,6 +579,7 @@ internal sealed class JobManager(TargetRuntime runtime)
             psi.Arguments = (rawArguments.Trim() + " " + string.Join(' ', args.Select(QuoteArgument))).TrimEnd();
         }
 
+        runtime.UseCallerEnvironment(psi);
         Apply(psi, env);
         var shown = string.IsNullOrWhiteSpace(rawArguments) ? string.Join(' ', args) : psi.Arguments;
         return Track(psi, (exe + " " + shown).TrimEnd(), name);
@@ -835,7 +837,7 @@ internal static class ExecTools
         if (string.IsNullOrWhiteSpace(command)) return ctx.Fail("exec: no command given.");
         if (a.Has("name")) throw new UsageException("--name names a background job, and exec waits for its command: it goes with `start`. Nothing was run.");
 
-        var cwd = a.Get("cwd") is { } c ? ctx.Runtime.ResolvePath(c) : ctx.Runtime.WorkDir;
+        var cwd = a.Get("cwd") is { } c ? ctx.Runtime.ResolvePath(c) : ctx.Runtime.BaseDir;
         ProcessStartInfo psi;
         var scripts = new List<string>();
         var started = 0; // the shell's pid, once it runs
@@ -1062,7 +1064,7 @@ internal static class ExecTools
             {
                 var command = a.Get("script") ?? string.Join(' ', a.Positionals);
                 if (string.IsNullOrWhiteSpace(command)) return ctx.Fail("start: no command given.");
-                job = ctx.Runtime.Jobs.Start(a.Get("shell") ?? "powershell", command, cwd ?? ctx.Runtime.WorkDir, a.Get("name"), a.Flag("as-file") ? a.Positionals : null, env);
+                job = ctx.Runtime.Jobs.Start(a.Get("shell") ?? "powershell", command, cwd ?? ctx.Runtime.BaseDir, a.Get("name"), a.Flag("as-file") ? a.Positionals : null, env);
                 ctx.Out.WriteLine($"job {job.Id} started (pid {job.Pid})  cwd={job.WorkingDirectory}{envNote}");
             }
 

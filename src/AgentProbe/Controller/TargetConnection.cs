@@ -42,6 +42,12 @@ internal sealed class TargetConnection(SecureChannel channel, IPAddress address,
     /// <summary>This PC says it is one that is known here, but its key is another one: what to tell about it (English, Korean).</summary>
     public (string en, string ko)? KeyNote { get; set; }
 
+    /// <summary>The session on this PC itself (-t local): proven by this user's own key, from this PC.</summary>
+    public bool IsLocal { get; init; }
+
+    /// <summary>That session has been told to end: nothing new is sent to it, and the next command waits for the next session.</summary>
+    public bool Ending { get; set; }
+
     /// <summary><see cref="KeyNote"/> has been added to an answer.</summary>
     public bool KeyNoteSaid { get; set; }
 

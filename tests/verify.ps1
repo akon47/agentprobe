@@ -1122,15 +1122,13 @@ while (-not (Test-Path '__WORK__\tone-go.txt')) { Start-Sleep -Milliseconds 20 }
     Check 'read --lines 100-101 numbers the lines' ((AP -t local read $file --lines 100-101).Out.Trim() -eq "100: line 100 value=700`n101: line 101 value=707") ''
     $g = (AP -t local read $file --grep 'value=35$').Out.Trim()
     Check 'read --grep returns exactly the match' ($g -eq '5: line 5 value=35') $g
-    Check '-t local refuses commands that need a session' ((AP -t local read $file --new).Code -eq 2 -and (AP -t local watch start explorer).Code -eq 2 -and (AP -t local deps $Exe --run).Code -eq 2) ''
+
 
     # An option of agentprobe after the command would be sent to the target as part of the command: refused, with the way to write it.
     $r = AP -t local exec 'Write-Output must-not-run' --full
     Check 'exec: an agentprobe option after the command is refused, not sent along as part of the command' ($r.Code -eq 2 -and $r.Out -match "'--full' comes after the command" -and $r.Out -notmatch '(?m)^must-not-run') "$($r.Code) $($r.Out)"
     Check 'exec: the same text inside the quotes is the command''s own business' ((AP -t local exec 'Write-Output ok --full').Out -match '(?m)^ok$') ''
 
-    $refused = @('allow', 'block', 'unblock' | Where-Object { $r = AP -t local firewall $_ "$env:WINDIR\System32\where.exe"; $r.Code -ne 2 -or $r.Out -notmatch 'needs a real session' })
-    Check 'firewall allow, block and unblock are refused for -t local, where nothing would take the rule back' ($refused.Count -eq 0) "not refused: $refused"
 
     # The firewall rules Windows keeps for programs of agentprobe workspaces, against what Windows has stored.
     $stored = @((Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\FirewallRules').PSObject.Properties | Where-Object { $_.Value -is [string] -and $_.Value -match '\|App=[^|]*\\agentprobe\\work-' })
@@ -2384,8 +2382,7 @@ exit 7
     } else { Check 'the cover window for the --stats check appeared' $false '' }
     [void](AP -t local ui click 'Hide cover' --window 'AP Verify Window' --no-watch)
     [void](AP -t local wait --no-window 'AP Verify Cover' --timeout 10s)
-    $sr = AP -t local screenshot --window 'AP Verify Window' --diff -o $none
-    Check 'screenshot --diff needs a session (the picture before is kept on the target): -t local says so' ($sr.Code -eq 2 -and $sr.Out -match 'keeps state between calls' -and -not (Test-Path $none)) "$($sr.Code) $($sr.Out)"
+
 
     # A window that covers its display without a frame: `windows` says fullscreen, and a black picture of it says
     # that black is not proof (a full-screen game can bypass the composer, and the GDI copy then shows black).
@@ -3189,8 +3186,6 @@ while (`$true) {
                     $r = AP freeze $svchost.Id
                     Check 'freeze: Windows'' own processes are refused, nothing changed' ($r.Code -eq 2 -and $r.Out -match 'part of Windows' -and $r.Out -match 'Nothing was changed') "$($r.Code) $($r.Out)"
                 }
-                $r = AP -t local freeze $victim.Id
-                Check 'freeze is refused for -t local (nothing would put it back)' ($r.Code -ne 0 -and $r.Out -match 'needs a real session' -and (SuspendedThreads $victim) -eq 0) "$($r.Code) $($r.Out)"
 
                 $before = Get-Process -Id $victim.Id -ErrorAction SilentlyContinue
                 $oldAffinity = [int64]$before.ProcessorAffinity; $oldPriority = "$($before.PriorityClass)"

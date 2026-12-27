@@ -4,7 +4,7 @@ Write-Host "`nsession checks with their own targets"
 $moreInstance = $env:AGENTPROBE_INSTANCE; $morePort = $env:AGENTPROBE_PORT; $moreTemp = $env:TEMP; $moreTmp = $env:TMP
 $m = Join-Path $work 'own-targets'; $mt = Join-Path $m 'temp'
 New-Item -ItemType Directory $m, $mt | Out-Null
-$moreStates = 'verifymore', 'verifymoreb', 'verifymorec' | ForEach-Object { Join-Path $env:LOCALAPPDATA "agentprobe-$_" }
+$moreStates = 'verifymore', 'verifymoreb', 'verifymorec', 'verifymoree' | ForEach-Object { Join-Path $env:LOCALAPPDATA "agentprobe-$_" }
 $moreStates | Where-Object { Test-Path $_ } | ForEach-Object { Remove-Item $_ -Recurse -Force }   # names and keys of an earlier run
 function Start-MoreShare([string]$instance, [string[]]$arguments) {
     $env:AGENTPROBE_INSTANCE = $instance; $env:TEMP = $mt; $env:TMP = $mt
@@ -407,6 +407,75 @@ while ($true) {
         Check 'after a restart of the background process, too, the name of a PC that is away leads to nobody else' ($before -match "(?m)^$pc\s" -and $r.Code -eq 3 -and $r.Out -match 'is not connected' -and $r.Out -notmatch '(?m)^reached') "$($r.Code) $($r.Out)`n$before"
 
         [void](AP -t all end); [void]$third.WaitForExit(8000); [void]$other.WaitForExit(8000)
+    }
+
+    # ------------------------------------------------------------------ the session on this PC (-t local)
+    # An app is tested on the PC it is written on: started by itself for a command that needs it, ended with what it did.
+    Stop-MoreDaemon   # it has the port
+    $env:AGENTPROBE_INSTANCE = 'verifymoree'
+    $lt = Join-Path $work 'local-app'; [void](New-Item -ItemType Directory "$lt\bin" -Force)
+    $appName = "ApLocal$([Guid]::NewGuid().ToString('N').Substring(0, 8))"; Copy-Item "$env:WINDIR\System32\ping.exe" "$lt\bin\$appName.exe"
+    function LocalHost { Get-CimInstance Win32_Process -Filter "Name='agentprobe.exe'" | Where-Object { $_.ExecutablePath -eq $Exe -and $_.CommandLine -match 'share --local' } }
+    function AppRuns { [bool](Get-Process $appName -ErrorAction SilentlyContinue) }
+    $others = @(LocalHost | ForEach-Object ProcessId)   # one the person at this PC may have started from the same exe
+    function MyLocalHost { LocalHost | Where-Object { $_.ProcessId -notin $others } | Select-Object -First 1 }
+    Push-Location $lt
+    try {
+        $r = AP -t local history; $r2 = AP -t local ps --top 1
+        Check '-t local: a command that only looks starts no session, and history says that there is none' ($r.Code -eq 3 -and $r.Out -match 'no session is running on this PC' -and $r2.Code -eq 0 -and -not (MyLocalHost)) "$($r.Code) $($r.Out)`n$($r2.Code)"
+        $r = AP -t local reboot; $r2 = AP -t local end --remove-exe
+        Check '-t local: reboot and end --remove-exe are refused, and start no session' ($r.Code -eq 2 -and $r2.Code -eq 2 -and (Test-Path $Exe) -and -not (MyLocalHost)) "$($r.Out)`n$($r2.Out)"
+        $keepIni = Join-Path $lt 'app.ini'; Set-Content $keepIni 'before'
+
+        $r = AP -t local start --name app --exe "bin\$appName.exe" -- -n 600 127.0.0.1
+        $mine = MyLocalHost
+        Check '-t local start: starts the session, says so, and finds the app from the folder the command was typed in' ($r.Code -eq 0 -and $r.Out -match 'job 1 started' -and $r.Out -match 'started a session on this PC' -and $mine -and (AppRuns)) "$($r.Code) $($r.Out)"
+        Check '-t local: the banner is on the screen' ($mine -and [ApVerify.Banner]::Of($mine.ProcessId) -ne [IntPtr]::Zero) ''
+        $l = (AP list).Out
+        Check 'list has the session on this PC as local, and says that no other PC is connected' ($l -match '(?m)^local\s.*\sthis PC\s' -and $l -match 'No other PC is connected') $l
+        $leaks = @(@(@('exec'), @('-t', 'all', 'exec'), @('-t', '*', 'exec'), @('-t', $env:COMPUTERNAME, 'exec'), @('-t', '127.0.0.1', 'exec')) | ForEach-Object { $r = AP @_ 'Write-Output reached'; if ($r.Code -ne 3 -or $r.Out -match '(?m)^reached') { "$_ -> $($r.Code)" } })
+        Check 'the session on this PC is used only when it is named: not without -t, by all, *, the machine name or the address' ($leaks.Count -eq 0) ($leaks -join '; ')
+        $r = AP -t local exec '(Get-Location).Path'
+        Check '-t local exec runs in the folder the command was typed in' ($r.Code -eq 0 -and $r.Out -match "(?m)^$([regex]::Escape($lt))\s*$") "$($r.Code) $($r.Out)"
+        $r = AP -t local push bin; $r2 = AP -t local push "bin\$appName.exe" "$lt\bin\$appName.exe"
+        Check '-t local push: says that the files are here already, and copies nothing onto itself' ($r.Code -eq 2 -and $r.Out -match 'on this PC already' -and $r2.Code -eq 2 -and $r2.Out -match 'onto itself') "$($r.Out)`n$($r2.Out)"
+        $env:AP_LOCAL_CHECK = 'from here'; $r = AP -t local exec '$env:AP_LOCAL_CHECK'; Remove-Item Env:AP_LOCAL_CHECK
+        $r2 = AP -t local exec '"[$env:AP_LOCAL_CHECK]"'
+        Check '-t local exec: has the environment variables of the terminal it was typed in, for that command only' ($r.Out -match '(?m)^from here\s*$' -and $r2.Out -match '(?m)^\[\]\s*$') "$($r.Out)`n$($r2.Out)"
+        [void](AP -t local keep app.ini); Set-Content $keepIni 'after'
+
+        # The background process dies: the next command starts it again, and the session comes back with its job.
+        $owner = (Get-NetTCPConnection -LocalPort ([int]$env:AGENTPROBE_PORT) -State Listen | Select-Object -First 1).OwningProcess; Stop-Process -Id $owner -Force
+        $r = AP -t local jobs
+        Check '-t local: the session goes on when the background process was killed' ($r.Code -eq 0 -and $r.Out -match '(?m)^\s*1\s+app\s.*running' -and $r.Out -notmatch 'started a session' -and (MyLocalHost).ProcessId -eq $mine.ProcessId) "$($r.Code) $($r.Out)"
+        $r = AP -t local end   # it answers when the session is gone: the next command must not meet it while it closes
+        Check '-t local end: the app is stopped, the settings are back, the session is gone' ($r.Code -eq 0 -and -not (AppRuns) -and "$(Get-Content $keepIni)" -eq 'before' -and -not (MyLocalHost)) "$($r.Code) $($r.Out)`nfile: $(Get-Content $keepIni)"
+
+        $r = AP -t local push bin
+        Check '-t local push: refused without starting a session' ($r.Code -eq 2 -and -not (MyLocalHost)) "$($r.Code) $($r.Out)"
+        $r = AP -t local start --exe "bin\$appName.exe" -- -n 600 127.0.0.1; Start-Sleep -Milliseconds 700; $ran = AppRuns
+        $r2 = AP -t local end; $r = AP -t local start --exe "bin\$appName.exe" -- -n 600 127.0.0.1; Start-Sleep -Milliseconds 1500
+        Check '-t local start right after end: a session of its own, in which the app stays' ($ran -and $r2.Code -eq 0 -and $r.Code -eq 0 -and $r.Out -match 'started a session on this PC' -and (AppRuns)) "$($r2.Out)`n$($r.Out)"
+
+        # This PC shared with a developer PC (here: itself) at the same time: two sessions, each reached by its own name.
+        $beside = Start-Minimized $Exe @('share', '127.0.0.1', '--yes', '--name', 'beside')
+        Wait-Until { (AP list).Out -match '(?m)^beside\s.*\s(idle|busy)\s' } 40
+        $r = AP exec '"to $((Get-Location).Path)"'; $r2 = AP -t local exec '"to $((Get-Location).Path)"'; $r3 = AP -t beside jobs; $r4 = AP -t local jobs
+        Check 'a shared PC and its own session (-t local) side by side: a command without -t goes to the shared one, jobs are not mixed' ($r.Code -eq 0 -and $r.Out -match '(?m)^to ' -and $r.Out -notmatch [regex]::Escape($lt) -and $r2.Out -match "(?m)^to $([regex]::Escape($lt))\s*$" -and $r3.Out -match 'no jobs' -and $r4.Out -match '(?m)^\s*1\s.*\srunning\s') "$($r.Out)`n$($r2.Out)`n$($r3.Out)`n$($r4.Out)"
+        [void](AP -t beside end); [void]$beside.WaitForExit(8000)
+        Check 'ending the shared one leaves the session on this PC and its app alone' ($beside.HasExited -and (MyLocalHost) -and (AppRuns)) ''
+
+        $k = AP stop --if-idle
+        Check 'stop --if-idle keeps the background process while a session runs on this PC, and says which' ($ran -and $k.Out -match 'kept running: the session on this PC') "$($r.Out)`n$($k.Out)"
+        $r = AP stop
+        Check 'stop ends the session on this PC too, with its app' ($r.Code -eq 0 -and $r.Out -match 'session on this PC: ended' -and -not (AppRuns) -and -not (MyLocalHost)) "$($r.Code) $($r.Out)"
+    }
+    finally {
+        Pop-Location
+        Get-Process $appName -ErrorAction SilentlyContinue | Stop-Process -Force
+        if ($beside -and -not $beside.HasExited) { Stop-Process -Id $beside.Id -Force }
+        [void](AP stop); if ($left = MyLocalHost) { Stop-Process -Id $left.ProcessId -Force }
+        $env:AGENTPROBE_INSTANCE = 'verifymore'
     }
 }
 finally {

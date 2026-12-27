@@ -30,10 +30,10 @@ internal static class ClientSide
     }
 
     /// <summary>Runs a tool on the target and returns what it wrote; files it sends land at <paramref name="localPath"/>.</summary>
-    private static async Task<(int code, string text)> RemoteAsync(string? target, string tool, string[] args, string localPath)
+    internal static async Task<(int code, string text)> RemoteAsync(string? target, string tool, string[] args, string localPath)
     {
         var text = new StringWriter();
-        if (string.Equals(target, "local", StringComparison.OrdinalIgnoreCase))
+        if (Target.LocalSession.IsName(target) && !Target.LocalSession.Takes(ToolRegistry.Find(tool)!, args))
             return (await LocalRunner.RunAsync(ToolRegistry.Find(tool)!, args, text, text, localPath), text.ToString());
         var code = await Cli.DaemonAsync(new PipeMsg { Op = "run", Target = target, Tool = tool, Args = args, LocalPath = localPath }, tool, true, text);
         return (code, text.ToString());

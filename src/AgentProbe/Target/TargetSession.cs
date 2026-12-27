@@ -146,6 +146,15 @@ internal sealed class TargetSession(SecureChannel channel, TargetRuntime runtime
             return;
         }
 
+        if (runtime.IsLocal && LocalSession.Refusal(tool.Name, args) is { } notHere)
+        {
+            await TrySendAsync(new Msg { Type = "out", Id = m.Id, Err = true, Text = notHere + "\n" });
+            await TrySendAsync(new Msg { Type = "exit", Id = m.Id, Code = 2 });
+            return;
+        }
+
+        if (runtime.IsLocal && !string.IsNullOrEmpty(m.Cwd) && Directory.Exists(m.Cwd)) (runtime.CallerDir.Value, runtime.CallerEnv.Value) = (m.Cwd, m.Env); // for this command only
+
         // Shared read-only: what would change this PC is not run, and the answer says what is allowed instead.
         if (runtime.ReadOnly && ToolPolicy.ReadOnlyRefusal(tool, args) is { } refusal)
         {

@@ -262,14 +262,16 @@ internal static partial class Cli
             ["stop"] = new(["--if-idle"], false, T(
                 """
                 stop [--if-idle]
-                  Ends agentprobe's background process on this PC. The next command starts it again.
+                  Ends agentprobe's background process on this PC, and the session on this PC (-t local) with it. The
+                  next command starts it again.
                   --if-idle   only when nothing needs it: no PC is connected, no other agentprobe command is in
                               progress, and the dashboard was not used in a browser in the last 90 seconds. Closing
                               the start screen's own window does the same.
                 """,
                 """
                 stop [--if-idle]
-                  이 PC의 agentprobe 백그라운드 프로세스를 끝냅니다. 다음 명령이 다시 시작합니다.
+                  이 PC의 agentprobe 백그라운드 프로세스와 이 PC의 세션(-t local)을 끝냅니다. 다음 명령이 다시
+                  시작합니다.
                   --if-idle   필요한 곳이 없을 때만: 연결된 PC가 없고, 실행 중인 다른 agentprobe 명령이 없고, 최근 90초
                               안에 브라우저에서 대시보드를 쓰지 않았을 때. 시작 화면의 창을 닫아도 같습니다.
                 """)),
@@ -606,8 +608,11 @@ internal static partial class Cli
                 outPath = Path.Combine(outPath, $"screenshot-{DateTime.Now:yyyyMMdd-HHmmss-fff}-{Environment.ProcessId}.png");
         }
 
-        if (string.Equals(target, "local", StringComparison.OrdinalIgnoreCase))
-            return await LocalRunner.RunAsync(tool, toolArgs, Console.Out, Console.Error, outPath);
+        if (Target.LocalSession.IsName(target))
+        {
+            if (Target.LocalSession.Refusal(tool.Name, toolArgs) is { } notHere) return Fail(notHere);
+            if (!Target.LocalSession.Takes(tool, toolArgs)) return await LocalRunner.RunAsync(tool, toolArgs, Console.Out, Console.Error, outPath);
+        }
 
         var req = new PipeMsg
         {
@@ -1196,6 +1201,13 @@ internal static partial class Cli
         var cancelled = CallCancelled.Value;
         cancelled.ThrowIfCancellationRequested();
         if (Util.Lang.Korean && Util.Lang.Person) req.Lang = "ko";
+        if (req.Op == "run" && (req.Target ?? "").Split(',').Any(part => Target.LocalSession.IsName(part.Trim())))
+        {
+            // Its programs run as they would from this terminal: this folder, these environment variables.
+            req.Cwd = Environment.CurrentDirectory;
+            req.Env = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (System.Collections.DictionaryEntry variable in Environment.GetEnvironmentVariables()) req.Env[(string)variable.Key] = (string?)variable.Value ?? "";
+        }
         var line = JsonSerializer.SerializeToUtf8Bytes(req, JsonCtx.Default.PipeMsg);
         await pipe.WriteAsync(line);
         pipe.WriteByte((byte)'\n');
@@ -1321,7 +1333,7 @@ internal static partial class Cli
                                      -t <이름> update: 연결된 PC를 이 PC와 같은 버전으로 (세션과 승인은 유지)
                   share              테스트할 PC에서: 이 PC를 개발 PC에 공유 (agentprobe help share)
 
-                대상 지정:  -t <이름>  |  -t a,b  |  -t "LAB-*"  |  -t all  |  -t local (이 PC)
+                대상 지정:  -t <이름>  |  -t a,b  |  -t "LAB-*"  |  -t all  |  -t local (이 PC에 있는 앱: guide local)
                             연결된 대상이 하나면 -t를 생략할 수 있습니다. 여러 대상의 같은 결과는 묶어서 보여 줍니다.
                 여러 단계:  run <파일|->       한 줄에 하나씩 적은 명령을 순서대로 실행하고 실패한 곳에서 멈춥니다.
                                                모두 성공하면 한 줄, 실패하면 그 단계와 대상 PC의 화면 상태를 보여 줍니다 (run --help)
@@ -1365,7 +1377,7 @@ internal static partial class Cli
                                  its session, approval and workspace carry over.
               share              on the PC to test: share it with a developer PC (agentprobe help share)
 
-            Targets:  -t <name>  |  -t a,b  |  -t "LAB-*"  |  -t all  |  -t local (this PC)
+            Targets:  -t <name>  |  -t a,b  |  -t "LAB-*"  |  -t all  |  -t local (an app on this PC itself: guide local)
                       With one connected target, -t can be omitted. Several targets: identical results are grouped.
             Steps:    run <file|->       several commands in one go, one per line, until one fails: one line when all
                                          went well, the failed step with what the target shows when not (run --help)
@@ -1463,27 +1475,17 @@ internal static partial class Cli
     }
 }
 
-/// <summary>Runs a tool on this PC (<c>-t local</c>): same diagnostics for the developer machine, and one side of `compare`.</summary>
+/// <summary>
+/// Runs a tool on this PC in this process (<c>-t local</c> without a session, see <see cref="Target.LocalSession.Takes"/>):
+/// same diagnostics for the developer machine, and one side of `compare`.
+/// </summary>
 internal static class LocalRunner
 {
     private static readonly Lazy<TargetRuntime> Runtime = new(() => new TargetRuntime(null, Environment.CurrentDirectory));
 
     public static async Task<int> RunAsync(Tool tool, string[] args, TextWriter output, TextWriter error, string? outPath)
     {
-        if (tool.Name is "reboot" or "end") return Write(error, $"{tool.Name} is not available for -t local.");
 
-        // Every -t local call is a new process, so anything that remembers state between calls cannot work here.
-        var stateful = tool.Name is "watch" or "dbg" or "trace" or "start" or "jobs" or "logs" or "history" or "result" or "crashdumps" or "wpr" or "freeze" or "limit" or "hold" or "follow" or "record" or "report" or "hangs" or "blackbox" or "changes" or "fill" or "learn" or "keep"
-                       || (tool.Name == "read" && args.Contains("--new"))
-                       || (tool.Name is "envsnap" or "heap" && (args.Contains("--save") || args.Contains("--diff")))
-                       || (tool.Name is "ui" or "screenshot" && args.Contains("--diff"))
-                       || tool.IsLoudForm(args)
-                       || (tool.Name == "firewall" && (args.Contains("--auto") || args.Any(x => x.ToLowerInvariant() is "allow" or "block" or "unblock"))) // nothing would take the rule back
-                       || (tool.Name == "clip" && tool.Verb(args) is "set" or "clear")
-                       || (tool.Name == "kill" && args.Length > 0 && !args[0].StartsWith('-'));
-        if (stateful)
-            return Write(error, $"`{string.Join(' ', new[] { tool.Name }.Concat(args.Take(2)))}` keeps state between calls and needs a real session: -t local runs each command in a fresh process. " +
-                                "Share this PC (agentprobe share) and target it by name instead.");
         using var cts = new CancellationTokenSource();
         Console.CancelKeyPress += (_, e) =>
         {

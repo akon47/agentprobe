@@ -243,6 +243,10 @@ internal static class TraceTools
             return Task.FromResult(failed > 0 ? 1 : 0);
         }
 
+        // Two sessions that change the same settings would each put back what the other one had set.
+        if (Target.LocalSession.OtherKindRuns)
+            return Task.FromResult(ctx.Fail($"crashdumps: {(Target.LocalSession.IsThisProcess ? "this PC is also shared with a developer PC (agentprobe's other window)" : "a session of the PC's own user (-t local) runs on that PC too")}, and these settings can only be put back reliably by one of them. End the other one first. Nothing was changed."));
+
         if (sub == "no-autoreboot") return Task.FromResult(NoAutoReboot(ctx, hklm));
 
         var dumpFolder = a.Get("folder") ?? @"%LOCALAPPDATA%\CrashDumps";

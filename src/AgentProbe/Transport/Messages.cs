@@ -39,6 +39,12 @@ internal sealed class Msg
     /// </summary>
     public bool Background { get; set; }
 
+    /// <summary>For <c>run</c> in the session on the developer PC itself: the folder the command was typed in, which relative paths start from.</summary>
+    public string? Cwd { get; set; }
+
+    /// <summary>With <see cref="Cwd"/>: the environment variables there, for the programs the command starts.</summary>
+    public Dictionary<string, string>? Env { get; set; }
+
     public Dictionary<string, string>? Info { get; set; }
 }
 
@@ -57,6 +63,12 @@ internal sealed class PipeMsg
     public string? LocalPath { get; set; }
 
     public string? RemotePath { get; set; }
+
+    /// <summary>The folder the command was typed in; passed on to the session on this PC (-t local) only.</summary>
+    public string? Cwd { get; set; }
+
+    /// <summary>With <see cref="Cwd"/>: the environment variables there, for the programs the command starts.</summary>
+    public Dictionary<string, string>? Env { get; set; }
 
     public bool Wait { get; set; }
 

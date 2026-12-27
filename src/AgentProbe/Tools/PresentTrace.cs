@@ -11,7 +11,7 @@ namespace AgentProbe.Tools;
 /// </summary>
 internal static class PresentTrace
 {
-    private static readonly string SessionName = "agentprobe-presents" + AppInfo.Instance;
+    private static string SessionName => "agentprobe-presents" + AppInfo.Instance + Target.LocalSession.Suffix;
     private static readonly Guid Dxgi = new("CA11C036-0102-4A2D-A6AD-F03CFED5D3C9");
     private static readonly Guid D3D9 = new("783ACA0A-790E-4D7F-8451-AA850511C6B9");
 

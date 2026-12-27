@@ -102,7 +102,18 @@ internal sealed class AuditLog
             {
                 try
                 {
-                    File.AppendAllText(path, line + Environment.NewLine, Encoding.UTF8);
+                    for (var attempt = 1; ; attempt++)
+                    {
+                        try
+                        {
+                            File.AppendAllText(path, line + Environment.NewLine, Encoding.UTF8);
+                            break;
+                        }
+                        catch (IOException) when (attempt < 10)
+                        {
+                            Thread.Sleep(10); // another agentprobe of this PC writes its line right now
+                        }
+                    }
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
                 {
@@ -211,6 +222,25 @@ internal sealed class TargetRuntime
     /// </summary>
     public bool ReadOnly { get; init; }
 
+    /// <summary>This is the session on the developer PC itself (see <see cref="LocalSession"/>).</summary>
+    public bool IsLocal { get; init; }
+
+    /// <summary>In such a session: the folder the command that runs now was typed in. Null on another PC, where it means nothing.</summary>
+    public AsyncLocal<string?> CallerDir { get; } = new();
+
+    /// <summary>Where relative paths start and commands run: the workspace, or the caller's folder on their own PC.</summary>
+    public string BaseDir => CallerDir.Value ?? WorkDir;
+
+    /// <summary>With <see cref="CallerDir"/>: the environment there. A program started for the command gets it, as it would from that terminal.</summary>
+    public AsyncLocal<Dictionary<string, string>?> CallerEnv { get; } = new();
+
+    public void UseCallerEnvironment(System.Diagnostics.ProcessStartInfo psi)
+    {
+        if (CallerEnv.Value is not { Count: > 0 } env) return;
+        psi.Environment.Clear();
+        foreach (var (name, value) in env) psi.Environment[name] = value;
+    }
+
     /// <summary>
     /// The person at this PC has paused remote commands (the space bar in agentprobe's window; Enter resumes): every new command is refused
     /// until they resume. What is already running goes on.
@@ -285,7 +315,7 @@ internal sealed class TargetRuntime
     public string ResolvePath(string path)
     {
         path = Environment.ExpandEnvironmentVariables(path.Trim('"'));
-        return Path.GetFullPath(Path.IsPathRooted(path) ? path : Path.Combine(WorkDir, path));
+        return Path.GetFullPath(Path.IsPathRooted(path) ? path : Path.Combine(BaseDir, path));
     }
 
     public RunRecord NewRun(string tool, string[] args, string controller)

@@ -29,6 +29,28 @@ internal static class NetTools
 
     private static int Port(uint raw) => (int)(((raw & 0xFF) << 8) | ((raw >> 8) & 0xFF));
 
+    /// <summary>
+    /// The other end of a connection within this PC: has its process administrator rights? Null when that cannot be told
+    /// (it is gone). Windows says whose end it is, not the process itself.
+    /// </summary>
+    public static bool? PeerIsElevated(IPEndPoint local, IPEndPoint remote)
+    {
+        // A TcpClient's socket is of both families: it calls 127.0.0.1 ::ffff:127.0.0.1, and the table does not.
+        var (here, there) = (local.Address.MapToIPv4().ToString(), remote.Address.MapToIPv4().ToString());
+        var pid = Connections().FirstOrDefault(c => c.Proto == "tcp" && c.LocalPort == remote.Port && c.RemotePort == local.Port && c.Local == there && c.Remote == here)?.Pid ?? 0;
+        if (pid == 0) return null;
+        var h = Win32.OpenProcess(0x1000, false, pid); // PROCESS_QUERY_LIMITED_INFORMATION
+        if (h == 0) return null;
+        try
+        {
+            return ProcessDetails.TokenInfo(h).elevated;
+        }
+        finally
+        {
+            Win32.CloseHandle(h);
+        }
+    }
+
     private static unsafe List<Conn> Connections()
     {
         var list = new List<Conn>();

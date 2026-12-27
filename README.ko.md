@@ -90,6 +90,25 @@ MCP의 도구 정의는 매 턴마다 에이전트의 컨텍스트를 차지하�
 개발 PC는 이 방법으로 찾습니다. `agentprobe share --dry-run`은 아무것도 공유하지 않고, 어디를 찾는지와 어느 개발 PC가 응답하는지만 보여 줍니다.
 라우터 너머나 더 큰 VPN에 있는 개발 PC는 이렇게 찾을 수 없으니 주소를 직접 줍니다: `agentprobe share 192.168.0.20`
 
+## 내 PC에 있는 앱
+
+에이전트가 방금 빌드한 앱을 테스트하는 데 다른 PC가 꼭 필요하지는 않습니다. `-t local`은 이 PC입니다.
+
+```powershell
+agentprobe -t local start --exe bin\Debug\MyApp.exe    # 경로는 지금 있는 폴더 기준
+agentprobe -t local ui click Save --window MyApp       # 조작하고, 무엇이 바뀌었는지 받기
+agentprobe -t local watch start MyApp                  # 누수, 크래시, 멈춤
+agentprobe -t local end                                # 앱을 멈추고 바꾼 설정을 되돌리기
+```
+
+세션이 필요한 첫 명령이 이 PC에서 세션을 시작합니다. 작업 표시줄에 활동 로그가 나오는 창이 생기고, 테스트 대상 PC와 똑같은
+배너가 표시됩니다. `end`, 그 창 닫기, `agentprobe stop` 중 하나로 끝납니다. 내 PC에서 내 계정으로 실행하는 것이라 따로
+승인하지 않습니다. `127.0.0.1`로만 연결하고 내 키로 증명합니다. 이름을 준 명령만 실행됩니다. `-t`가 없거나 `-t all`인 명령은
+내 PC에서 실행되지 않고, `reboot`은 거부합니다. 실제 입력으로 보내는 클릭과 키는 내 마우스와 키보드를 씁니다.
+`agentprobe guide local`은 에이전트에게 그러지 않는 방법을 먼저 쓰라고 안내합니다.
+
+개발 도구와 런타임이 없는 PC에서도 실행되는지 보려면 위와 같이 다른 PC를 공유하세요.
+
 ## SSH와 무엇이 다른가
 
 | | SSH | agentprobe |

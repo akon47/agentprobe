@@ -2,7 +2,8 @@
 
 You are on the developer PC. `agentprobe` lets you run commands and diagnostics on another Windows PC (the *target*)
 that a person has shared with this PC. The person there sees what you run; what changes something, reads a file, takes
-a picture or sends input is also written to a log there.
+a picture or sends input is also written to a log there. An app on the developer PC itself is tested the same way, with
+`-t local` on every command and nothing to share (`agentprobe guide local`).
 
 If `agentprobe` is not found, it is not on PATH yet: call the exe by its full path, or ask the user to run
 `agentprobe.exe setup` once and open a new terminal.
@@ -642,6 +643,37 @@ are the running drivers whose file contains those four bytes: the likely owner, 
 thread; Windows does not mark such a window NOT RESPONDING (`windows` says SUSPENDED). `kill --pid` ends that one process; add
 `--tree` to include what it started. `boots` and `crashes --system` read the System log, which keeps a limited amount: they say how far back it reaches.
 
+<!-- topic: local | testing an app on the developer PC itself (-t local), without another PC -->
+## An app on this PC (`-t local`)
+
+Every command takes `-t local`; there is nothing to share, approve or push:
+```
+agentprobe -t local start --name app --exe bin\Debug\MyApp.exe    # relative to the folder you are in
+agentprobe -t local ui MyApp ; agentprobe -t local ui click Save --window MyApp
+agentprobe -t local watch start MyApp ; agentprobe -t local stacks MyApp --symbols bin\Debug
+agentprobe -t local end                                           # stops the app, puts back what was changed
+```
+Set `AGENTPROBE_TARGET=local` to leave the `-t` out, also for `run steps.txt`.
+
+- The first command that has to keep something (`start`, `watch`, `freeze`, `keep`, `ui --diff`, ...) starts a session on
+  this PC and says so; until then commands that only look run by themselves. The session is a window in the taskbar
+  and a banner in the corner of the screen. From then on every command goes to it: `history`, crash notes and `follow` work as
+  on another PC. It has one owner in mind: another agent that uses `-t local` shares it, and its `end` ends yours.
+- **The user works on this PC.** Real input (`click`, `key`, `type`, `drag`, `focus`, `screenshot --raise`) takes their mouse,
+  keyboard and focus: prefer `ui click <name>` and `ui set`, which mostly work without, and ask before a longer run of real
+  input, or before `display`, `devices off`, `fill`, `limit` or `freeze` on anything but the app under test. A
+  screenshot of the whole screen shows what they have open: take `--window`.
+- Rebuilding: a running app keeps its files locked. `kill app` (the job), build, `start` again.
+- `exec` and `start` run in the folder you are in (`start --exe` in the program's own) with the environment variables of
+  your terminal, with or without a session.
+- `push` is not needed (it refuses unless given a full path to copy to). `reboot`, `elevate`, `selfupdate` and
+  `end --remove-exe` are refused here. The session has the rights of agentprobe's background process: for administrator
+  rights the user runs `agentprobe stop`, then agentprobe from an administrator terminal.
+- `end` when you are done. `agentprobe stop`, closing the session's window and logging off end it the same way; without its
+  background process it ends by itself after 5 minutes, unless the user has paused it.
+- "Works on this PC" is not "works on a clean PC": the SDK, runtimes and settings here hide missing files. `deps <exe>` finds some;
+  the real answer is another PC.
+
 <!-- topic: targets | several targets at once, which PC a command goes to, versions and updates -->
 ## Several targets, versions and updates
 
@@ -660,8 +692,8 @@ the PC connects from; a PC with several network adapters is listed with its othe
 reports them now (a target sends them again when they change).
 STATE is about commands (`busy(1) 42m` = one has been running that long, `idle 12s` = the last one ended then, or the PC connected then and has run none,
 `paused` = the person there paused remote commands); CONNECTED is when the PC connected.
-`-t local` runs a tool on the developer PC itself (not the ones that keep state between calls: `watch`, `start`,
-`ui --diff`, `screenshot --diff` and the like need a real session).
+`-t local` is the developer PC itself (`guide local`). It is used only when it is named: `-t all`, `-t "*"` and commands
+without `-t` never go there.
 
 `agentprobe list` adds a line when a newer release exists (`agentprobe update`) or when a target runs another
 version than this PC (`agentprobe -t <name> update`: sends this PC's exe; the target restarts agentprobe and its
