@@ -573,7 +573,7 @@ internal static partial class Home
             sb.Append("\u001b[?25l"); // no caret while painting
             if (TooSmall)
             {
-                sb.Append("\u001b[0m\u001b[2J\u001b[1;1H").Append(Clip(Lang.T("Make this window larger.", "창을 더 크게 해 주세요."), Math.Max(1, _width - 1)));
+                sb.Append("\u001b[0m\u001b[2J\u001b[1;1H").Append(Clip(Lang.T("Make this window larger.", "창을 키워 주세요."), Math.Max(1, _width - 1)));
                 _out.Write(sb);
                 _out.Flush();
                 return;

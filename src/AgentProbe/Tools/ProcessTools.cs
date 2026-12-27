@@ -261,6 +261,8 @@ internal static partial class ProcessTools
             rows.Add((p, cpu, p.PrivateBytes - (b?.PrivateBytes ?? p.PrivateBytes), io));
         }
 
+        if (rows.Count == 0 && a.Positionals.Count > 0) return ctx.Fail($"top: no process matches '{a.Positionals[0]}'.");
+
         string Gpu(int pid) => engines.TryGetValue(pid, out var e) && e.percent >= 0.05 ? Format.Pct(e.percent) + (a.Flag("gpu") ? " " + e.engine : "") : "";
         var t = a.Flag("gpu")
             ? new Table(">PID", "NAME", ">CPU%", ">GPU%", ">DEDICATED", ">SHARED", ">PRIV(M)", ">HND", ">THR")
@@ -343,7 +345,7 @@ internal static partial class ProcessTools
         if (p.Handles > 20000) warn.Add("handle count is very high (leak?)");
         if (gui.Item1 > 8000) warn.Add("GDI objects near the 10,000 per-process limit");
         if (gui.Item2 > 8000) warn.Add("USER objects near the 10,000 per-process limit");
-        o.WriteLine($"  handles  {p.Handles}  gdi {gui.Item1}  user {gui.Item2}" + (warn.Count > 0 ? "   ! " + string.Join("; ", warn) : ""));
+        o.WriteLine($"  handles  {p.Handles}  " + (h != 0 ? $"gdi {gui.Item1}  user {gui.Item2}" : "gdi ?  user ? (it cannot be opened)") + (warn.Count > 0 ? "   ! " + string.Join("; ", warn) : ""));
         o.WriteLine($"  io       read {Format.Bytes(p.ReadBytes)}  write {Format.Bytes(p.WriteBytes)}  other {Format.Bytes(p.OtherBytes)}");
         using (var gpu = GpuCounters.Open(out var gpuProblem, engines: false))
         {
@@ -356,11 +358,11 @@ internal static partial class ProcessTools
         var windows = UiTools.EnumerateWindows().Where(w => w.Pid == p.Pid && w.Visible && w.Title.Length > 0).ToList();
         if (windows.Count > 0)
         {
-            o.WriteLine("  windows  " + string.Join("; ", windows.Take(6).Select(w => $"\"{Format.Clip(w.Title, 50)}\"{(w.Hung ? " NOT RESPONDING" : "")}")));
+            o.WriteLine("  windows  " + string.Join("; ", windows.OrderByDescending(w => w.Hung).Take(6).Select(w => $"\"{Format.Clip(w.Title, 50)}\"{(w.Hung ? " NOT RESPONDING" : "")}")) + (windows.Count > 6 ? $"; +{windows.Count - 6} more" : ""));
             if (h != 0 && ProcessDetails.DpiAwareness(h) is { } dpi) o.WriteLine($"  dpi      {dpi}");
         }
         var children = all.Where(c => c.ParentPid == p.Pid && c.CreateTime >= p.CreateTime && c.Pid != p.Pid).ToList();
-        if (children.Count > 0) o.WriteLine("  children " + string.Join(", ", children.Take(15).Select(c => $"{c.Name}({c.Pid})")));
+        if (children.Count > 0) o.WriteLine("  children " + string.Join(", ", children.Take(15).Select(c => $"{c.Name}({c.Pid})")) + (children.Count > 15 ? $", +{children.Count - 15} more" : ""));
         if (h != 0) Win32.CloseHandle(h);
 
         if (a.Flag("threads"))
@@ -442,6 +444,7 @@ internal static partial class ProcessTools
 
         var p = Single(ctx, "threads", [.. a.Positionals], true);
         if (p == null) return 2;
+        if (p.Pid == 0) return ctx.Fail("threads: process 0 is the time nothing runs, not a program: it has no threads to tell apart.");
         var interval = a.GetDuration("interval") ?? TimeSpan.FromSeconds(1);
         var sw = Stopwatch.StartNew();
         await Task.Delay(interval, ctx.Ct);

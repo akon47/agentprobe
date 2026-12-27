@@ -47,7 +47,7 @@ internal static class MsSymbols
             {
                 var buffer = new byte[1 << 17];
                 int n;
-                while ((n = await from.ReadAsync(buffer)) > 0)
+                while ((n = await Updater.ReadAsync(from, buffer, CancellationToken.None)) > 0)
                 {
                     if (size == 0 && !Encoding.ASCII.GetString(buffer, 0, Math.Min(n, 20)).StartsWith("Microsoft C/C++ MSF ", StringComparison.Ordinal)) return (null, "its PDB is in a form Windows' symbol library cannot read", 0);
                     size += n;
@@ -56,6 +56,7 @@ internal static class MsSymbols
                 }
             }
 
+            if (size == 0) return (null, "Microsoft's server sent an empty file", 0);
             File.Move(part, path, true);
             return (path, null, size);
         }

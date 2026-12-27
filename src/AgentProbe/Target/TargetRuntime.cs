@@ -104,9 +104,9 @@ internal sealed class AuditLog
                 {
                     File.AppendAllText(path, line + Environment.NewLine, Encoding.UTF8);
                 }
-                catch (IOException)
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
                 {
-                    // disk full or locked: the on-screen log still shows it
+                    // disk full, locked or read-only: the on-screen log still shows it, and what is being done goes on
                 }
             }
         }
@@ -393,14 +393,30 @@ internal sealed class TargetRuntime
     /// <param name="jobsStillRun">Leaves the ones that wait for the jobs to be stopped for a second call.</param>
     public List<string> RunUndo(bool jobsStillRun = false)
     {
-        lock (_ending) return RunUndoNow(jobsStillRun);
+        lock (_ending)
+        {
+            var failed = new List<(string what, Action undo, bool afterJobs)>();
+            var done = RunUndoNow(jobsStillRun, failed);
+            TryAgainLater(failed);
+            return done;
+        }
+    }
+
+    /// <summary>
+    /// What could not be put back stays registered, for the next `end` (or the end after a reboot that did not happen).
+    /// Not settings that were remembered: their copy has been set aside for the person by then.
+    /// </summary>
+    private void TryAgainLater(List<(string what, Action undo, bool afterJobs)> failed)
+    {
+        failed.Reverse(); // they come newest first
+        lock (_undo) _undo.InsertRange(0, failed.Where(f => !f.afterJobs && !_undo.Any(u => u.undo == f.undo)).ToList());
     }
 
     // One at a time and to its end: the window that is closed while `end` or `reboot` is putting things back waits for
     // that, instead of finding nothing left to do and taking the process away in the middle of it.
     private readonly object _ending = new();
 
-    private List<string> RunUndoNow(bool jobsStillRun)
+    private List<string> RunUndoNow(bool jobsStillRun, List<(string what, Action undo, bool afterJobs)> failed)
     {
         List<(string what, Action undo, bool afterJobs)> undo;
         lock (_undo)
@@ -422,6 +438,7 @@ internal sealed class TargetRuntime
             {
                 Audit.Write($"could not revert {undo[i].what}: {ex.Message}");
                 done.Add($"NOT {undo[i].what} ({ex.Message.TrimEnd('.')})");
+                failed.Add(undo[i]);
             }
         }
 
@@ -440,7 +457,8 @@ internal sealed class TargetRuntime
 
     private EndOfSession CleanupNow()
     {
-        var undone = RunUndo(jobsStillRun: true);
+        var failed = new List<(string what, Action undo, bool afterJobs)>();
+        var undone = RunUndoNow(jobsStillRun: true, failed);
         var jobsRan = false;
         string? workDirLeft = null;
         var jobsLeft = new List<string>();
@@ -456,7 +474,8 @@ internal sealed class TargetRuntime
                          foreach (var j in running)
                              if (!j.Process.WaitForExit(2000)) jobsLeft.Add($"{j.Name ?? "job " + j.Id} (pid {j.Pid})");
                      },
-                     () => undone.AddRange(RunUndo()), // settings that were remembered (`keep`)
+                     () => undone.AddRange(RunUndoNow(jobsStillRun: false, failed)), // settings that were remembered (`keep`)
+                     () => TryAgainLater(failed),
                      () => DebugCapture?.Dispose(),
                      () => Watcher?.Dispose(),
                      () => Recorder?.Dispose(),

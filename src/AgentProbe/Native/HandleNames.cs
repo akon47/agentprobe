@@ -205,7 +205,14 @@ internal static unsafe partial class HandleNames
     private static BlockingCollection<Query>? _queue;
     private static int _stuck; // query threads that are still waiting inside a name query
 
+    private static readonly object QueryGate = new(); // commands run at the same time, and one queue serves them all
+
     private static string? FileName(nint handle, Dictionary<string, string> devices, out bool blocked)
+    {
+        lock (QueryGate) return FileNameNow(handle, devices, out blocked);
+    }
+
+    private static string? FileNameNow(nint handle, Dictionary<string, string> devices, out bool blocked)
     {
         blocked = false;
         if (Volatile.Read(ref _stuck) >= 8)

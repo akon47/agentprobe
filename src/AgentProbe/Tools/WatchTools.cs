@@ -454,9 +454,9 @@ internal sealed class Watcher : IDisposable
             var movers = _procs.Values.Where(p => !p.Focus && p.Exited == null && p.Latest != null)
                 .Select(p => (p, dPriv: p.Latest.PrivateBytes - p.FirstPrivate, dHnd: p.Latest.Handles - p.FirstHandles))
                 .Where(x => Math.Abs(x.dPriv) > 50L << 20 || Math.Abs(x.dHnd) > 1000)
-                .OrderByDescending(x => Math.Abs(x.dPriv)).Take(6).ToList();
+                .OrderByDescending(x => Math.Abs(x.dPriv)).ToList();
             if (movers.Count > 0)
-                sb.Append("others   " + string.Join("  ", movers.Select(m => $"{m.p.Name}({m.p.Pid}) private {Format.SignedBytes(m.dPriv)}{(Math.Abs(m.dHnd) > 1000 ? $" handles {m.dHnd:+0;-0}" : "")}")) + "\n");
+                sb.Append("others   " + string.Join("  ", movers.Take(6).Select(m => $"{m.p.Name}({m.p.Pid}) private {Format.SignedBytes(m.dPriv)}{(Math.Abs(m.dHnd) > 1000 ? $" handles {m.dHnd:+0;-0}" : "")}")) + (movers.Count > 6 ? $"  +{movers.Count - 6} more that moved less" : "") + "\n");
 
             // Events. With named processes, only what concerns them is listed: the processes themselves, what they
             // started, any crash, any window that stopped responding. Windows starts and ends dozens of its own

@@ -14,19 +14,51 @@ internal static class TraceTools
 {
     private const string LocalDumpsKey = @"SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps";
 
-    /// <summary>The folder Windows is set to write crash dumps to (LocalDumps), or null when nothing is set.</summary>
-    internal static string? DumpFolder()
+    /// <summary>The folders crash dumps may be in: Windows' own default, the one set for all apps, and each app's own (LocalDumps).</summary>
+    internal static List<string> DumpFolders()
     {
+        var folders = new List<string> { Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "CrashDumps") };
         try
         {
-            using var hklm = Microsoft.Win32.RegistryKey.OpenBaseKey(Microsoft.Win32.RegistryHive.LocalMachine, Microsoft.Win32.RegistryView.Registry64);
+            using var hklm = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
             using var key = hklm.OpenSubKey(LocalDumpsKey);
-            return key?.GetValue("DumpFolder") is string folder && folder.Length > 0 ? Environment.ExpandEnvironmentVariables(folder) : null;
+            void Add(RegistryKey? of)
+            {
+                if (of?.GetValue("DumpFolder") is string { Length: > 0 } folder) folders.Add(Environment.ExpandEnvironmentVariables(folder).TrimEnd('\\'));
+            }
+
+            Add(key);
+            foreach (var app in key?.GetSubKeyNames() ?? [])
+            {
+                using var own = key!.OpenSubKey(app);
+                Add(own);
+            }
         }
         catch (Exception ex) when (ex is System.Security.SecurityException or UnauthorizedAccessException or IOException)
         {
-            return null;
+            // the default folder is looked in all the same
         }
+
+        return folders.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+    }
+
+    /// <summary>The dumps in those folders, newest first; a folder that cannot be read is named.</summary>
+    internal static List<FileInfo> Dumps(List<string> folders, List<string> unreadable)
+    {
+        var dumps = new List<FileInfo>();
+        foreach (var folder in folders.Where(Directory.Exists))
+        {
+            try
+            {
+                dumps.AddRange(new DirectoryInfo(folder).GetFiles("*.dmp"));
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                unreadable.Add(folder);
+            }
+        }
+
+        return dumps.OrderByDescending(f => f.LastWriteTimeUtc).ToList();
     }
 
     private static readonly Dictionary<string, string> WprProfiles = new(StringComparer.OrdinalIgnoreCase)
@@ -46,6 +78,7 @@ internal static class TraceTools
               Windows knows an app here by its file name alone: of a path only the name is used.
               Uses Windows Error Reporting "LocalDumps". Turn it on, reproduce the crash, then `pull` the .dmp.
               This is how to catch a crash that happens at startup or too fast for `dump`.
+              Put back when the session ends, or, after a reset, when agentprobe next starts there as administrator.
             crashdumps --no-autoreboot                           (also together with `crashdumps on ...`)
               For the PC as a whole: after a blue screen the PC stays on it instead of restarting (CrashControl
               AutoReboot=0), so the person there can read the stop code. A reset that then leaves no blue screen
@@ -108,6 +141,7 @@ internal static class TraceTools
             if (s.KeyCreated && s.App!.Length > 0) DeleteIfEmpty(hklm, path);
             if (_rootCreated && DeleteIfEmpty(hklm, LocalDumpsKey)) _rootCreated = false;
             Settings.Remove(s);
+            SaveDumpsNote();
         }
 
         runtime.RemoveUndo(s.Undo);
@@ -166,14 +200,12 @@ internal static class TraceTools
                 ctx.Out.WriteLine($"automatic crash dumps: {(global ? "on for all apps" : apps.Length > 0 ? $"on for {apps.Length} app(s): {Format.Clip(string.Join(", ", apps), 160)}" : "key present, no settings")}{mine}");
             }
 
-            var folder = Environment.ExpandEnvironmentVariables(@"%LOCALAPPDATA%\CrashDumps");
-            if (Directory.Exists(folder))
-            {
-                var dumps = new DirectoryInfo(folder).GetFiles("*.dmp").OrderByDescending(f => f.LastWriteTimeUtc).ToList();
-                foreach (var f in dumps.Take(10))
-                    ctx.Out.WriteLine($"  {Format.Time(f.LastWriteTimeUtc)}  {Format.Bytes(f.Length)}  {f.FullName}");
-                if (dumps.Count > 10) ctx.Out.WriteLine($"  … {dumps.Count - 10} older dumps in {folder}");
-            }
+            var (folders, unreadable) = (DumpFolders(), new List<string>());
+            var dumps = Dumps(folders, unreadable);
+            foreach (var f in dumps.Take(10))
+                ctx.Out.WriteLine($"  {Format.Time(f.LastWriteTimeUtc)}  {Format.Bytes(f.Length)}  {f.FullName}");
+            if (dumps.Count > 10) ctx.Out.WriteLine($"  … {dumps.Count - 10} older dumps in {string.Join(", ", dumps.Skip(10).Select(f => f.DirectoryName).Distinct(StringComparer.OrdinalIgnoreCase))}");
+            foreach (var folder in unreadable) ctx.Out.WriteLine($"  ! {folder} could not be read: dumps there are not listed");
 
             return Task.FromResult(0);
         }
@@ -237,16 +269,10 @@ internal static class TraceTools
             // Registered before the first value is written: a write that fails half way is put back too.
             ctx.Runtime.RemoveUndo(setting.Undo);
             ctx.Runtime.AddUndo(setting.What, setting.Undo);
+            (setting.Set["DumpFolder"], setting.Set["DumpType"], setting.Set["DumpCount"]) = (dumpFolder, a.Flag("full") ? 2 : 1, 10);
+            SaveDumpsNote(); // before the first value too: a PC that resets now is put back at the next start
             using var key = hklm.CreateSubKey(DumpsKeyOf(app));
-            void Write(string name, object value, RegistryValueKind kind)
-            {
-                key.SetValue(name, value, kind);
-                setting.Set[name] = value;
-            }
-
-            Write("DumpFolder", dumpFolder, RegistryValueKind.ExpandString);
-            Write("DumpType", a.Flag("full") ? 2 : 1, RegistryValueKind.DWord);
-            Write("DumpCount", 10, RegistryValueKind.DWord);
+            foreach (var (name, value) in setting.Set) key.SetValue(name, value, value is int ? RegistryValueKind.DWord : RegistryValueKind.ExpandString);
         }
 
         ctx.Runtime.Audit.Write($"automatic crash dumps turned on ({forWhat})");
@@ -254,6 +280,80 @@ internal static class TraceTools
         ctx.Out.WriteLine("reproduce the crash, then: agentprobe crashdumps   (lists them)   and   agentprobe pull <dump path>");
         if (app.Length > 0 && rootMade) ctx.Out.WriteLine("note: while this is on, Windows also keeps default mini dumps for other apps that crash (the setting's own behaviour).");
         return Task.FromResult(a.Flag("no-autoreboot") ? NoAutoReboot(ctx, hklm) : 0);
+    }
+
+    /// <summary>
+    /// Written while crash dump settings here are this session's doing: what they are and what they were. A reset ends
+    /// the session without its undo, and the next agentprobe that starts on this PC puts them back from here.
+    /// </summary>
+    private static string DumpsNote => Path.Combine(AppInfo.StateDir, "localdumps-restore.txt");
+
+    /// <summary>Under the lock on <see cref="Settings"/>. "app|name|key made", then "value|name|as set|kind before|value before" for each.</summary>
+    private static void SaveDumpsNote()
+    {
+        var mine = Settings.Where(s => s.App != null).ToList();
+        if (mine.Count == 0)
+        {
+            File.Delete(DumpsNote);
+            return;
+        }
+
+        var lines = new List<string> { $"root|{_rootCreated}" };
+        foreach (var s in mine)
+        {
+            lines.Add($"app|{s.App}|{s.KeyCreated}");
+            foreach (var (name, set) in s.Set)
+            {
+                if (!s.Before.TryGetValue(name, out var old)) lines.Add($"value|{name}|{set}|absent|");
+                else if (old.kind is RegistryValueKind.DWord or RegistryValueKind.String or RegistryValueKind.ExpandString) lines.Add($"value|{name}|{set}|{old.kind}|{old.value}");
+            }
+        }
+
+        Directory.CreateDirectory(AppInfo.StateDir);
+        File.WriteAllLines(DumpsNote, lines);
+    }
+
+    /// <summary>Crash dump settings an earlier session made and could not take back: back now, or at the end when this start continues that session.</summary>
+    private static void TakeOverDumps(Target.TargetRuntime runtime, bool resumed)
+    {
+        if (!File.Exists(DumpsNote)) return;
+        if (!Environment.IsPrivilegedProcess)
+        {
+            runtime.Audit.Write("an earlier session left automatic crash dumps turned on: start agentprobe as administrator once to put the settings back");
+            return;
+        }
+
+        var found = new List<Setting>();
+        lock (Settings)
+        {
+            foreach (var p in File.ReadAllLines(DumpsNote).Select(l => l.Split('|')))
+            {
+                if (p is ["root", var root]) _rootCreated = root == "True";
+                else if (p is ["app", var app, var made])
+                {
+                    var s = new Setting { App = app, KeyCreated = made == "True", What = $"automatic crash dumps ({(app.Length > 0 ? app : "all apps")})" };
+                    s.Undo = () => RevertDumps(s, runtime);
+                    found.Add(s);
+                }
+                else if (p is ["value", var name, var set, var kind, var was] && found.Count > 0)
+                {
+                    static object Typed(string text, bool number) => number && int.TryParse(text, out var v) ? v : text;
+                    found[^1].Set[name] = Typed(set, name != "DumpFolder");
+                    if (Enum.TryParse<RegistryValueKind>(kind, out var before)) found[^1].Before[name] = (Typed(was, before == RegistryValueKind.DWord), before);
+                }
+            }
+
+            Settings.RemoveAll(s => s.App != null);
+            Settings.AddRange(found);
+        }
+
+        foreach (var s in found)
+        {
+            runtime.AddUndo(s.What, s.Undo); // also when it is put back now: if that fails, the end tries again
+            if (resumed) continue;
+            s.Undo();
+            runtime.Audit.Write($"reverted: {s.What}, set by an earlier session that ended with a reset");
+        }
     }
 
     // ------------------------------------------------------------------ crashdumps --no-autoreboot
@@ -336,6 +436,15 @@ internal static class TraceTools
     /// </summary>
     public static void TakeOverLeftovers(Target.TargetRuntime runtime, bool resumed)
     {
+        try
+        {
+            TakeOverDumps(runtime, resumed);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException or InvalidOperationException)
+        {
+            runtime.Audit.Write("could not put back the crash dump settings of an earlier session: " + ex.Message);
+        }
+
         try
         {
             if (!File.Exists(AutoRebootNote)) return;

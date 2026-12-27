@@ -100,7 +100,7 @@ internal sealed partial class HangWatch : IDisposable
             string how;
             if (windows.Any(w => w.Hwnd == capture.Hwnd))
             {
-                how = "answered again after {0}";
+                how = "answered again {0} after it was caught";
                 capture.GoneUtc = null;
             }
             else
@@ -214,10 +214,12 @@ internal static class HangTools
                 if (after < TimeSpan.FromMilliseconds(250) || after > TimeSpan.FromSeconds(5)) return Task.FromResult(ctx.Fail("hangs on: --after is from 250ms to 5s (after 5s Windows itself calls a window hung)."));
                 if (after < TimeSpan.FromSeconds(5) && names.Count == 0) return Task.FromResult(ctx.Fail("hangs on: --after below 5s needs the names of the programs to ask."));
                 if (a.Flag("no-dump") && a.Flag("full")) return Task.FromResult(ctx.Fail("hangs on: --no-dump and --full exclude each other."));
+                var before = watch?.Captures().Count ?? 0;
                 watch?.Dispose();
                 ctx.Runtime.HangWatch = watch = new HangWatch(ctx.Runtime, names, after, !a.Flag("no-dump"), a.Flag("full"));
                 ctx.Out.WriteLine($"catching hangs of {Who(watch)}: when a window has not answered for {Format.Duration(after)}, the program's stacks{(watch.WithDump ? $" and a {(watch.Full ? "full" : "small")} dump" : "")} are taken. " +
                                   "The next command's answer says so; `hangs` lists them, `hangs off` stops it.");
+                if (before > 0) ctx.Out.WriteLine($"[it starts anew: the {before} hang{(before == 1 ? "" : "s")} caught until now {(before == 1 ? "is" : "are")} no longer listed; a dump taken stays in the workspace]");
                 return Task.FromResult(0);
             }
 

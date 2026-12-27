@@ -108,6 +108,7 @@ internal static unsafe partial class DumpAnalysis
             {
                 o.WriteLine($"stack of thread {dump.ExceptionThread} (native frames; names from the files on this PC{(note.Length > 0 ? "; " + note : "")}):");
                 foreach (var f in frames) o.WriteLine("   " + f);
+                if (frames.Count >= MostNative) o.WriteLine($"   … only the first {MostNative} frames are read");
                 ModulesOnStack(o, dump, onStack);
             }
             else if (note.Length > 0)
@@ -202,9 +203,11 @@ internal static unsafe partial class DumpAnalysis
 
             foreach (var thread in withException.Take(3))
             {
+                var innerLeft = false;
                 for (var (ex, depth) = (thread.CurrentException, 0); ex != null && depth < 4; (ex, depth) = (ex.Inner, depth + 1))
                 {
                     o.WriteLine($"{(depth == 0 ? $"exception  in thread {thread.OSThreadId}{(thread == crashed ? " (the one that crashed)" : "")}: " : "  caused by: ")}{ex.Type?.Name ?? "?"}: {Format.Clip(ex.Message?.ReplaceLineEndings(" ") ?? "(no message readable)", 300)}");
+                    if (depth == 3 && ex.Inner != null) innerLeft = true;
                     var all = ex.StackTrace.Where(f => f.Method != null).ToList();
                     var trace = all.Select(f => f.Method!.Signature ?? f.Method.Name).Where(n => !string.IsNullOrEmpty(n)).ToList();
                     foreach (var f in trace.Take(depth == 0 ? 14 : 6)) o.WriteLine("     at " + Format.Clip(f, 160));
@@ -216,17 +219,22 @@ internal static unsafe partial class DumpAnalysis
                             : "     (the exception carries no stack: it was created but not thrown, or the dump lacks that memory)");
                     }
                 }
+
+                if (innerLeft) o.WriteLine("  … it has more inner exceptions, not shown");
             }
+
+            if (withException.Count > 3) o.WriteLine($"… {withException.Count - 3} more threads were handling an exception");
 
             // Where the crashed thread was in .NET code, when the exception itself did not say (an exception gets its
             // stack while it is being handled; a dump from the moment it was raised has the thread's frames instead).
             if (crashed != null && (withException.Count == 0 || withException[0] != crashed || !crashed.CurrentException!.StackTrace.Any(f => !string.IsNullOrEmpty(f.Method?.Signature))))
             {
-                var frames = crashed.EnumerateStackTrace(false).Select(f => f.Method?.Signature).Where(n => !string.IsNullOrEmpty(n)).Take(14).ToList();
+                var frames = crashed.EnumerateStackTrace(false).Select(f => f.Method?.Signature).Where(n => !string.IsNullOrEmpty(n)).Take(15).ToList();
                 if (frames.Count > 0)
                 {
                     o.WriteLine($".NET frames of thread {crashed.OSThreadId}:");
-                    foreach (var f in frames) o.WriteLine("     " + Format.Clip(f, 160));
+                    foreach (var f in frames.Take(14)) o.WriteLine("     " + Format.Clip(f, 160));
+                    if (frames.Count > 14) o.WriteLine("     … more frames, not shown");
                 }
                 else if (!dump.FullMemory)
                 {
@@ -560,7 +568,7 @@ internal static unsafe partial class DumpAnalysis
                 *(ulong*)(frame + 48) = *(ulong*)(context + 0x98);  // AddrStack = Rsp
                 *(int*)(frame + 60) = 3;
                 var symbol = stackalloc byte[88 + 512];
-                for (var i = 0; i < 40 && frames.Count < 24; i++)
+                for (var i = 0; i < 40 && frames.Count < MostNative; i++)
                 {
                     if (!StackWalk64(0x8664, handle, 0, frame, context,
                             (nint)(delegate* unmanaged[Stdcall]<nint, ulong, byte*, uint, uint*, int>)&ReadCallback,
@@ -607,6 +615,8 @@ internal static unsafe partial class DumpAnalysis
         if (frames.Count == 0 && note.Length == 0) note = "the stack could not be unwound from what the dump holds";
         return frames;
     }
+
+    private const int MostNative = 24; // frames of the native stack
 
     [LibraryImport("dbghelp.dll")]
     private static partial uint SymSetOptions(uint options);

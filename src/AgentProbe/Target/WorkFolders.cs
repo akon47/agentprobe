@@ -131,6 +131,8 @@ internal static class WorkFolders
         try
         {
             if (!Directory.Exists(Root)) return null;
+            foreach (var gone in Directory.GetDirectories(Root, "gone-*")) DeleteLeft(gone); // of a removal that was cut off or met an open file
+
             var folders = Directory.GetDirectories(Root, "work-*").Where(d => !d.Equals(mine, StringComparison.OrdinalIgnoreCase) && IsOld(d)).ToList();
             if (folders.Count == 0) return null;
             var running = RunningPrograms();
@@ -152,6 +154,21 @@ internal static class WorkFolders
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             return null;
+        }
+    }
+
+    /// <summary>What another agentprobe may be deleting at this moment is tried too: both then delete the same.</summary>
+    private static void DeleteLeft(string gone)
+    {
+        try
+        {
+            foreach (var f in new DirectoryInfo(gone).EnumerateFiles("*", new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true, AttributesToSkip = FileAttributes.ReparsePoint }))
+                if (f.IsReadOnly) f.IsReadOnly = false;
+            Directory.Delete(gone, true);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // still in use: the next start tries again
         }
     }
 

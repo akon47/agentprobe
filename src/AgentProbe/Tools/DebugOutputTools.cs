@@ -68,22 +68,32 @@ internal sealed unsafe partial class DebugCapture : IDisposable
             return false;
         }
 
-        if (existed && prefix.Length == 0)
-            Warning = "another debug-output viewer (DebugView, an IDE) is already listening on this PC; lines are split between the two. Close it for complete output.";
+        if (existed)
+            Warning = $"another debug-output viewer (DebugView, an IDE) is already listening on this PC{(prefix.Length > 0 ? " to services and other sessions" : "")}; lines are split between the two. Close it for complete output.";
 
         Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
         var ansi = Encoding.GetEncoding((int)Win32.GetACP());
         var thread = new Thread(() =>
         {
+            // "The buffer is free" is said once for each text that was read: said while a program is writing, the next
+            // one would write over it. After five quiet seconds it is said again, for a program that ended in between.
             var data = (byte*)view;
+            var quiet = 0;
+            Win32.SetEvent(bufferReady);
             while (!_stop.IsCancellationRequested)
             {
-                Win32.SetEvent(bufferReady);
-                if (Win32.WaitForSingleObject(dataReady, 200) != 0) continue;
+                if (Win32.WaitForSingleObject(dataReady, 200) != 0)
+                {
+                    if (++quiet % 25 == 0) Win32.SetEvent(bufferReady);
+                    continue;
+                }
+
+                quiet = 0;
                 var pid = *(int*)data;
                 var len = 0;
                 while (len < 4091 && data[4 + len] != 0) len++;
                 var text = ansi.GetString(data + 4, len).TrimEnd('\r', '\n');
+                Win32.SetEvent(bufferReady);
                 if (text.Length == 0) continue;
                 var owner = ProcessName(pid); // resolved now: the process may be gone, or its pid reused, by the time this is read
                 lock (_lines)
@@ -249,8 +259,8 @@ internal static class DebugOutputTools
         var printed = result.Select(l => ($"{l.time.ToLocalTime():HH:mm:ss.fff} {DebugCapture.NameOf(l.text)}({l.pid}) {DebugCapture.TextOf(l.text)}", DebugCapture.NameOf(l.text) + " " + DebugCapture.TextOf(l.text))).ToList();
         foreach (var line in a.Flag("no-fold") ? printed.Select(l => l.Item1) : LineFold.Similar(printed)) sb.Append(line).Append('\n');
         ctx.Out.Write(sb.ToString());
-        if (dropped > 0 && !a.Flag("all")) ctx.Out.WriteLine($"[{dropped} older lines were dropped from the buffer before being read]");
-        if (total == 0) ctx.Out.WriteLine(lines.Count == 0 ? "[no new debug output]" : $"[{lines.Count} new lines, none match the filter]");
+        if (dropped > 0) ctx.Out.WriteLine(a.Flag("all") ? $"[the {dropped} oldest lines are no longer in the buffer: they are not in this]" : $"[{dropped} older lines were dropped from the buffer before being read]");
+        if (total == 0) ctx.Out.WriteLine(lines.Count == 0 ? "[no new debug output]" : $"[{lines.Count} {(a.Flag("all") ? "" : "new ")}lines, none match the filter]");
         else if (total > result.Count) ctx.Out.WriteLine($"[{total} lines matched; showing the last {result.Count}]");
         if (capture.Warning != null && total == 0 && widened.Length == 0) ctx.Out.WriteLine("! " + capture.Warning);
         return Task.FromResult(0);

@@ -299,7 +299,7 @@ internal sealed partial class Daemon
             conn.Label = _labels.GetValueOrDefault(key) ?? (string.IsNullOrEmpty(targetLabel) ? null : targetLabel);
 
             // Addressable name: label, else machine name; made unique against other PCs.
-            var name = UniqueName(conn.Label ?? conn.Machine, key, conn.Machine);
+            var name = UniqueName(conn.Label ?? conn.Machine, key);
             conn.DisplayName = name;
             Remember(key, name, conn.Label ?? conn.Machine);
             if (conn.KeyNote != null)
@@ -446,20 +446,19 @@ internal sealed partial class Daemon
     /// a PC cannot call itself what another one is reached by. (A name it has already stays: another PC that shares
     /// the machine name and was given a name of its own must not push this one off its name when it reconnects.)
     /// </summary>
-    private string UniqueName(string baseName, string key, string machine)
+    private string UniqueName(string baseName, string key)
     {
         bool Held(string name) => _targets.Values.Any(r => r.Key != key && r.Name.Equals(name, StringComparison.OrdinalIgnoreCase)) || NamedElsewhere(name, key);
 
         if (_names.GetValueOrDefault(key) is { } had && baseName.Equals(_nameBases.GetValueOrDefault(key), StringComparison.OrdinalIgnoreCase) && !Held(had)) return had;
         var unique = baseName;
-        for (var n = 2; Held(unique) || ReachedAs(unique, key, machine) != null; n++) unique = $"{baseName}-{n}";
+        for (var n = 2; Held(unique) || ReachedAs(unique, key) != null; n++) unique = $"{baseName}-{n}";
         return unique;
     }
 
-    /// <summary>The connected PC that -t reaches by this machine name, unless the PC in question has that machine name itself.</summary>
-    private TargetRecord? ReachedAs(string name, string key, string machine) =>
-        name.Equals(machine, StringComparison.OrdinalIgnoreCase) ? null
-            : _targets.Values.FirstOrDefault(r => r.Key != key && r.Online && r.Machine.Equals(name, StringComparison.OrdinalIgnoreCase));
+    /// <summary>The connected PC that -t reaches by this machine name.</summary>
+    private TargetRecord? ReachedAs(string name, string key) =>
+        _targets.Values.FirstOrDefault(r => r.Key != key && r.Online && r.Machine.Equals(name, StringComparison.OrdinalIgnoreCase));
 
     /// <summary>Gives a PC a name. Returns what is wrong with the name, for a person (in Korean when <paramref name="ko"/>), or "".</summary>
     public string SetLabel(string key, string? label, bool ko = false)
@@ -475,6 +474,9 @@ internal sealed partial class Daemon
                     ? "이름에는 공백, 쉼표, \\ / : * ? \" < > | 를 쓸 수 없고, all, local, 주소처럼 -t가 다르게 읽는 것도 이름이 될 수 없습니다 (60자 이내)"
                     : "a name cannot contain spaces, commas or any of \\ / : * ? \" < > |, and cannot be what -t reads as something else: all, local, an address (60 characters at most)";
             }
+            // (Its own machine name a person may give it, also when another PC has the same one.)
+            if (label != null && !label.Equals(record.Machine, StringComparison.OrdinalIgnoreCase) && ReachedAs(label, key) is { } reached)
+                return ko ? $"{label}은(는) 연결된 다른 PC({reached.Name})의 컴퓨터 이름입니다" : $"{label} is the machine name of another connected PC ({reached.Name})";
             if (label != null && _targets.Values.FirstOrDefault(r => r != record && r.Name.Equals(label, StringComparison.OrdinalIgnoreCase)) is { } holder)
             {
                 // The name of a PC with the same machine id that is not connected: "it is the same PC", said by a person.
@@ -482,8 +484,6 @@ internal sealed partial class Daemon
                 _targets.TryRemove(holder.Key, out _);
             }
 
-            if (label != null && ReachedAs(label, key, record.Machine) is { } reached)
-                return ko ? $"{label}은(는) 연결된 다른 PC({reached.Name})의 컴퓨터 이름입니다" : $"{label} is the machine name of another connected PC ({reached.Name})";
 
             if (label != null)
             {
@@ -496,7 +496,7 @@ internal sealed partial class Daemon
             File.WriteAllText(LabelsPath, JsonSerializer.Serialize(_labels, JsonCtx.Default.DictionaryStringString));
 
             // Without a name of its own it is called by its machine name again, which another PC may have by now.
-            record.Name = label ?? UniqueName(record.Machine, key, record.Machine);
+            record.Name = label ?? UniqueName(record.Machine, key);
             Remember(key, record.Name, label ?? record.Machine);
             if (record.Connection != null)
             {
@@ -820,19 +820,10 @@ internal sealed partial class Daemon
             {
                 // What reboot --wait reads here after the reboot is read before it: a bad value must refuse the reboot,
                 // not come up once the PC is already restarting (MCP sends it here without the command line's check).
-                if (req.Tool == "reboot")
+                if (RebootRefused(req.Tool, req.Args) is { } refused)
                 {
-                    try
-                    {
-                        var check = ArgParser.Parse(req.Args ?? [], "wait");
-                        _ = check.GetDuration("timeout");
-                        _ = check.GetInt("delay", 5);
-                    }
-                    catch (UsageException ex)
-                    {
-                        await Err("reboot: " + ex.Message);
-                        return 2;
-                    }
+                    await Err(refused);
+                    return 2;
                 }
 
                 // Ending or rebooting a PC is never done on a remembered target: with several connected it needs a name.
@@ -868,6 +859,22 @@ internal sealed partial class Daemon
             default:
                 await Err($"unknown daemon operation '{req.Op}' (CLI and daemon versions differ? run `agentprobe stop`).");
                 return 2;
+        }
+    }
+
+    private static string? RebootRefused(string? tool, string[]? args)
+    {
+        if (tool != "reboot") return null;
+        try
+        {
+            var check = ArgParser.Parse(args ?? [], "wait");
+            _ = check.GetDuration("timeout");
+            _ = check.GetInt("delay", 5);
+            return null;
+        }
+        catch (UsageException ex)
+        {
+            return "reboot: " + ex.Message;
         }
     }
 
@@ -1330,6 +1337,7 @@ internal sealed partial class Daemon
     public async Task<(int code, string text)> RunCapturedAsync(string key, string tool, string[] args, bool background, string localPath, CancellationToken ct)
     {
         if (!_targets.TryGetValue(key, out var record) || record.Connection is not { Alive: true } conn) return (3, "That PC is offline.");
+        if (RebootRefused(tool, args) is { } refused) return (2, refused);
         var sb = new StringBuilder();
         Task Add(string s)
         {

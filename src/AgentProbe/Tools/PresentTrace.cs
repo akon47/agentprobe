@@ -29,17 +29,17 @@ internal static class PresentTrace
     /// <summary>One measurement at a time: the session has one name.</summary>
     private static readonly SemaphoreSlim One = new(1, 1);
 
-    public static async Task<(List<Present> presents, long lost, string? problem)> WatchAsync(TimeSpan length, CancellationToken ct)
+    public static async Task<(List<Present> presents, string? lost, string? problem)> WatchAsync(TimeSpan length, CancellationToken ct)
     {
         await One.WaitAsync(ct);
         try
         {
             _presents = [];
             Open.Clear();
-            if (Begin(out var session, out var trace) is { } problem) return ([], 0, problem);
+            if (Begin(out var session, out var trace) is { } problem) return ([], null, problem);
             var pump = new Thread(() => Pump(trace)) { IsBackground = true, Name = "etw-presents" };
             pump.Start();
-            uint lost;
+            string? lost;
             try
             {
                 await Task.Delay(length, ct);
@@ -110,16 +110,16 @@ internal static class PresentTrace
 
     private static unsafe void Pump(ulong trace) => AccessTracer.ProcessTrace(&trace, 1, 0, 0);
 
-    /// <summary>Ends the session; returns how many events it lost.</summary>
-    private static unsafe uint End(ulong session)
+    /// <summary>Ends the session; returns what it lost ("12 events"), or null.</summary>
+    private static unsafe string? End(ulong session)
     {
         var size = 120 + ((SessionName.Length + 1) * 2);
         var props = (byte*)NativeMemory.AllocZeroed((nuint)size);
         AccessTracer.Fill(props, size);
         AccessTracer.ControlTraceW(session, null, props, 1);
-        var lost = *(uint*)(props + 88);
+        var (events, buffers) = (*(uint*)(props + 88), *(uint*)(props + 100)); // EventsLost, RealTimeBuffersLost
         NativeMemory.Free(props);
-        return lost;
+        return events + buffers == 0 ? null : string.Join(" and ", new[] { events > 0 ? $"{events} events" : "", buffers > 0 ? $"{buffers} buffers full of events" : "" }.Where(s => s.Length > 0));
     }
 
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]

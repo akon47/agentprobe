@@ -132,7 +132,7 @@ internal static class WaitTool
     [
         new("wait", "Run", "Wait for a condition: process exit/start, window, port, file, log line, job, CPU idle",
             """
-            wait [--timeout 60s] <condition> [more conditions: all must hold]
+            wait [--timeout 60s] <condition> [more conditions: all must hold at the same time]
               --exit <pid|name>        the processes of that name that run when the wait begins have ended. One
                                        of that name started meanwhile (an app that restarts itself after an
                                        update) does not keep the wait going; the answer names it, and says when
@@ -167,7 +167,7 @@ internal static class WaitTool
             """, WaitAsync),
         new("expect", "Run", "Check that something is the case now (or within a few seconds): one line, exit 0 or 1",
             """
-            expect [--timeout 5s] <condition> [more conditions: all must hold]
+            expect [--timeout 5s] <condition> [more conditions: all must hold at the same time]
               --exit <name> holds when no such process runs now; --restart goes with `wait` only.
               An assertion with the conditions of `wait` (see `help wait`): --ui <name> [--has <regex>],
               --no-ui <name>, --window <title>, --no-window <title>, --start <name>, --exit <name>, --port <n>,
@@ -199,6 +199,14 @@ internal static class WaitTool
         var notes = new Dictionary<string, Func<string>>(); // per condition: what is the case instead, for the answer when it is not met
         Func<string>? idleNote = null; // what --idle last measured, for the timeout message
 
+        // A condition that is left out without a word would let the others alone answer "ok".
+        foreach (var option in new[] { "ui", "has", "in", "no-ui", "exit", "restart", "start", "window", "no-window", "port", "http", "status", "says", "job", "file", "grep", "idle", "below" })
+        {
+            if (a.Has(option) && string.IsNullOrEmpty(a.Get(option))) return ctx.Fail($"{tool}: --{option} needs a value after it. Nothing was waited for.");
+            if (a.Has(option) && a.GetAll(option).Count > 1) return ctx.Fail($"{tool}: --{option} is there {a.GetAll(option).Count} times, and only one is looked at: give each a `{tool}` of its own. Nothing was waited for.");
+        }
+
+        if (a.Has("grep") && !a.Has("file")) return ctx.Fail($"{tool}: --grep goes with --file <path>.");
         if (a.Has("has") && !a.Has("ui")) return ctx.Fail($"{tool}: --has goes with --ui <name|#id>.");
         if (a.Has("in") && !a.Has("ui") && !a.Has("no-ui")) return ctx.Fail($"{tool}: --in <window> goes with --ui or --no-ui.");
         if (a.Get("ui") is { } control)
@@ -454,14 +462,34 @@ internal static class WaitTool
         }
 
         if (checks.Count == 0) return ctx.Fail($"{tool}: no condition given. See `agentprobe help {tool}`.");
-        string Missing(List<(string name, Func<bool> met)> pending) => string.Join(", ", pending.Select(c => c.name + (notes.TryGetValue(c.name, out var why) && why() is { Length: > 0 } text ? $" ({text})" : outcomes.TryGetValue(c.name, out var what) ? $" ({what()})" : "")));
+        var failed = new Dictionary<string, string>(); // per condition: why it could not be looked at (no access, a file somebody has locked)
+        bool Holds((string name, Func<bool> met) c)
+        {
+            try
+            {
+                failed.Remove(c.name);
+                return c.met();
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException)
+            {
+                failed[c.name] = ex.Message.TrimEnd('.');
+                return false;
+            }
+        }
+
+        // What happened once stays so (a process ended, a job is done, an app was started); all else has to hold still
+        // when the last condition is met.
+        bool Happened(string name) => outcomes.ContainsKey(name) || name.StartsWith("job ", StringComparison.Ordinal) || (!expect && name.StartsWith("start of ", StringComparison.Ordinal));
+        string Missing(List<(string name, Func<bool> met)> pending) => string.Join(", ", pending.Select(c => c.name + (failed.TryGetValue(c.name, out var broke) ? $" (could not be checked: {broke})" : notes.TryGetValue(c.name, out var why) && why() is { Length: > 0 } text ? $" ({text})" : outcomes.TryGetValue(c.name, out var what) ? $" ({what()})" : "")));
         string Met() => string.Join(", ", checks.Select(c => c.name + (outcomes.TryGetValue(c.name, out var what) ? $" ({what()})" : "")));
 
         var sw = Stopwatch.StartNew();
         var pending = checks.ToList();
         while (true)
         {
-            pending = pending.Where(c => !Safe(c.met)).ToList();
+            var looked = pending;
+            pending = pending.Where(c => !Holds(c)).ToList();
+            if (pending.Count == 0) pending = checks.Where(c => !looked.Contains(c) && !Happened(c.name) && !Holds(c)).ToList();
             if (pending.Count == 0)
             {
                 ctx.Out.WriteLine(expect
@@ -528,21 +556,10 @@ internal static class WaitTool
         }
     }
 
-    private static bool Safe(Func<bool> check)
-    {
-        try
-        {
-            return check();
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException)
-        {
-            return false;
-        }
-    }
 
     private static bool FileContains(string path, System.Text.RegularExpressions.Regex re)
     {
-        if (!File.Exists(path)) return false;
+        if (!File.Exists(path)) throw new IOException("the file is not there, or its folder may not be looked at"); // said in the answer
         using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
         using var reader = new StreamReader(fs);
         while (reader.ReadLine() is { } line)

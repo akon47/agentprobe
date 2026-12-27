@@ -76,7 +76,10 @@ internal static partial class DisplayTools
             {
                 Changes.Add(change);
                 var runtime = ctx.Runtime;
-                change.Undo = () => Back(change, runtime);
+                change.Undo = () =>
+                {
+                    if (Back(change, runtime) is { } left) throw new InvalidOperationException(left); // so that the end of the session does not call it put back
+                };
                 runtime.AddUndo($"display {d.Number} ({d.Name}) settings", change.Undo);
             }
         }
@@ -132,7 +135,7 @@ internal static partial class DisplayTools
             else ctx.Out.WriteLine($"{c.Gdi} is as it was{(now != null ? $": {now.Width}x{now.Height} {now.Hz} Hz" : "")}");
         }
 
-        ctx.Runtime.Audit.Write("display settings put back");
+        ctx.Runtime.Audit.Write(code == 0 ? "display settings put back" : "display settings NOT all put back");
         return code;
     }
 
@@ -167,10 +170,14 @@ internal static partial class DisplayTools
     /// <summary>Puts a display back, once. Returns what did not work, or null.</summary>
     private static string? Back(Changed c, TargetRuntime runtime)
     {
+        lock (c) return BackNow(c, runtime);
+    }
+
+    private static string? BackNow(Changed c, TargetRuntime runtime)
+    {
         lock (Changes)
-            if (!Changes.Remove(c)) return null;
+            if (!Changes.Contains(c)) return null;
         c.Timer?.Dispose();
-        runtime.RemoveUndo(c.Undo);
         string? problem = null;
         if (c.Mode is { } mode && DisplaySwitch.Current(c.Gdi) != mode) problem = DisplaySwitch.Set(c.Gdi, mode);
         if (c.Scale is { } scale)
@@ -181,6 +188,10 @@ internal static partial class DisplayTools
             else if (DisplaySwitch.Scale(path)?.now != scale) problem ??= DisplaySwitch.SetScale(path, scale);
         }
 
-        return problem == null ? null : $"it could NOT be put back as it was: {problem}";
+        // What did not work stays on the list: `display reset` and the end of the session try again.
+        if (problem != null) return $"it could NOT be put back as it was: {problem}";
+        lock (Changes) Changes.Remove(c);
+        runtime.RemoveUndo(c.Undo);
+        return null;
     }
 }

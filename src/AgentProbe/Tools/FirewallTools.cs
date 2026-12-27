@@ -57,10 +57,10 @@ internal static class FirewallTools
         if (!block)
         {
             Action? undo;
-            lock (Blocks) Blocks.Remove(name, out undo);
+            lock (Blocks) Blocks.TryGetValue(name, out undo);
             if (undo == null) return ctx.Fail($"firewall unblock: this session has not blocked {path}.");
+            undo(); // one that fails throws, and stays registered for the end of the session
             ctx.Runtime.RemoveUndo(undo);
-            undo();
             ctx.Runtime.Audit.Write($"firewall: {path} may use the network again");
             ctx.Out.WriteLine($"{path} may use the network again (the block rules are removed)");
             return 0;
@@ -85,8 +85,8 @@ internal static class FirewallTools
 
         Action remove = () =>
         {
-            lock (Blocks) Blocks.Remove(name);
             RunBlocking("netsh.exe", $"advfirewall firewall delete rule name=\"{name}\"");
+            lock (Blocks) Blocks.Remove(name);
         };
         lock (Blocks) Blocks[name] = remove;
         ctx.Runtime.AddUndo($"network block for {Path.GetFileName(path)}", remove);

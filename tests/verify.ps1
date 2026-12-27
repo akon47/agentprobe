@@ -764,6 +764,17 @@ Start-Sleep 7200
     Check 'net check: bad name is a DNS failure, exit 1' ($r.Out -match 'name\.invalid:80: DNS FAILED' -and $r.Code -eq 1) $r.Out
     $r = AP -t local wait --port $port --timeout 5s
     Check 'wait --port succeeds' ($r.Code -eq 0) $r.Out
+    $r = AP -t local expect --port $port --port 1 --timeout 1s; $r2 = AP -t local expect --port $port --window --timeout 1s; $r3 = AP -t local expect --port $port --grep
+    Check 'expect: a condition given twice or without its value is refused, not left out' ($r.Code -eq 2 -and $r.Out -match '--port is there 2 times' -and $r2.Code -ne 0 -and $r3.Code -eq 2 -and $r3.Out -match '--grep needs a value') "$($r.Out)`n$($r2.Out)`n$($r3.Out)"
+    # All must hold at the same time: the file is there at first, and gone by the time the port is open.
+    $soon = Join-Path $work 'only-at-first.txt'; Set-Content $soon 'x'
+    $later = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0); $later.Start(); $laterPort = $later.LocalEndpoint.Port; $later.Stop()
+    $waitOut = Join-Path $work 'wait-both.txt'
+    $waiting = Start-Process $Exe -ArgumentList '-t', 'local', 'wait', '--file', "`"$soon`"", '--port', $laterPort, '--timeout', '12s' -WindowStyle Hidden -PassThru -RedirectStandardOutput $waitOut
+    [void]$waiting.Handle; Start-Sleep 4; Remove-Item $soon; Start-Sleep 1
+    $later = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, $laterPort); $later.Start()
+    [void]$waiting.WaitForExit(30000); $later.Stop()
+    Check 'wait: a condition that held only at first does not count when the last one is met' ($waiting.ExitCode -eq 124 -and (Get-Content $waitOut -Raw) -match 'still waiting for: file .*only-at-first') "$($waiting.ExitCode) $(Get-Content $waitOut -Raw)"
     $listener.Stop()
 
     # Does the PC reach its network: the gateway (ARP), the DNS servers (a query each), a well-known name, and what
@@ -1562,6 +1573,17 @@ public static void Once(int port, string[] replies) {
     '{"runtimeOptions":{"framework":{"name":"Microsoft.NETCore.App","version":"99.0.0"}}}' | Set-Content (Join-Path $fake 'App.runtimeconfig.json')
     $r = AP -t local deps (Join-Path $fake 'App.exe')
     Check 'deps: a .NET app host whose runtime is missing is reported' ($r.Code -eq 1 -and $r.Out -match 'NO RUNTIME\s+Microsoft\.NETCore\.App 99') $r.Out
+
+    # The host alone, copied without the rest of its folder. What makes an exe one: the DLL's name in it, and a mark
+    # with the place of packed files before it (0: none). With packed files it needs no other file.
+    $lone = Join-Path $work 'lonehost'; New-Item -ItemType Directory $lone | Out-Null
+    $mark = [byte[]]('8B1202B96A612038727B930214D7A03213F5B9E6EFAE3318EE3B2DCE24B36AAE' -split '(..)' | Where-Object { $_ } | ForEach-Object { [Convert]::ToByte($_, 16) })
+    $hostOf = { param($packedAt) [byte[]]([IO.File]::ReadAllBytes("$env:WINDIR\System32\where.exe") + [Text.Encoding]::ASCII.GetBytes("App.dll`0") + [BitConverter]::GetBytes([long]$packedAt) + $mark) }
+    [IO.File]::WriteAllBytes((Join-Path $lone 'App.exe'), (& $hostOf 0))
+    $r = AP -t local deps (Join-Path $lone 'App.exe')
+    [IO.File]::WriteAllBytes((Join-Path $lone 'App.exe'), (& $hostOf 4096))
+    $r2 = AP -t local deps (Join-Path $lone 'App.exe')
+    Check 'deps: a .NET app host without its runtimeconfig.json does not start, and one with its files packed in does' ($r.Code -eq 1 -and $r.Out -match '(?m)^NO CONFIG\s+App\.runtimeconfig\.json' -and $r2.Code -eq 0 -and $r2.Out -notmatch 'NO CONFIG') "$($r.Out)`n$($r2.Out)"
 
     # Where the .NET host looks: the folder DOTNET_ROOT names, and how far rollForward lets it go. Here that is set for
     # agentprobe alone, as a shell does it: a program it starts would find the runtime, one from the Start menu would not.
@@ -3018,6 +3040,9 @@ Write-Output 'script-done'
                 $r = AP crashdumps on 'C:\Some Folder\ApVerifyNoSuch.exe'
                 if ($r.Code -eq 0) {
                     Check 'crashdumps on <path>: the setting is under the program''s file name' (Test-Path "$dumpsKey\ApVerifyNoSuch.exe") $r.Out
+                    $dumpDir = Join-Path $work 'dumps here'; [void](New-Item -ItemType Directory $dumpDir -Force); Set-Content (Join-Path $dumpDir 'ApVerifyNoSuch.exe.1.dmp') 'x'
+                    [void](AP crashdumps on ApVerifyNoSuch --folder $dumpDir); $r = AP crashdumps
+                    Check 'crashdumps: the dumps in a folder set for one app are listed too' ($r.Out -match [regex]::Escape((Join-Path $dumpDir 'ApVerifyNoSuch.exe.1.dmp'))) $r.Out
                     $r = AP crashdumps off ApVerifyNoSuch
                     Check 'crashdumps off: what was turned on is gone, and nothing else' ($r.Code -eq 0 -and $r.Out -match 'reverted: automatic crash dumps \(ApVerifyNoSuch\.exe\)' -and -not (Test-Path "$dumpsKey\ApVerifyNoSuch.exe") -and (Test-Path $dumpsKey) -eq $dumpsBefore) $r.Out
                 } else { Check 'crashdumps on: refused only without administrator rights' ($r.Code -eq 2 -and $r.Out -match 'needs agentprobe elevated') "$($r.Code) $($r.Out)" }
@@ -3371,9 +3396,11 @@ while ($true) { [ApVerify.Ods]::OutputDebugStringW("apverify-ods other=$other");
                 "param([int]`$Code = 0)`r`nbegin { `$t = '}' }`r`nprocess { `"in process `$t`" } # end {`r`nend { 'in end'; cmd /c exit `$Code }" | Set-Content $blocks -Encoding UTF8
                 $r = AP -t verify exec -f $blocks; $r2 = AP -t verify exec -f $blocks -Code 5
                 Check 'exec -f: a script with begin, process and end blocks runs, and its exit code is its last step''s' ($r.Code -eq 0 -and $r.Out -match '(?m)^in process \}$' -and $r.Out -match '(?m)^in end$' -and $r2.Code -eq 5) "$($r.Code) $($r.Out)`n$($r2.Code) $($r2.Out)"
+                $scripts = "@(Get-ChildItem -Filter script-*.*).Name -join ' '" # a job started earlier with `start -f` has its own there while it runs
+                $had = (AP -t verify exec $scripts).Out.Trim() -split ' '
                 $r = AP -t verify exec --shell bash -f $blocks
-                $left = (AP -t verify exec '@(Get-ChildItem -Filter script-*.*).Count').Out.Trim()
-                Check 'exec -f with a shell that does not exist: refused, and no script file is left in the workspace' ($r.Code -eq 2 -and $r.Out -match "Unknown shell 'bash'" -and $left -eq '0') "$($r.Code) $($r.Out) / $left"
+                $left = @((AP -t verify exec $scripts).Out.Trim() -split ' ' | Where-Object { $_ -and $_ -notin $had })
+                Check 'exec -f with a shell that does not exist: refused, and no script file is left in the workspace' ($r.Code -eq 2 -and $r.Out -match "Unknown shell 'bash'" -and $left.Count -eq 0) "$($r.Code) $($r.Out) / $($left -join ' ')"
 
                 # Options that did nothing are refused, and nothing is run.
                 $jobsBefore = (AP -t verify jobs).Out -split "`n" | Where-Object { $_ -match '^\s*\d+\s' } | Measure-Object | ForEach-Object Count

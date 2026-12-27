@@ -79,7 +79,7 @@ internal static partial class FpsTools
         var part = on < (long)area.Width * area.Height * 0.98 ? " (only its part on that display)" : "";
         var local = new RECT { Left = Math.Max(0, area.Left - d.Rect.Left), Top = Math.Max(0, area.Top - d.Rect.Top), Right = Math.Min(d.Rect.Width, area.Right - d.Rect.Left), Bottom = Math.Min(d.Rect.Height, area.Bottom - d.Rect.Top) };
         var hz = DisplayInfo.ActivePaths(out _).FirstOrDefault(p => p.GdiName.Equals(d.Name, StringComparison.OrdinalIgnoreCase))?.RefreshHz ?? 0;
-        var frames = DisplayInfo.Watch(d.Name, local, length, ctx.Ct, out var problem);
+        var frames = DisplayInfo.Watch(d.Name, d.Rect, local, length, ctx.Ct, out var problem);
         ctx.Ct.ThrowIfCancellationRequested();
         if (frames == null) return ctx.Fail($"fps: the pictures of display {d.Number} cannot be watched: {problem}");
         var place = $"{what} on display {d.Number}{(hz > 0 ? $" ({hz:0.#} Hz)" : "")}{part}";

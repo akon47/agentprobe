@@ -139,7 +139,12 @@ internal static partial class ControlTools
         }
 
         ProcessControls.Held? entry = null;
-        Action undo = () => entry!.Stream.Dispose();
+        Action undo = () =>
+        {
+            entry!.Timer?.Cancel();
+            entry.Stream.Dispose();
+            lock (controls.Gate) controls.HeldFiles.Remove(path); // the session can go on after this (a reboot that did not happen)
+        };
         entry = new ProcessControls.Held { Path = path, Stream = stream, Undo = undo, OthersMayRead = a.Flag("allow-read") };
         lock (controls.Gate) controls.HeldFiles[path] = entry;
         ctx.Runtime.AddUndo($"lock on {path}", undo);

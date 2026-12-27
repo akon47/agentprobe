@@ -112,7 +112,7 @@ internal static unsafe partial class DeviceTools
             }, null, wait, Timeout.InfiniteTimeSpan);
         }
 
-        var below = Below(d, all).Count;
+        var below = Under(d, all).Count;
         ctx.Out.WriteLine($"off: {d.Name} ({d.Class}){(below > 0 ? $" and the {below} device{(below == 1 ? "" : "s")} below it" : "")}. " +
                           (entry.Until is { } until ? $"On again by itself at {Format.Time(until)}." : "`devices on` with the same name switches it on, and so does the end of the session."));
         return 0;
@@ -171,7 +171,7 @@ internal static unsafe partial class DeviceTools
         if ((d.Status & 0x2000) == 0) return $"Windows says that \"{d.Name}\" cannot be disabled (it needs it to run)."; // DN_DISABLEABLE
         // Windows itself would let go of an interrupt controller or a disk's volume.
         if (d.Class.ToLowerInvariant() is "system" or "computer" or "processor" or "firmware") return $"\"{d.Name}\" is a part of the PC itself (class {d.Class}), not a device somebody could unplug.";
-        var tree = Below(d, all).Append(d).ToList();
+        var tree = Under(d, all).Append(d).ToList();
         var disk = tree.FirstOrDefault(x => x.Class.ToLowerInvariant() is "diskdrive" or "volume" && !FromUsb(x, all));
         if (disk != null) return $"\"{disk.Name}\" ({disk.Class}) belongs to a built-in disk: files could be lost.";
 
@@ -190,9 +190,30 @@ internal static unsafe partial class DeviceTools
             }
         }
 
-        var input = tree.FirstOrDefault(x => x.Class is "Keyboard" or "Mouse" or "HIDClass" or "Display");
+        // (Of what is below it, only real input devices: a headset with volume buttons has a HIDClass device too.)
+        var input = tree.FirstOrDefault(x => x.Class is "Keyboard" or "Mouse" or "Display" || (x == d && x.Class is "HIDClass"));
         if (input != null && (time == null || time > TimeSpan.FromMinutes(1))) return $"the person at the PC may need \"{input.Name}\" ({input.Class}): give a time of at most a minute (--for 10s).";
         return null;
+    }
+
+    /// <summary>Everything that goes away with a device: what is below it, down to the last level, whatever bus it is on.</summary>
+    private static List<Device> Under(Device d, List<Device> all)
+    {
+        var children = all.Where(x => x.Present && x.Parent.Length > 0).ToLookup(x => x.Parent, StringComparer.OrdinalIgnoreCase);
+        var found = new List<Device>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { d.Id };
+        var next = new Queue<string>([d.Id]);
+        while (next.TryDequeue(out var id))
+        {
+            foreach (var child in children[id])
+            {
+                if (!seen.Add(child.Id)) continue;
+                found.Add(child);
+                next.Enqueue(child.Id);
+            }
+        }
+
+        return found;
     }
 
     private static bool FromUsb(Device d, List<Device> all)

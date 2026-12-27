@@ -107,9 +107,9 @@ internal static unsafe partial class ClipTools
         {
             state.Undo = () =>
             {
-                state.Undo = null; // the session can go on after this (a reboot that did not happen): the next change is taken back again
                 Restore(state);
                 state.Ours = null;
+                state.Undo = null; // the session can go on after this (a reboot that did not happen): the next change is taken back again
             };
             ctx.Runtime.AddUndo("clipboard text (unless something else was copied since)", state.Undo);
         }

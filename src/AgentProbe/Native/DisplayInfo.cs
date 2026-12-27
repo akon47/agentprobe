@@ -123,7 +123,8 @@ internal static unsafe partial class DisplayInfo
                 if (DisplayConfigGetDeviceInfo(color) == 0)
                 {
                     var value = *(uint*)(color + 20);
-                    hdr = (value & 2) != 0 ? "HDR on" : (value & 1) != 0 ? "HDR off (the display can do it)" : "no HDR";
+                    // "Advanced color" is also on for Windows' automatic color management of an SDR picture (4: wide color enforced).
+                    hdr = (value & 6) == 6 ? "HDR off (automatic color management is on)" : (value & 2) != 0 ? "HDR on" : (value & 1) != 0 ? "HDR off (the display can do it)" : "no HDR";
                 }
 
                 result.Add(new DisplayPath(gdi, name, fromEdid, PnpIdOf(device), device, tech, den == 0 ? 0 : (double)num / den, hdr, sourceAdapter, sourceId));
@@ -299,7 +300,7 @@ internal static unsafe partial class DisplayInfo
     /// Waits for the pictures Windows composes for a display and keeps those that changed something inside an area (in
     /// the display's own coordinates). Null with a reason when the display cannot be watched.
     /// </summary>
-    public static List<Frame>? Watch(string gdiName, RECT area, TimeSpan length, CancellationToken ct, out string problem)
+    public static List<Frame>? Watch(string gdiName, RECT screen, RECT area, TimeSpan length, CancellationToken ct, out string problem)
     {
         var dup = OpenDuplication(gdiName, out problem);
         if (dup == 0) return null;
@@ -309,6 +310,20 @@ internal static unsafe partial class DisplayInfo
             var info = stackalloc byte[64];
             var rects = new RECT[256];
             var moves = new byte[256 * 24]; // DXGI_OUTDUPL_MOVE_RECT: the point it came from, the rectangle it went to
+
+            // On a display that is turned (portrait), the rectangles are those of the picture before it is turned.
+            var about = stackalloc byte[64]; // DXGI_OUTDUPL_DESC: the mode (28 bytes), the rotation
+            new Span<byte>(about, 64).Clear();
+            ((delegate* unmanaged[Stdcall]<nint, byte*, void>)Slot(dup, 7))(dup, about); // GetDesc
+            var rotation = *(int*)(about + 28); // DXGI_MODE_ROTATION: 2 = 90, 3 = 180, 4 = 270 degrees
+            var (width, height) = (screen.Width, screen.Height);
+            RECT Turned(RECT r) => rotation switch
+            {
+                2 => new RECT { Left = width - r.Bottom, Top = r.Left, Right = width - r.Top, Bottom = r.Right },
+                3 => new RECT { Left = width - r.Right, Top = height - r.Bottom, Right = width - r.Left, Bottom = height - r.Top },
+                4 => new RECT { Left = r.Top, Top = height - r.Right, Right = r.Bottom, Bottom = height - r.Left },
+                _ => r,
+            };
             var size = Math.Max(1.0, (double)(area.Right - area.Left) * (area.Bottom - area.Top));
             var start = Stopwatch.GetTimestamp();
             var first = true;
@@ -327,13 +342,18 @@ internal static unsafe partial class DisplayInfo
                 if (presented != 0 && !first) // 0: only the mouse pointer moved. The first picture is the whole screen as it was.
                 {
                     double changed = 0;
-                    void Add(RECT r)
+                    void Add(RECT raw)
                     {
+                        var r = Turned(raw);
                         var w = Math.Min(r.Right, area.Right) - Math.Max(r.Left, area.Left);
                         var h = Math.Min(r.Bottom, area.Bottom) - Math.Max(r.Top, area.Top);
                         if (w > 0 && h > 0) changed += (double)w * h;
                     }
 
+                    // More changes than there is room for: the calls below would fail, and the picture would not count.
+                    var needed = *(int*)(info + 40); // TotalMetadataBufferSize, both lists together
+                    if (needed > rects.Length * sizeof(RECT)) rects = new RECT[(needed / sizeof(RECT)) + 1];
+                    if (needed > moves.Length) moves = new byte[needed];
                     uint bytes;
                     fixed (RECT* r = rects)
                         if (((delegate* unmanaged[Stdcall]<nint, uint, RECT*, uint*, int>)Slot(dup, 9))(dup, (uint)(rects.Length * sizeof(RECT)), r, &bytes) >= 0)

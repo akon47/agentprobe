@@ -76,6 +76,8 @@ internal sealed partial class ShareHost
     public static async Task<int> RunAsync(string[] argv)
     {
         var args = ArgParser.Parse(argv, Switches);
+        if (OptionWithoutValue(argv)?.TrimStart('-') is not { } bare || !bare.Equals("lang", StringComparison.OrdinalIgnoreCase))
+            if (args.Get("lang") is { } lang) Lang.Set(lang); // a refusal is in the language asked for too
         if (Refused(argv) is { } refused)
         {
             Console.OutputEncoding = Encoding.UTF8; // read through a pipe, Korean in the console's code page is not text
@@ -83,7 +85,6 @@ internal sealed partial class ShareHost
             return 2;
         }
 
-        if (args.Get("lang") is { } lang) Lang.Set(lang);
         if (args.Flag("dry-run")) return await new ShareHost(args).DryRunAsync();
 
         // Started by an instance that has just replaced the exe and is about to leave: let it go first.

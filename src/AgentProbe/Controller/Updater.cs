@@ -109,6 +109,21 @@ internal static partial class Updater
         return l != c ? l > c : cPre && !lPre; // the final 1.2.3 comes after 1.2.3-beta
     }
 
+    /// <summary>A read of a download that gives up when nothing has come for a minute: the client's own limit ends with the answer's headers.</summary>
+    internal static async Task<int> ReadAsync(Stream source, Memory<byte> buffer, CancellationToken ct)
+    {
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        limit.CancelAfter(TimeSpan.FromMinutes(1));
+        try
+        {
+            return await source.ReadAsync(buffer, limit.Token);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            throw new HttpRequestException("the download stopped: nothing has come for a minute");
+        }
+    }
+
     /// <summary>
     /// Checks the release's signature, downloads its exe next to <paramref name="exePath"/>, checks that it is the file
     /// that was signed, and starts it once to see that it runs. Returns the path of the checked file; nothing has been replaced yet.
@@ -136,7 +151,7 @@ internal static partial class Updater
                 var buffer = new byte[1 << 16];
                 long total = 0;
                 int n;
-                while ((n = await source.ReadAsync(buffer, ct)) > 0)
+                while ((n = await ReadAsync(source, buffer, ct)) > 0)
                 {
                     if ((total += n) > expected.Size) throw new InvalidDataException($"the exe does not match the release's signed description (more than its {expected.Size} bytes)");
                     await target.WriteAsync(buffer.AsMemory(0, n), ct);

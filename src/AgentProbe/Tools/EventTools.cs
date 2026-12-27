@@ -753,12 +753,14 @@ internal static partial class EventTools
     /// <param name="Pid">The process id the event recorded (a .NET Runtime event records none).</param>
     private sealed record CrashEvent(EventRecord Event, string Line, bool Hang, int? Pid, string App);
 
+    private const int MostCrashes = 20; // read for `crashes --why`
+
     /// <summary>Crash and hang events of the Application log, newest first; of one program when <paramref name="app"/> is given.</summary>
     private static List<CrashEvent> CrashEvents(TimeSpan since, string? app, out string? problem)
     {
         var bare = app == null ? null : app.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? app[..^4] : app;
         var list = new List<CrashEvent>();
-        foreach (var (e, line) in CrashRecords(since, 20, bare, out _, out problem))
+        foreach (var (e, line) in CrashRecords(since, MostCrashes, bare, out _, out problem))
         {
             var hang = e.Provider == "Application Hang";
             int? pid = e.Provider != ".NET Runtime" && int.TryParse(Pid(e.Field("ProcessId", hang ? 2 : 8)), NumberStyles.None, CultureInfo.InvariantCulture, out var p) ? p : null;
@@ -790,7 +792,7 @@ internal static partial class EventTools
             var n = newer[0];
             lines.Add($"! this dump is not of the newest {(n.Hang ? "hang" : "crash")}, {Format.Time(n.Event.TimeUtc)} {n.Line}, which left no dump. " +
                       $"The dump was written {Format.Time(dumpUtc)}{(dumpPid != null ? $" by pid {dumpPid}" : "")}, {Format.Duration(n.Event.TimeUtc - dumpUtc)} earlier: what it says is about that earlier failure" +
-                      (newer.Count > 1 ? $" ({newer.Count} crashes and hangs came after it: `crashes`)" : ""));
+                      (newer.Count > 1 ? $" ({(events.Count >= MostCrashes ? "at least " : "")}{newer.Count} crashes and hangs came after it: `crashes`)" : ""));
             lines.AddRange(AfterEvent(n));
             lines.Add("the dump:");
         }
@@ -882,11 +884,11 @@ internal static partial class EventTools
         {
             // --why MyApp and --why (then a name) both work: the name is whatever follows.
             var app = a.Get("why") ?? (a.Positionals.Count > 0 ? a.Positionals[0] : null);
-            var folders = new[] { Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "CrashDumps"), TraceTools.DumpFolder() }
-                .Where(f => !string.IsNullOrEmpty(f) && Directory.Exists(f)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
-            var newest = folders.SelectMany(f => new DirectoryInfo(f!).GetFiles("*.dmp"))
-                .Where(f => app == null || f.Name.Contains(app.Replace(".exe", "", StringComparison.OrdinalIgnoreCase), StringComparison.OrdinalIgnoreCase))
-                .OrderByDescending(f => f.LastWriteTimeUtc).FirstOrDefault();
+            var folders = TraceTools.DumpFolders().Where(Directory.Exists).ToList();
+            var closed = new List<string>();
+            var newest = TraceTools.Dumps(folders, closed)
+                .FirstOrDefault(f => app == null || f.Name.Contains(app.Replace(".exe", "", StringComparison.OrdinalIgnoreCase), StringComparison.OrdinalIgnoreCase));
+            foreach (var f in closed) ctx.Out.WriteLine($"! {f} could not be read: a dump there is not looked at");
             // What the event log knows decides whether this dump is about the failure that matters: the newest
             // crash or hang may have left no dump at all, and an older dump would then be read as its cause.
             var events = CrashEvents(TimeSpan.FromDays(30), app, out var unread);

@@ -159,7 +159,13 @@ internal static unsafe partial class EventLog
     }
 
     /// <summary>Is there an event provider (publisher) of this name on this PC?</summary>
-    public static bool PublisherExists(string name) => Publisher(name, 0) != 0;
+    public static bool PublisherExists(string name)
+    {
+        // A "no" is not kept: the program may have been installed since.
+        lock (Publishers)
+            if (Publishers.GetValueOrDefault(name + "|0") == 0) Publishers.Remove(name + "|0");
+        return Publisher(name, 0) != 0;
+    }
 
     /// <summary>The names of every event provider registered on this PC.</summary>
     public static List<string> PublisherNames()

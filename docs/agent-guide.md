@@ -526,7 +526,7 @@ agentprobe triage MyApp                   # not running: where it is installed, 
 agentprobe start --lnk 'C:\Users\Public\Desktop\My App.lnk'   # as the person starts it: exit code, named
 agentprobe deps 'C:\App\MyApp.exe'        # missing DLL / x86-x64 mismatch / missing .NET runtime / what the .NET host needs
 agentprobe deps 'C:\App\MyApp.exe' --run  # .NET app that just vanishes: what its host decided, and its exit code
-agentprobe crashdumps on MyApp.exe        # (elevated target) capture a dump at the moment of the crash
+agentprobe crashdumps on MyApp.exe        # (elevated target) capture a dump at the moment of the crash; `crashdumps` lists them
 agentprobe exec 'C:\App\MyApp.exe'; agentprobe crashes MyApp
 agentprobe crashes --why MyApp            # the newest dump, read on the target: exception, thread, stack, .NET exception
 agentprobe pull 'C:\Users\...\CrashDumps\MyApp.exe.1234.dmp' .\dumps\

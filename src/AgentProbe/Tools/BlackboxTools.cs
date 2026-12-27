@@ -348,10 +348,12 @@ internal static class BlackboxTools
                 var interval = a.GetDuration("interval") ?? TimeSpan.FromSeconds(2);
                 if (keep < TimeSpan.FromMinutes(1) || keep > TimeSpan.FromHours(2)) return Task.FromResult(ctx.Fail("blackbox on: --keep is from 1m to 2h."));
                 if (interval < TimeSpan.FromMilliseconds(500) || interval > TimeSpan.FromMinutes(1)) return Task.FromResult(ctx.Fail("blackbox on: --interval is from 500ms to 1m."));
+                var anew = box != null;
                 box?.Dispose();
                 ctx.Runtime.Blackbox = box = new Blackbox(ctx.Runtime, a.Positionals.Skip(1).ToList(), keep, interval);
                 ctx.Runtime.Audit.Write($"blackbox on: the last {Format.Duration(keep)} are kept in memory");
                 ctx.Out.WriteLine($"on: the last {Format.Duration(keep)} are kept, a look every {Format.Duration(interval)}{(box.Names.Count > 0 ? $", {string.Join(", ", box.Names)} in detail" : "")}. A crash or a hang keeps the stretch before it by itself.");
+                if (anew) ctx.Out.WriteLine("[it was on already and starts anew: what it had kept until now is gone]");
                 return Task.FromResult(0);
             }
 

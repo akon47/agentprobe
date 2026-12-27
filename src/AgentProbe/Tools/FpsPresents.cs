@@ -21,7 +21,7 @@ internal static partial class FpsTools
         var names = before.Concat(ProcessSnapshot.Take()).GroupBy(p => p.Pid).ToDictionary(g => g.Key, g => g.Last().Name);
         var wanted = all ? null : ProcessTools.Find(before.Concat(ProcessSnapshot.Take()).DistinctBy(p => (p.Pid, p.CreateTime)).ToList(), who).Select(p => p.Pid).ToHashSet();
         var chains = presents.Where(p => wanted == null || wanted.Contains(p.Pid)).GroupBy(p => (p.Pid, p.Chain, p.D3D9)).OrderByDescending(g => g.Count()).ToList();
-        var lostNote = lost > 0 ? $"[Windows dropped {lost} events: pictures are missing here, and gaps may be longer than they were]" : null;
+        var lostNote = lost != null ? $"[Windows dropped {lost}: pictures are missing here, and gaps may be longer than they were]" : null;
         if (chains.Count == 0)
         {
             ctx.Out.WriteLine($"{(all ? "no program" : who)} handed over no picture through DXGI or Direct3D 9 in {Format.Duration(length)}{(all ? "" : $" ({presents.Count} from other programs)")}. It drew nothing new, or it draws with GDI, OpenGL or Vulkan, which are not seen here: `fps --window` counts what reaches the screen.");

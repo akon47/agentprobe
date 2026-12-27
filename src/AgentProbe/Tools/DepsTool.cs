@@ -265,6 +265,8 @@ internal static partial class DepsTool
 
         // A framework-dependent .NET app starts through a small native host (MyApp.exe) next to MyApp.runtimeconfig.json.
         if (root.Managed || File.Exists(Path.ChangeExtension(path, ".runtimeconfig.json"))) CheckDotnet(path, root, problems, o);
+        else if (HostIsBoundTo(path, Path.GetFileNameWithoutExtension(path) + ".dll") && IsLooseAppHost(path))
+            problems.Add($"NO CONFIG   {Path.GetFileNameWithoutExtension(path)}.runtimeconfig.json is not next to the exe: it is only the .NET host for {Path.GetFileNameWithoutExtension(path)}.dll and does not start without it (copied without the rest of its folder?)");
 
         // Loader search order for this image's bitness. This tool is a 64-bit process, so System32 is the real one.
         var windir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
@@ -634,6 +636,28 @@ internal static partial class DepsTool
             "major" or "latestmajor" => $"{name} {version} or any newer version (rollForward {(roll == "major" ? "Major" : "LatestMajor")})",
             _ => $"{name} {parts[0]}.x >= {version}",
         };
+    }
+
+    /// <summary>
+    /// A .NET app host whose app is not packed into it. Every host has the same 32-byte mark in it, and right before
+    /// that where the packed files begin: 0 in one that has none.
+    /// </summary>
+    private static bool IsLooseAppHost(string exe)
+    {
+        try
+        {
+            var bytes = File.ReadAllBytes(exe);
+            var at = bytes.AsSpan().IndexOf((ReadOnlySpan<byte>)
+            [
+                0x8B, 0x12, 0x02, 0xB9, 0x6A, 0x61, 0x20, 0x38, 0x72, 0x7B, 0x93, 0x02, 0x14, 0xD7, 0xA0, 0x32,
+                0x13, 0xF5, 0xB9, 0xE6, 0xEF, 0xAE, 0x33, 0x18, 0xEE, 0x3B, 0x2D, 0xCE, 0x24, 0xB3, 0x6A, 0xAE,
+            ]);
+            return at >= 8 && BitConverter.ToInt64(bytes, at - 8) == 0;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
     }
 
     /// <summary>True when the exe is a .NET app host that has <paramref name="dllName"/> written into it as the DLL to run.</summary>

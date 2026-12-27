@@ -12,6 +12,9 @@ namespace AgentProbe.Tools;
 /// <summary>The machine as a whole: what it is, how loaded it is, and a first-look health summary.</summary>
 internal static partial class SystemTools
 {
+    /// <summary>Less than 5% or 2 GB free, whichever is more; on a small volume less than a fifth, or an empty one would be "almost full".</summary>
+    private static bool AlmostFull(DriveInfo d) => d.AvailableFreeSpace < Math.Max(Math.Min(2L << 30, d.TotalSize / 5), d.TotalSize / 20);
+
     public static IEnumerable<Tool> Tools =>
     [
         new("triage", "System", "START HERE: one-screen health summary (load, hung windows, recent crashes and errors, low disk)",
@@ -305,7 +308,7 @@ internal static partial class SystemTools
             try
             {
                 if (!d.IsReady) continue;
-                var low = d.DriveType == DriveType.Fixed && d.AvailableFreeSpace < Math.Max(2L << 30, d.TotalSize / 20) ? "  ! low" : "";
+                var low = d.DriveType == DriveType.Fixed && AlmostFull(d) ? "  ! low" : "";
                 o.WriteLine($"disk     {d.Name} {Format.Bytes(d.AvailableFreeSpace)} free of {Format.Bytes(d.TotalSize)} {d.DriveFormat} {d.DriveType.ToString().ToLowerInvariant()}{low}");
             }
             catch (IOException)
@@ -620,7 +623,7 @@ internal static partial class SystemTools
         {
             try
             {
-                if (d.IsReady && d.DriveType == DriveType.Fixed && d.AvailableFreeSpace < Math.Max(2L << 30, d.TotalSize / 20))
+                if (d.IsReady && d.DriveType == DriveType.Fixed && AlmostFull(d))
                 {
                     o.WriteLine($"disk     {d.Name} only {Format.Bytes(d.AvailableFreeSpace)} free of {Format.Bytes(d.TotalSize)}");
                     findings.Add($"drive {d.Name} is almost full");
@@ -727,7 +730,7 @@ internal static partial class SystemTools
                 var h = ProcessDetails.Open(p.Pid);
                 var gui = h != 0 ? ProcessDetails.GuiObjects(h) : (0u, 0u);
                 if (h != 0) Win32.CloseHandle(h);
-                o.WriteLine($"process  {p.Name}({p.Pid}) up {(p.StartTimeUtc is { } s ? Format.Duration(DateTime.UtcNow - s) : "?")}  private {Format.Bytes(p.PrivateBytes)} (peak {Format.Bytes(p.PeakPrivateBytes)})  handles {p.Handles}  gdi {gui.Item1}  user {gui.Item2}  threads {p.Threads}");
+                o.WriteLine($"process  {p.Name}({p.Pid}) up {(p.StartTimeUtc is { } s ? Format.Duration(DateTime.UtcNow - s) : "?")}  private {Format.Bytes(p.PrivateBytes)} (peak {Format.Bytes(p.PeakPrivateBytes)})  handles {p.Handles}  gdi {(h != 0 ? gui.Item1 : "?")}  user {(h != 0 ? gui.Item2 : "?")}  threads {p.Threads}");
             }
 
             if (matches.Count > 5) o.WriteLine($"process  +{matches.Count - 5} more that match '{args[0]}', with less memory: `ps {args[0]}`");

@@ -96,7 +96,7 @@ internal static class ClientSide
                 else failed++;
             }
 
-            rows.Append($"<tr class=\"{css}\"><td class=\"n\">{r[1]}</td><td>{Local(r[2]):HH:mm:ss}</td><td class=\"n\">{H(took)}</td><td class=\"s\">{H(state)}</td><td><details><summary><code>{H(command.Length > 240 ? command[..240] + "…" : command)}</code></summary>" +
+            rows.Append($"<tr class=\"{css}\"><td class=\"n\">{H(r[1])}</td><td>{Local(r[2]):HH:mm:ss}</td><td class=\"n\">{H(took)}</td><td class=\"s\">{H(state)}</td><td><details><summary><code>{H(command.Length > 240 ? command[..240] + "…" : command)}</code></summary>" +
                         (command.Length > 240 ? $"<pre>{H(command)}</pre>" : "") +
                         $"<pre>{(output.Length > 0 ? H(output) : H(Lang.T("(no output)", "(출력 없음)")))}</pre>" +
                         (r[9] == "1" ? $"<p class=\"note\">{H(Lang.T($"The output was {r[8]} characters; its beginning and end are shown.", $"출력은 {r[8]}자였고, 앞부분과 끝부분만 실었습니다."))}</p>" : "") +
@@ -258,7 +258,7 @@ internal static class ClientSide
         }
 
         // "   module+0x1A2B" at the start of a frame line: the form the target used for the app's own modules.
-        var frame = new System.Text.RegularExpressions.Regex(@"^(\s+)([^\s!+\[]+)\+0x([0-9A-F]+)\s*$");
+        var frame = new System.Text.RegularExpressions.Regex(@"^(\s+)([^\s!\[][^!\[]*)\+0x([0-9A-F]+)\s*$"); // (a module's name may have a space or a + in it)
         for (var i = 0; i < lines.Count; i++)
         {
             var hit = frame.Match(lines[i].TrimEnd('\r'));
