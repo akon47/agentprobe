@@ -448,12 +448,13 @@ agentprobe crashdumps --no-autoreboot       # (elevated target) a bugcheck stays
   dump although dumps are set up and could be written" points to a hard reset or a power loss, not to proof of one.
   `crashdumps --no-autoreboot` settles it: after it, a reset that leaves no blue screen on the display was not a
   bugcheck. Windows may read that setting only when it starts; it is put back when the session ends, or, if the
-  PC resets first, when agentprobe next starts there.
+  PC resets first, when agentprobe next starts there. `crashdumps on MyApp.exe --no-autoreboot` does both.
 - `boots` knows only what the System log still holds (it says how far back that is). The SMBIOS wake-up type in
   `sys` and `boots` ("power switch", "AC power restored") is the firmware's value for the current start only, and
   some boards report the same value every time.
 - `events --around TIME[,TIME...]` takes the times `boots` prints (11-24 06:35:22) and answers which (log, provider,
-  id) came up in how many of the windows, the last events of each, and which windows had no event at all.
+  id) came up in how many of the windows, the last events of each, and which windows had no event at all. It takes
+  `--grep`, `--long` and `--data` too.
   `--provider` accepts a classic source name (BugCheck) and says when a name is not registered on the PC.
 - `drivers` lists drivers that run as a service of their own; one loaded only as a dependency of another is not
   listed. MODIFIED is the file's date, INF DATE the driver date Device Manager shows. `devices` without options
@@ -582,6 +583,8 @@ a matter of routine, so a line there is not a bug by itself; look for the one th
 With `--stacks` the report gives the top frames of the first throw of each: the stack is recorded by Windows and by
 the .NET runtime when the exception is thrown, and named when you ask for the report, by reading the live process
 (paused for the time the answer gives). A process that has ended by then can no longer have its frames named.
+When the first line of the report says INCOMPLETE, events were dropped and failures may be missing: trace one process
+or fewer kinds. A new `trace start` ends the running trace.
 Trace events come about a second after they happen, and a .NET runtime takes the trace a moment after `trace start`:
 for the processes named in `trace start`, the report says when the first exception of each was thrown. An exception
 you caused before that time may not have been seen: cause it again. An async method throws an exception again at

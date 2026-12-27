@@ -356,7 +356,7 @@ internal sealed partial class ShareHost
         {
             var who = (Environment.IsPrivilegedProcess ? "administrator" : "standard user rights") + ReadOnlyNote;
             Console.WriteLine($"agentprobe {AppInfo.Version}  -  sharing this PC: {name}, user {Environment.UserName} ({who})");
-            Console.WriteLine($"  Everything the remote side does is listed below and saved to {log}");
+            Console.WriteLine($"  What the remote side changes, reads from files or sees of the screen is listed below and saved to {log}");
             Console.WriteLine("  Close this window to stop. Nothing is installed.");
             Console.WriteLine("  To pause only, press the space bar in this window: remote commands are refused until you press Enter.");
         }

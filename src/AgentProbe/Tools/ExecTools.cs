@@ -1817,8 +1817,7 @@ internal static class TextFilter
             }
             catch (ArgumentException ex)
             {
-                err.WriteLine("bad --grep pattern: " + ex.Message);
-                return "";
+                throw new UsageException("bad --grep pattern: " + ex.Message);
             }
         }
 

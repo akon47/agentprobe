@@ -36,6 +36,8 @@ internal static class Compare
             Console.Error.WriteLine($"compare: '{several}' names several PCs; each side is one PC. Nothing was compared. (`agentprobe list` has the names.)");
             return 2;
         }
+
+        var pattern = EventTools.Pattern(a); // one that cannot be read is refused before two PCs are looked at
         var snapArgs = new List<string>();
         if (a.Get("dir") is { } dir) snapArgs.AddRange(["--dir", dir]);
         if (a.Get("reg") is { } reg) snapArgs.AddRange(["--reg", reg]);
@@ -44,11 +46,7 @@ internal static class Compare
         if (results.Any(r => r == null)) return 3;
 
         var lines = SystemTools.Diff(results[0]!, results[1]!, nameA, nameB);
-        if (a.Get("grep") is { } grep)
-        {
-            var re = new System.Text.RegularExpressions.Regex(grep, System.Text.RegularExpressions.RegexOptions.IgnoreCase);
-            lines = lines.Where(l => re.IsMatch(l)).ToList();
-        }
+        if (pattern != null) lines = lines.Where(l => pattern.IsMatch(l)).ToList();
 
         // Group by the section before the first '/', biggest sections last so the important small ones are read first.
         Console.WriteLine($"{lines.Count} differences between {nameA} ({results[0]!.Count} facts) and {nameB} ({results[1]!.Count} facts)   ~ differs   - only {nameA}   + only {nameB}");
