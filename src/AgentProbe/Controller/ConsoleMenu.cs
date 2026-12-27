@@ -62,7 +62,9 @@ internal static partial class ConsoleMenu
         private char KeyOf(int i) => options[i].Key != '\0' ? options[i].Key : i < 9 ? (char)('1' + i) : '\0';
 
         /// <summary>An option below the window's edge cannot be read, so it cannot be picked either.</summary>
-        private bool Shown(int i) => _firstRow + i < _height;
+        private bool Shown(int i) => _firstRow + i < (AllFit ? _height : _height - 1); // the last row says that there is more
+
+        private bool AllFit => _firstRow + options.Count <= _height;
 
         // Nobody answers a question in the instant it appears: what arrives then was typed or clicked for something else.
         private readonly long _armedAt = Environment.TickCount64 + 400;
@@ -117,7 +119,7 @@ internal static partial class ConsoleMenu
                 Line("   " + button + (o.Detail.Length > 0 && left > 4 ? "  \u001b[90m" + (Home.Cells(o.Detail) > left ? Home.Clip(o.Detail, left - 3) + "..." : o.Detail) : ""));
             }
 
-            if (!Shown(options.Count - 1) && _height > 0)
+            if (!AllFit && _height > 0)
                 sb.Append("\u001b[").Append(_height).Append(";1H\u001b[0m\u001b[33m ").Append(Home.Clip(Lang.T("More below: make this window taller.", "아래에 더 있습니다: 창을 세로로 키워 주세요."), room)).Append("\u001b[0m\u001b[K");
             Line("");
             Line(" \u001b[90m" + Home.Clip(Lang.T($"Click one, or press its number   |   Esc: {escape}", $"클릭하거나 숫자 키를 누르세요   |   Esc: {escape}"), room));

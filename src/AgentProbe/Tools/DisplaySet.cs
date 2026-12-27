@@ -114,10 +114,14 @@ internal static partial class DisplayTools
             Timer? mine = null;
             mine = change.Timer = new Timer(_ =>
             {
+                string? left;
                 lock (OneAtATime)
+                {
                     if (change.Timer != mine) return; // a later `display set` came first: its time counts
+                    left = Back(change, runtime);
+                }
+
                 // Nobody reads an answer here: the activity log is the only place that can say it did not work.
-                var left = Back(change, runtime);
                 runtime.Audit.Write(left == null ? $"display {d.Number}: back as it was" : $"display {d.Number}: {left}");
             }, null, wait, Timeout.InfiniteTimeSpan);
         }

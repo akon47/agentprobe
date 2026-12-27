@@ -1546,8 +1546,8 @@ internal static partial class Setup
         if (code != 0 && remove)
         {
             Console.Error.WriteLine(Util.Lang.P(
-                "The firewall rule is still there (administrator rights were declined, or Windows did not delete it): the port stays open. Run `agentprobe setup --remove` again to remove it.",
-                "방화벽 규칙이 그대로 있습니다 (관리자 권한을 거절했거나 Windows가 지우지 않았습니다). 포트는 계속 열려 있습니다. 지우려면 `agentprobe setup --remove`를 다시 실행하세요."));
+                "The firewall rule was NOT removed (administrator rights were declined, or Windows did not delete it): if it was there, the port stays open. Run `agentprobe setup --remove` again to remove it.",
+                "방화벽 규칙을 지우지 못했습니다 (관리자 권한을 거절했거나 Windows가 지우지 않았습니다). 규칙이 있었다면 포트는 계속 열려 있습니다. 지우려면 `agentprobe setup --remove`를 다시 실행하세요."));
             return 1;
         }
 

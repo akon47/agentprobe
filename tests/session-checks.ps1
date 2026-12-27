@@ -306,6 +306,18 @@ while ($true) {
         if (-not $ended) { Stop-Process -Id $asking.Id -Force -ErrorAction SilentlyContinue }
         Check 'share that cannot ask for approval (no console, no --yes, no --trust) ends with exit 2' ($ended -and $asking.ExitCode -eq 2 -and $said.Result -match 'Cannot ask for approval') "ended: $ended, exit $(if ($ended) { $asking.ExitCode })`n$($said.Result)"
 
+        # --yes does not take the place of --trust: the developer PC that answers here has another key.
+        $env:AGENTPROBE_INSTANCE = 'verifymoreb'
+        $psi.Arguments = 'share 127.0.0.1 --lang en --yes --trust 0000-0000-0000-0001'
+        try { $asking = [System.Diagnostics.Process]::Start($psi) } finally { $env:AGENTPROBE_INSTANCE = 'verifymore' }
+        $read = ''; $saw = $null; $until = (Get-Date).AddSeconds(60)
+        while ((Get-Date) -lt $until -and $read -notmatch 'not the one given with --trust|connected to') {
+            if (-not $saw) { $saw = $asking.StandardOutput.ReadLineAsync() }
+            if ($saw.Wait(500)) { if ($null -eq $saw.Result) { break }; $read += $saw.Result + "`n"; $saw = $null }
+        }
+        Stop-Process -Id $asking.Id -Force -ErrorAction SilentlyContinue
+        Check 'share --yes --trust KEY: a developer PC with another key is not allowed' ($read -match 'not the one given with --trust' -and $read -notmatch 'connected to') $read
+
         # ------------------------------------------------------------------ another PC under a name that is taken; read-only
         $other = Start-MoreShare 'verifymoreb' @('--name', 'gpu-rig', '--read-only')
         Wait-Until { MoreLine 'read-only' } 40

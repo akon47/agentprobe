@@ -152,11 +152,14 @@ internal static partial class Program
     /// </summary>
     internal static void HoldWindow()
     {
-        if (Console.IsInputRedirected || Console.IsOutputRedirected || !OwnsConsole() || StartedHidden()) return;
+        if (Console.IsInputRedirected || Console.IsOutputRedirected || !OwnsConsole() || StartedHidden() || GetConsoleWindow() == 0) return;
         Console.WriteLine();
         Console.Write(Util.Lang.T("Press Enter to close.", "Enter를 누르면 닫힙니다."));
         Task.Run(Console.ReadLine).Wait(TimeSpan.FromMinutes(2));
     }
+
+    [LibraryImport("kernel32.dll")]
+    private static partial nint GetConsoleWindow(); // 0 for a console that was made without a window
 
     private static unsafe bool StartedHidden()
     {

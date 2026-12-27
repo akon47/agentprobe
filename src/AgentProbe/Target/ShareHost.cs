@@ -599,7 +599,7 @@ internal sealed partial class ShareHost
             }
         }
 
-        if (_autoYes && candidates.FirstOrDefault(c => c.Fingerprint == _firstAnswer) is { } first) return first;
+        if (_autoYes && _trustPrefix == null && candidates.FirstOrDefault(c => c.Fingerprint == _firstAnswer) is { } first) return first;
         await Task.Delay(1200, ct); // give other developer PCs a moment to answer too
         candidates = _seen.Values.Where(c => !_rejected.Contains(c.Fingerprint)).OrderBy(c => c.Name).ToList();
 

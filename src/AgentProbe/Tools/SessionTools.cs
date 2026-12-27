@@ -153,7 +153,7 @@ internal static class SessionTools
 
             string? line;
             var script = Array.IndexOf(r.Args, "--as-file");
-            if (r.Tool is "exec" or "start" && script >= 0)
+            if (r.Tool is "exec" or "start" && script >= 0 && !r.Args.Take(script).Any(x => x is "--exe" or "--lnk" or "--")) // else it is an argument of the program
             {
                 // exec -f, start -f: the script came from a file on the developer PC, whose path this PC never saw.
                 var rest = r.Args.Skip(script + 1).SkipWhile(x => x == "--script").Skip(1).SkipWhile(x => x == "--").Select(StepWord).ToList(); // --as-file --script <text> -- <its arguments>
