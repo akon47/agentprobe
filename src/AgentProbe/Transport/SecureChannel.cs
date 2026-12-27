@@ -57,16 +57,13 @@ internal sealed class SecureChannel : IAsyncDisposable
 
         var m2 = await ReadBlobAsync(stream, ct);
         var (peerStatic, peerEph, sigOffset) = ParseHello(m2);
+        using var peerKey = PeerKey(peerStatic, "developer PC"); // before it is compared with the key that was approved
         if (!acceptPeer(peerStatic)) throw new AuthenticationFailedException("The developer PC's key is not the one that was approved.");
 
         var m2Body = m2.AsSpan(0, sigOffset);
         var sig = ReadSigned(m2, sigOffset);
-        using (var peerKey = ECDsa.Create())
-        {
-            peerKey.ImportSubjectPublicKeyInfo(peerStatic, out _);
-            if (!peerKey.VerifyHash(Transcript(m1, m2Body, "responder"), sig, DSASignatureFormat.IeeeP1363FixedFieldConcatenation))
-                throw new AuthenticationFailedException("Bad signature from the developer PC.");
-        }
+        if (!peerKey.VerifyHash(Transcript(m1, m2Body, "responder"), sig, DSASignatureFormat.IeeeP1363FixedFieldConcatenation))
+            throw new AuthenticationFailedException("Bad signature from the developer PC.");
 
         var mySig = me.Key.SignHash(Transcript(m1, m2, "initiator"), DSASignatureFormat.IeeeP1363FixedFieldConcatenation);
         await WriteBlobAsync(stream, mySig, ct);
@@ -80,6 +77,7 @@ internal sealed class SecureChannel : IAsyncDisposable
     {
         var m1 = await ReadBlobAsync(stream, ct);
         var (peerStatic, peerEph, _) = ParseHello(m1, hasSignature: false);
+        using var peerKey = PeerKey(peerStatic, "target PC"); // before anything is signed for it
 
         using var eph = ECDiffieHellman.Create(ECCurve.NamedCurves.nistP256);
         var body = BuildHello(me.PublicKey, eph.ExportSubjectPublicKeyInfo());
@@ -91,12 +89,8 @@ internal sealed class SecureChannel : IAsyncDisposable
         await WriteBlobAsync(stream, m2, ct);
 
         var peerSig = await ReadBlobAsync(stream, ct);
-        using (var peerKey = ECDsa.Create())
-        {
-            peerKey.ImportSubjectPublicKeyInfo(peerStatic, out _);
-            if (!peerKey.VerifyHash(Transcript(m1, m2, "initiator"), peerSig, DSASignatureFormat.IeeeP1363FixedFieldConcatenation))
-                throw new AuthenticationFailedException("Bad signature from the target PC.");
-        }
+        if (!peerKey.VerifyHash(Transcript(m1, m2, "initiator"), peerSig, DSASignatureFormat.IeeeP1363FixedFieldConcatenation))
+            throw new AuthenticationFailedException("Bad signature from the target PC.");
 
         var (i2r, r2i) = DeriveKeys(eph, peerEph, m1, m2);
         return new SecureChannel(stream, r2i, i2r, peerStatic);
@@ -233,6 +227,19 @@ internal sealed class SecureChannel : IAsyncDisposable
         o += 2 + b + 32;
         if (!hasSignature && o != s.Length) throw new InvalidDataException("Malformed hello.");
         return (staticKey, ephKey, o);
+    }
+
+    /// <summary>The peer's long-term key, refused when it is anything but a plain P-256 key (see <see cref="Identity.ImportPublicKey"/>).</summary>
+    private static ECDsa PeerKey(byte[] publicKey, string whose)
+    {
+        try
+        {
+            return Identity.ImportPublicKey(publicKey);
+        }
+        catch (CryptographicException)
+        {
+            throw new AuthenticationFailedException($"The {whose}'s key is not a P-256 key in its standard form.");
+        }
     }
 
     private static byte[] ReadSigned(byte[] m, int offset)

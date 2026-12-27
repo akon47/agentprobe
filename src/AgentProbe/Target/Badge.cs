@@ -14,12 +14,21 @@ namespace AgentProbe.Target;
 /// </summary>
 internal static unsafe partial class Badge
 {
-    private const uint WmPaint = 0x000F, WmTimer = 0x0113, WmDestroy = 0x0002, WmAppShow = 0x8001, WmAppHide = 0x8002;
+    private const uint WmPaint = 0x000F, WmTimer = 0x0113, WmDestroy = 0x0002, WmClose = 0x0010, WmEndSession = 0x0016, WmAppShow = 0x8001, WmAppHide = 0x8002;
     private static readonly object Gate = new();
     private static nint _hwnd;
+    private static bool _threadRuns;     // under Gate
+    private static volatile bool _wanted; // a developer PC is connected: the banner has to be on the screen
     private static string _title = "";
     private static string _detail = "";
     private static int _scale = 100;
+
+    /// <summary>
+    /// Called when Windows ends the session of the person at this PC (logoff, shutdown, restart), on the banner's
+    /// thread. A console program that has loaded user32 is not told through its console control handler any more:
+    /// Windows asks its windows instead, and this is the one window agentprobe has.
+    /// </summary>
+    public static Action? SessionEnding { get; set; }
 
     public static void Show(string title, string detail)
     {
@@ -27,8 +36,10 @@ internal static unsafe partial class Badge
         {
             _title = title;
             _detail = detail;
-            if (_hwnd == 0)
+            _wanted = true;
+            if (!_threadRuns)
             {
+                _threadRuns = true;
                 var ready = new ManualResetEventSlim();
                 new Thread(() => WindowThread(ready)) { IsBackground = true, Name = "badge" }.Start();
                 ready.Wait(3000);
@@ -46,49 +57,66 @@ internal static unsafe partial class Badge
 
     public static void Hide()
     {
+        _wanted = false;
         if (_hwnd != 0) PostMessageW(_hwnd, WmAppHide, 0, 0);
     }
 
     private static void WindowThread(ManualResetEventSlim ready)
     {
-        try
+        // Until the process ends: a window that was taken away (a WM_DESTROY or WM_QUIT posted by another program)
+        // is made again at once, and shown when a developer PC is connected.
+        while (true)
         {
-            _scale = (int)(GetDpiForSystem() * 100 / 96);
-            var instance = GetModuleHandleW(0);
-            fixed (char* cls = "agentprobe.badge")
+            try
             {
-                var wc = new WNDCLASSEXW
+                _scale = (int)(GetDpiForSystem() * 100 / 96);
+                var instance = GetModuleHandleW(0);
+                fixed (char* cls = "agentprobe.badge")
                 {
-                    cbSize = (uint)sizeof(WNDCLASSEXW),
-                    lpfnWndProc = &WndProc,
-                    hInstance = instance,
-                    lpszClassName = cls,
-                };
-                RegisterClassExW(&wc);
+                    var wc = new WNDCLASSEXW
+                    {
+                        cbSize = (uint)sizeof(WNDCLASSEXW),
+                        lpfnWndProc = &WndProc,
+                        hInstance = instance,
+                        lpszClassName = cls,
+                    };
+                    RegisterClassExW(&wc); // fails the second time (the class exists), which is fine
 
-                // topmost | toolwindow (no taskbar button) | noactivate | layered | transparent (clicks pass through)
-                const uint exStyle = 0x00000008 | 0x00000080 | 0x08000000 | 0x00080000 | 0x00000020;
-                _hwnd = CreateWindowExW(exStyle, cls, cls, 0x80000000, Px(12), Px(12), Px(470), Px(48), 0, 0, instance, 0);
+                    // topmost | toolwindow (no taskbar button) | noactivate | layered | transparent (clicks pass through)
+                    const uint exStyle = 0x00000008 | 0x00000080 | 0x08000000 | 0x00080000 | 0x00000020;
+                    _hwnd = CreateWindowExW(exStyle, cls, cls, 0x80000000, Px(12), Px(12), Px(470), Px(48), 0, 0, instance, 0);
+                }
+
+                if (_hwnd != 0)
+                {
+                    SetLayeredWindowAttributes(_hwnd, 0, 236, 2);
+                    SetWindowDisplayAffinity(_hwnd, 0x11); // WDA_EXCLUDEFROMCAPTURE (Windows 10 2004+); ignored on older builds
+                    SetTimer(_hwnd, 1, 2000, 0);
+                    if (_wanted) PostMessageW(_hwnd, WmAppShow, 0, 0);
+                }
             }
-
-            if (_hwnd != 0)
+            finally
             {
-                SetLayeredWindowAttributes(_hwnd, 0, 236, 2);
-                SetWindowDisplayAffinity(_hwnd, 0x11); // WDA_EXCLUDEFROMCAPTURE (Windows 10 2004+); ignored on older builds
-                SetTimer(_hwnd, 1, 2000, 0);
+                ready.Set();
             }
-        }
-        finally
-        {
-            ready.Set();
-        }
 
-        if (_hwnd == 0) return;
-        MSG msg;
-        while (GetMessageW(&msg, 0, 0, 0) > 0)
-        {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+            if (_hwnd == 0)
+            {
+                lock (Gate) _threadRuns = false; // the next Show tries again
+                return;
+            }
+
+            MSG msg;
+            while (GetMessageW(&msg, 0, 0, 0) > 0)
+            {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+
+            var gone = _hwnd;
+            _hwnd = 0;
+            DestroyWindow(gone); // what is left of it, when it was only told that it is destroyed
+            Thread.Sleep(200);
         }
     }
 
@@ -107,14 +135,38 @@ internal static unsafe partial class Badge
                 Win32.ShowWindow(hwnd, 0);
                 return 0;
             case WmTimer:
-                // Other topmost windows (full-screen apps, the taskbar) can cover the badge: put it back on top.
-                if (Win32.IsWindowVisible(hwnd)) SetWindowPos(hwnd, -1, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010);
+                // Other topmost windows (full-screen apps, the taskbar) can cover the badge: put it back on top. And
+                // while a developer PC is connected, back where it belongs: any program may hide or move the window
+                // of another, and the person at this PC must see the banner whatever a program does to it.
+                if (_wanted) SetWindowPos(hwnd, -1, Px(12), Px(12), Px(470), Px(48), 0x0010 | 0x0040); // topmost, noactivate, show
+                else if (Win32.IsWindowVisible(hwnd)) SetWindowPos(hwnd, -1, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010);
                 return 0;
             case WmPaint:
                 Paint(hwnd);
                 return 0;
+            case WmClose:
+                // Not a window to close (`taskkill` without /F posts this, any program can): it goes with the
+                // session, and there is no other way to take the banner off the screen while the PC is controlled.
+                return 0;
+            case WmEndSession:
+                // Windows is ending the session (wParam says it is not only asking: the question before it,
+                // WM_QUERYENDSESSION, is answered with yes by DefWindowProc). What the session changed is put back
+                // now, on this thread: when this returns, Windows may end the process at any moment.
+                if (wParam != 0)
+                {
+                    try
+                    {
+                        SessionEnding?.Invoke();
+                    }
+                    catch (Exception ex) when (ex is not OutOfMemoryException)
+                    {
+                        // nothing may be thrown out of a window procedure; Windows ends the process in a moment
+                    }
+                }
+
+                return 0;
             case WmDestroy:
-                PostQuitMessage(0);
+                if (hwnd == _hwnd) PostQuitMessage(0); // the window thread makes a new one (not when it is that thread which removes this one)
                 return 0;
         }
 
@@ -221,6 +273,9 @@ internal static unsafe partial class Badge
 
     [LibraryImport("user32.dll")]
     private static partial void PostQuitMessage(int code);
+
+    [LibraryImport("user32.dll")]
+    private static partial int DestroyWindow(nint hwnd);
 
     [LibraryImport("user32.dll")]
     private static partial int SetWindowDisplayAffinity(nint hwnd, uint affinity);

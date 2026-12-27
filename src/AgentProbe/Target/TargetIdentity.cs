@@ -23,7 +23,7 @@ internal static class TargetIdentity
         {
             if (File.Exists(FilePath))
             {
-                var data = Dpapi.Unprotect(File.ReadAllBytes(FilePath));
+                var data = Dpapi.Unprotect(Identity.ReadKeyFile(FilePath));
                 if (data.Length > 32 && data.AsSpan(0, 32).SequenceEqual(hardware))
                 {
                     kept = true;
@@ -33,9 +33,16 @@ internal static class TargetIdentity
                 // Made on other hardware: this disk was cloned from another PC. Two PCs must not share a key.
             }
         }
-        catch (Exception ex) when (ex is CryptographicException or IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            // unreadable (another account, a damaged file): replaced below
+            // The file is there and cannot be read right now (another program holds it): the stored key stays as it
+            // is, and this session gets a key of its own, which the developer PC is told.
+            kept = false;
+            return Identity.Create();
+        }
+        catch (Exception ex) when (ex is CryptographicException or System.ComponentModel.Win32Exception)
+        {
+            // cannot be decrypted (another account, a damaged file): replaced below
         }
 
         var id = Identity.Create();

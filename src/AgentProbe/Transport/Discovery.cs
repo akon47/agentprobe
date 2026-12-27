@@ -102,10 +102,18 @@ internal static class Discovery
                     continue; // ICMP port unreachable from a unicast probe shows up here
                 }
 
-                var info = ParseReply(r.Buffer, r.RemoteEndPoint.Address);
-                if (info == null) continue;
-                responders[r.RemoteEndPoint] = Environment.TickCount64;
-                found(info);
+                try
+                {
+                    var info = ParseReply(r.Buffer, r.RemoteEndPoint.Address);
+                    if (info == null) continue;
+                    responders[r.RemoteEndPoint] = Environment.TickCount64;
+                    found(info);
+                }
+                catch (Exception ex) when (ex is not OutOfMemoryException)
+                {
+                    // Anyone on a searched network can send a packet to this port. Whatever one of them does to the
+                    // code above, it is that packet which is dropped: this loop is all that hears a developer PC.
+                }
             }
         }, ct);
 
@@ -290,15 +298,23 @@ internal static class Discovery
             var text = Encoding.UTF8.GetString(data);
             if (!text.StartsWith(ReplyPrefix, StringComparison.Ordinal)) return null;
             var d = JsonSerializer.Deserialize(text[ReplyPrefix.Length..], JsonCtx.Default.DictionaryStringString);
-            if (d == null || !d.TryGetValue("fp", out var fp) || !int.TryParse(d.GetValueOrDefault("port"), out var port)) return null;
+            // A value may be null ({"fp":null}): that is not a key either.
+            if (d == null || !d.TryGetValue("fp", out var fp) || string.IsNullOrEmpty(fp) || !int.TryParse(d.GetValueOrDefault("port"), out var port)) return null;
 
             // Anyone on a searched network can send this packet, and what it says is shown to the person who
-            // decides whom to trust: the key must look like a key, and the names are plain short text, with nothing
-            // in them that a console would act on (an escape sequence could hide or rewrite the line).
+            // decides whom to trust: the key must look like a key, and the names are what a PC or an account is
+            // called and nothing more. Letters and digits of any script and - _ . with single spaces: nothing a
+            // console would act on (an escape sequence could hide or rewrite the line), no room to set text out
+            // in columns, and nothing that reads as a key next to the real one.
             if (port is < 1 or > 65535 || !System.Text.RegularExpressions.Regex.IsMatch(fp, @"\A[0-9A-F]{4}(-[0-9A-F]{4}){3}\z")) return null;
             static string Plain(string? text)
             {
-                var clean = new string((text ?? "").Where(c => !char.IsControl(c) && c != '\u001b' && !char.IsSurrogate(c)).Take(40).ToArray()).Trim();
+                var clean = new string((text ?? "").Where(c => char.IsLetterOrDigit(c) || c is '-' or '_' or '.' or ' ').Take(40).ToArray());
+
+                // Four groups of four, as a key is written. A letter of another script counts as a hex digit: some look the same.
+                const string digit = @"[0-9A-Fa-f\u0080-\uFFFF]";
+                clean = System.Text.RegularExpressions.Regex.Replace(clean, $"{digit}{{4}}(?:[-_. ]+{digit}{{4}}){{3}}", " ");
+                clean = System.Text.RegularExpressions.Regex.Replace(clean, " {2,}", " ").Trim();
                 return clean.Length > 0 ? clean : "?";
             }
 

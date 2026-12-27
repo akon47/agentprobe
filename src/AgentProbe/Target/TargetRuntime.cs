@@ -122,13 +122,32 @@ internal sealed class TargetRuntime
     private int _runNo;
     private string? _workDir;
     private FileStream? _workDirMarker; // open for as long as this process uses the workspace
+    private Timer? _workDirInUse;
 
     public TargetRuntime(string? label, string? workDir)
     {
         Label = label;
         _workDir = workDir;
-        if (workDir != null) _workDirMarker = WorkFolders.Hold(workDir);
+        if (workDir != null) HoldWorkDir(workDir);
         Jobs = new JobManager(this);
+    }
+
+    /// <summary>
+    /// Says that this process uses the workspace, and goes on saying when: a later start counts a folder's unused
+    /// days from its marker's time, and a session that ran for three days before it was cut off has not left its
+    /// folder unused for three days.
+    /// </summary>
+    private void HoldWorkDir(string dir)
+    {
+        _workDirMarker = WorkFolders.Hold(dir);
+        if (_workDirMarker is { } marker) _workDirInUse = new Timer(_ => WorkFolders.StillInUse(marker), null, TimeSpan.FromMinutes(30), TimeSpan.FromMinutes(30));
+    }
+
+    private void LetGoOfMarker()
+    {
+        _workDirInUse?.Dispose();
+        _workDirInUse = null;
+        _workDirMarker?.Dispose();
     }
 
     public AuditLog Audit { get; } = new();
@@ -160,8 +179,11 @@ internal sealed class TargetRuntime
 
     public DateTime StartedUtc { get; } = DateTime.UtcNow;
 
-    /// <summary>Set by the host: registers a one-shot autostart and writes resume state before a reboot.</summary>
-    public Func<string>? PrepareReboot { get; set; }
+    /// <summary>
+    /// Set by the host: registers a one-shot autostart and writes resume state before a reboot. Returns how the
+    /// session resumes, and what it had changed on this PC and has put back for the reboot.
+    /// </summary>
+    public Func<(string how, List<string> reverted)>? PrepareReboot { get; set; }
 
     /// <summary>
     /// Set by the host: replaces agentprobe's exe with the given one (already checked to run; its version is the
@@ -210,12 +232,6 @@ internal sealed class TargetRuntime
         lock (_undo) _undo.Add((what, undo, afterJobs));
     }
 
-    /// <summary>What the end of the session will put back, oldest first.</summary>
-    public List<string> PendingUndo()
-    {
-        lock (_undo) return _undo.Select(u => u.what).ToList();
-    }
-
     /// <summary>Forgets an undo whose change was already reverted another way (`freeze --off`), so the end of the session does not claim it.</summary>
     public void RemoveUndo(Action undo)
     {
@@ -244,7 +260,7 @@ internal sealed class TargetRuntime
             if (_workDir == null)
             {
                 _workDir = WorkFolders.Create();
-                _workDirMarker = WorkFolders.Hold(_workDir);
+                HoldWorkDir(_workDir);
             }
 
             return _workDir;
@@ -255,7 +271,7 @@ internal sealed class TargetRuntime
     public void LeaveWorkDir()
     {
         if (_workDir == null) return;
-        _workDirMarker?.Dispose();
+        LetGoOfMarker();
         _workDirMarker = null;
         WorkFolders.LeaveFor(_workDir);
     }
@@ -404,28 +420,29 @@ internal sealed class TargetRuntime
     }
 
     /// <summary>
-    /// `end`, when settings are to be put back: everything is put back now, so that the answer says what became of it
-    /// (a file another program holds open cannot be) and not what is going to be tried. Null when there are none.
+    /// Ends the session's work on this PC: stops its jobs and captures, puts back what it changed and removes its
+    /// scratch folder. Returns what became of that, for an answer that says what happened and not what was meant
+    /// to. A second call does what the first one could not, or what has come since.
     /// </summary>
-    public List<string>? PutBackNow()
+    public EndOfSession Cleanup()
     {
-        lock (_undo)
-            if (!_undo.Any(u => u.afterJobs)) return null;
-        var done = RunUndo(jobsStillRun: true);
-        Jobs.KillAll();
-        done.AddRange(RunUndo());
-        return done;
-    }
-
-    public void Cleanup()
-    {
-        RunUndo(jobsStillRun: true);
+        var undone = RunUndo(jobsStillRun: true);
+        var jobsRan = false;
+        string? workDirLeft = null;
+        var jobsLeft = new List<string>();
 
         // Each step on its own: one that fails must not keep the others from running.
         foreach (var step in new Action[]
                  {
-                     () => Jobs.KillAll(),
-                     () => RunUndo(), // settings that were remembered (`keep`)
+                     () =>
+                     {
+                         var running = Jobs.List().Where(j => j.ExitCode == null).ToList();
+                         jobsRan = running.Count > 0;
+                         Jobs.KillAll();
+                         foreach (var j in running)
+                             if (!j.Process.WaitForExit(2000)) jobsLeft.Add($"{j.Name ?? "job " + j.Id} (pid {j.Pid})");
+                     },
+                     () => undone.AddRange(RunUndo()), // settings that were remembered (`keep`)
                      () => DebugCapture?.Dispose(),
                      () => Watcher?.Dispose(),
                      () => Recorder?.Dispose(),
@@ -436,10 +453,12 @@ internal sealed class TargetRuntime
                      () => Tracer?.Dispose(), // an ETW session left running would outlive this process
                      () =>
                      {
-                         if (_workDir != null && Directory.Exists(_workDir)) Directory.Delete(_workDir, true);
+                         // e.g. a pushed program that still runs: the folder stays in %TEMP%, and the answer says so
+                         if (_workDir != null) workDirLeft = WorkFolders.Remove(_workDir, patient: jobsRan);
                      },
                      () =>
                      {
+                         _workDirInUse?.Dispose();
                          if (_workDir != null) WorkFolders.Release(_workDir, _workDirMarker);
                      },
                  })
@@ -450,8 +469,25 @@ internal sealed class TargetRuntime
             }
             catch (Exception ex) when (ex is not OutOfMemoryException)
             {
-                // e.g. a pushed binary still in use: it stays in %TEMP%
+                // the steps that have something to say about a failure return it
             }
         }
+
+        undone.Reverse(); // oldest first: in the order the changes were made
+        const string not = "NOT ";
+        return new EndOfSession(
+            undone.Where(u => !u.StartsWith(not, StringComparison.Ordinal)).ToList(),
+            undone.Where(u => u.StartsWith(not, StringComparison.Ordinal)).Select(u => u[not.Length..]).ToList(),
+            jobsLeft,
+            _workDir != null,
+            workDirLeft);
     }
 }
+
+/// <summary>What <see cref="TargetRuntime.Cleanup"/> did.</summary>
+/// <param name="PutBack">The changes of this session that were reverted.</param>
+/// <param name="NotPutBack">The ones that could not be, each with the reason.</param>
+/// <param name="JobsLeft">Jobs that were told to stop and still ran two seconds later.</param>
+/// <param name="HadWorkDir">The session had made a scratch folder.</param>
+/// <param name="WorkDirLeft">Why that folder is still there, or null when it is gone.</param>
+internal sealed record EndOfSession(List<string> PutBack, List<string> NotPutBack, List<string> JobsLeft, bool HadWorkDir, string? WorkDirLeft);

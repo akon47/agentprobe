@@ -67,7 +67,18 @@ internal sealed class TargetSession(SecureChannel channel, TargetRuntime runtime
         {
             _alive = false;
             statCts.Cancel();
-            foreach (var u in _uploads.Values) u.Abort();
+
+            // A push that was still arriving ends here, and is said to have: left open, `history` would list it as
+            // running for the rest of the session, and `update` and `elevate` would wait for it. (One that has all
+            // arrived and is being unpacked goes on, and FinishUploadAsync records how it ended.)
+            foreach (var (id, upload) in _uploads)
+            {
+                upload.Abort();
+                if (!_uploadRuns.TryRemove(id, out var cut)) continue;
+                cut.Append("push failed: the connection was lost before all of it had arrived. Nothing was stored on the target.\n");
+                (cut.ExitCode, cut.EndUtc, cut.Orphaned) = (1, DateTime.UtcNow, true);
+                runtime.Audit.Write($"#{cut.No} push cut off by the lost connection: nothing was stored");
+            }
         }
     }
 
@@ -257,25 +268,14 @@ internal sealed class TargetSession(SecureChannel channel, TargetRuntime runtime
     /// has actually been delivered: if the link is down it is kept in the session workspace and the command's output
     /// says where, so it can be pulled after reconnecting.
     /// </summary>
+    /// <exception cref="IOException">The file could not be opened or read (another program holds it): the command's error, the connection is fine.</exception>
+    /// <exception cref="UnauthorizedAccessException">This account may not read the file.</exception>
     private async Task SendFileAsync(int id, string name, string path, bool zip, bool deleteAfter, OutputSink sink, CancellationToken ct)
     {
-        var delivered = false;
+        bool delivered;
         try
         {
-            await using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1 << 16, true);
-            if (await TrySendAsync(new Msg { Type = "blob", Id = id, Name = name, Size = fs.Length, Zip = zip }))
-            {
-                var buf = new byte[256 * 1024];
-                int n;
-                while ((n = await fs.ReadAsync(buf, ct)) > 0)
-                {
-                    ct.ThrowIfCancellationRequested(); // between two pieces: one that is being sent goes out whole, the channel is shared
-                    await channel.SendDataAsync(id, buf.AsSpan(0, n), false);
-                }
-
-                await channel.SendDataAsync(id, [], true);
-                delivered = true;
-            }
+            delivered = await SendFileContentAsync(id, name, path, zip, ct);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
@@ -293,10 +293,6 @@ internal sealed class TargetSession(SecureChannel channel, TargetRuntime runtime
             }
 
             throw;
-        }
-        catch (Exception ex) when (ex is IOException or ObjectDisposedException or System.Net.Sockets.SocketException)
-        {
-            _alive = false;
         }
 
         if (!deleteAfter) return;
@@ -318,6 +314,56 @@ internal sealed class TargetSession(SecureChannel channel, TargetRuntime runtime
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             // best effort: the file stays where the tool wrote it
+        }
+    }
+
+    /// <summary>
+    /// True when the whole file went out, false when the connection was lost on the way. Only what the channel
+    /// throws is a lost connection. What the file throws (it is held by another program, a read fails halfway) is
+    /// passed on: taken for a lost connection it would stop the heartbeat of a session that is fine, with no word
+    /// of why.
+    /// </summary>
+    private async Task<bool> SendFileContentAsync(int id, string name, string path, bool zip, CancellationToken ct)
+    {
+        await using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1 << 16, true);
+        var length = fs.Length;
+        if (!await TrySendAsync(new Msg { Type = "blob", Id = id, Name = name, Size = length, Zip = zip })) return false;
+        var buf = new byte[256 * 1024];
+        long sent = 0;
+        while (true)
+        {
+            int n;
+            try
+            {
+                n = await fs.ReadAsync(buf, ct);
+            }
+            catch (IOException ex)
+            {
+                throw new IOException($"{path} could not be read to its end: {ex.Message.TrimEnd('.')} ({sent} of {length} bytes had been sent: not the whole file).", ex);
+            }
+
+            if (n == 0) break;
+            ct.ThrowIfCancellationRequested(); // between two pieces: one that is being sent goes out whole, the channel is shared
+            if (!await TrySendDataAsync(id, buf, n, false)) return false;
+            sent += n;
+        }
+
+        return await TrySendDataAsync(id, buf, 0, true);
+    }
+
+    /// <summary>One piece of a file (the last one empty, marked as the end). False when the connection is gone.</summary>
+    private async Task<bool> TrySendDataAsync(int id, byte[] data, int count, bool eof)
+    {
+        if (!_alive) return false;
+        try
+        {
+            await channel.SendDataAsync(id, data.AsSpan(0, count), eof);
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException or System.Net.Sockets.SocketException)
+        {
+            _alive = false;
+            return false;
         }
     }
 
@@ -396,6 +442,7 @@ internal sealed class TargetSession(SecureChannel channel, TargetRuntime runtime
             pushed.Append(text + "\n");
             pushed.ExitCode = code;
             pushed.EndUtc = DateTime.UtcNow;
+            pushed.Orphaned = !_alive; // unpacked after the connection dropped: the developer PC never heard how it ended
         }
 
         if (code == 130) runtime.Audit.Write(text);

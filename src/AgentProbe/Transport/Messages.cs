@@ -106,6 +106,12 @@ internal sealed class ResumeState
     /// <summary>The person at the PC had paused remote commands: the next instance starts paused.</summary>
     public bool Paused { get; set; }
 
+    /// <summary><c>share --name</c>: the name this PC gave itself. The autostart entry after a reboot is `share --resume` and nothing else.</summary>
+    public string Label { get; set; } = "";
+
+    /// <summary><c>share --lang</c>, when it was given: the language the person at the PC reads, kept across the restart.</summary>
+    public string Lang { get; set; } = "";
+
     /// <summary>Shown in the banner and the log after the reboot, before discovery has seen the developer PC again.</summary>
     public string ControllerName { get; set; } = "";
 

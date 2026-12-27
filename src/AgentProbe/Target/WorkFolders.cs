@@ -67,6 +67,50 @@ internal static class WorkFolders
         }
     }
 
+    /// <summary>
+    /// Called now and then by the session that holds the marker: the marker's time is "last in use", and without
+    /// this it stays the time the session began, however long the session runs.
+    /// </summary>
+    public static void StillInUse(FileStream marker)
+    {
+        try
+        {
+            File.SetLastWriteTimeUtc(marker.SafeFileHandle, DateTime.UtcNow);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ObjectDisposedException)
+        {
+            // the marker keeps the time it had
+        }
+    }
+
+    /// <summary>
+    /// Deletes a session's own folder at its end. Null when it is gone, else why it is not. A read-only file in it
+    /// (a pushed build often has some) is no reason: the attribute is cleared first, as for a leftover folder.
+    /// </summary>
+    /// <param name="patient">Programs of the session were stopped a moment ago: they let go of their files a little later.</param>
+    public static string? Remove(string dir, bool patient)
+    {
+        string? why = null;
+        for (var attempt = 0; attempt < (patient ? 10 : 1); attempt++)
+        {
+            if (attempt > 0) Thread.Sleep(200);
+            try
+            {
+                if (!Directory.Exists(dir)) return null;
+                foreach (var entry in new DirectoryInfo(dir).EnumerateFileSystemInfos("*", new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true, AttributesToSkip = FileAttributes.ReparsePoint }))
+                    if (entry.Attributes.HasFlag(FileAttributes.ReadOnly)) entry.Attributes &= ~FileAttributes.ReadOnly;
+                Directory.Delete(dir, true);
+                return null;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                why = ex.Message.TrimEnd('.');
+            }
+        }
+
+        return why;
+    }
+
     public static void Release(string dir, FileStream? marker)
     {
         marker?.Dispose();

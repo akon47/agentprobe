@@ -69,7 +69,7 @@ internal static class SessionTools
             """
             end [--remove-exe]
               --remove-exe also deletes agentprobe.exe from the target. The activity log stays: it belongs to that PC's owner.
-            """, EndAsync),
+            """, EndAsync) { Flags = ["remove-exe"] },
     ];
 
     private static Task<int> HistoryAsync(ToolContext ctx, string[] args)
@@ -247,39 +247,66 @@ internal static class SessionTools
         return run.ExitCode ?? 0;
     }
 
+    private static readonly object RebootGate = new();
+
     private static Task<int> RebootAsync(ToolContext ctx, string[] args)
     {
         var a = ArgParser.Parse(args, "wait", "force");
         if (ctx.Runtime.PrepareReboot == null) return Task.FromResult(ctx.Fail("reboot: not available here."));
         var delay = Math.Clamp(a.GetInt("delay", 5), 3, 600);
-        string how;
-        try
+        lock (RebootGate) // one at a time: the second of two sees what the first one did
         {
-            how = ctx.Runtime.PrepareReboot();
-        }
-        catch (Exception ex) when (ex is InvalidOperationException or IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
-        {
-            return Task.FromResult(ctx.Fail("reboot: could not register the resume step: " + ex.Message));
-        }
+            // Asked again while one is on its way: registering again would be harmless, but shutdown.exe then fails
+            // (a shutdown is already scheduled), and taking that for "no reboot" would remove the resume entry of a
+            // PC that does reboot.
+            if (ctx.Runtime.RebootPending)
+            {
+                var due = ctx.Runtime.RebootDeadlineUtc is { } until ? until.AddSeconds(-RebootGraceSeconds) - DateTime.UtcNow : TimeSpan.Zero;
+                return Task.FromResult(ctx.Fail("reboot: a reboot asked for in this session is already scheduled on the target (" +
+                    (due > TimeSpan.Zero ? $"due in about {Format.Duration(due)}" : $"it was due {Format.Duration(-due)} ago and has not happened (cancelled or blocked there?); {RebootGraceSeconds / 60} minutes after its time it is given up and can be asked for again") +
+                    "); the session resumes after it. Nothing was changed."));
+            }
 
-        using var p = Process.Start(new ProcessStartInfo("shutdown.exe", $"/r /t {delay} /c \"agentprobe: reboot requested by the debugging session\"")
-        {
-            UseShellExecute = false,
-            CreateNoWindow = true,
-        });
-        p!.WaitForExit(10000);
-        if (p.ExitCode != 0)
-        {
-            ctx.Runtime.RebootPending = false;
-            Target.Resume.Unregister();
-            return Task.FromResult(ctx.Fail($"reboot: shutdown.exe failed with exit code {p.ExitCode}."));
-        }
+            // Before the resume step is registered: from then on a deadline of an earlier, abandoned reboot would count for this one.
+            ctx.Runtime.RebootDeadlineUtc = DateTime.UtcNow.AddSeconds(delay + RebootGraceSeconds);
+            string how;
+            List<string> reverted;
+            try
+            {
+                (how, reverted) = ctx.Runtime.PrepareReboot();
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
+            {
+                Target.Resume.Unregister(); // it can fail halfway, with the state file (approval and key) already written
+                return Task.FromResult(ctx.Fail("reboot: could not register the resume step: " + ex.Message));
+            }
 
-        ctx.Runtime.RebootDeadlineUtc = DateTime.UtcNow.AddSeconds(delay + 180);
-        ctx.Runtime.Audit.Write($"reboot requested; resume via {how}");
-        ctx.Out.WriteLine($"rebooting in {delay}s; resume registered as a {how}");
-        return Task.FromResult(0);
+            var putBack = reverted.Count > 0 ? string.Join(", ", reverted) : null;
+            using var p = Process.Start(new ProcessStartInfo("shutdown.exe", $"/r /t {delay} /c \"agentprobe: reboot requested by the debugging session\"")
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+            });
+            if (!p!.WaitForExit(10000) || p.ExitCode != 0)
+            {
+                // Only what this call registered is taken back (an earlier reboot of this session was answered above).
+                ctx.Runtime.RebootPending = false;
+                Target.Resume.Unregister();
+                var why = !p.HasExited ? "shutdown.exe did not answer within 10 s, so whether the PC reboots is not known"
+                    : p.ExitCode == 1190 ? "shutdown.exe failed with exit code 1190: a shutdown is already scheduled there, and not by this command"
+                    : $"shutdown.exe failed with exit code {p.ExitCode}";
+                return Task.FromResult(ctx.Fail($"reboot: {why}. The resume step was removed again: this session does not come back by itself after a reboot." +
+                                                (putBack != null ? $" Already put back for the reboot, and still so: {putBack} (turn on again if needed)." : "")));
+            }
+
+            ctx.Runtime.Audit.Write($"reboot requested; resume via {how}");
+            ctx.Out.WriteLine($"rebooting in {delay}s; resume registered as a {how}" + (putBack != null ? $"; reverted before the reboot: {putBack} (turn on again afterwards if needed)" : ""));
+            return Task.FromResult(0);
+        }
     }
+
+    /// <summary>How long after its time a requested reboot is still expected, before the session stops counting on it.</summary>
+    private const int RebootGraceSeconds = 180;
 
     private static async Task<int> SelfUpdateAsync(ToolContext ctx, string[] args)
     {
@@ -356,14 +383,21 @@ internal static class SessionTools
         if (ctx.Runtime.RequestEnd == null) return Task.FromResult(ctx.Fail("end: not available here."));
         var remove = a.Flag("remove-exe");
         ctx.Runtime.Audit.Write("session ended by the developer PC" + (remove ? " (removing the exe)" : ""));
-        var undo = ctx.Runtime.PutBackNow() ?? ctx.Runtime.PendingUndo();
-        var failed = undo.Where(u => u.StartsWith("NOT ", StringComparison.Ordinal)).Select(u => u[4..]).ToList();
-        undo = undo.Except(failed.Select(f => "NOT " + f)).ToList();
-        ctx.Out.WriteLine("session ended: jobs stopped, workspace removed" + (remove ? ", exe deleted" : "") +
-                          (undo.Count > 0 ? "; put back: " + string.Join(", ", undo) : "") + (failed.Count > 0 ? "; could NOT be put back: " + string.Join(", ", failed) : "") + $". Activity log kept on the target: {ctx.Runtime.Audit.FilePath}");
+
+        // The work is done before the answer is written, so that the answer says what became of it: a setting that
+        // could not be put back, a workspace a running program still holds. (The host does it once more when it
+        // closes, for what a command that came in between has left.)
+        var workDir = ctx.Runtime.HasWorkDir ? ctx.Runtime.WorkDir : null;
+        var done = ctx.Runtime.Cleanup();
+        ctx.Out.WriteLine("session ended: " + (done.JobsLeft.Count == 0 ? "jobs stopped" : $"jobs stopped, except {string.Join(", ", done.JobsLeft)}, which could NOT be stopped") +
+                          (!done.HadWorkDir ? ""
+                              : done.WorkDirLeft == null ? ", workspace removed"
+                              : $", workspace NOT removed ({done.WorkDirLeft}): {workDir} is tried once more as agentprobe closes there, and if it stays, an agentprobe started on that PC later removes it once it was unused for days") +
+                          (remove ? ", the exe is deleted a few seconds after agentprobe has closed there (tried once; not confirmed to this PC)" : "") +
+                          (done.PutBack.Count > 0 ? "; put back: " + string.Join(", ", done.PutBack) : "") + (done.NotPutBack.Count > 0 ? "; could NOT be put back: " + string.Join(", ", done.NotPutBack) : "") + $". Activity log kept on the target: {ctx.Runtime.Audit.FilePath}");
 
         // What the session cannot take back: firewall rules Windows made for programs that ran from the workspace.
-        if (ctx.Runtime.HasWorkDir && FirewallTools.Leftovers(ctx.Runtime, ctx.Runtime.WorkDir) is { Count: > 0 } rules)
+        if (workDir != null && FirewallTools.Leftovers(ctx.Runtime, workDir) is { Count: > 0 } rules)
         {
             var asked = rules.Count(r => r.Asked);
             ctx.Out.WriteLine($"{rules.Count} Windows Firewall rule{(rules.Count == 1 ? "" : "s")} for programs of this session's workspace stay on that PC ({string.Join(", ", rules.Select(r => Path.GetFileName(r.Program)).Distinct(StringComparer.OrdinalIgnoreCase).Take(5))})" +

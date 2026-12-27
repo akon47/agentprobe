@@ -41,6 +41,8 @@ internal static class ToolPolicy
                 return args.Length > 0; // alone it lists
             case "clip":
                 return first is "set" or "clear";
+            case "end":
+                return a.Flag("remove-exe"); // ending a session is the developer PC's to do; deleting a file of that PC, and its key, is a change
         }
 
         if (Observes.Contains(tool.Name)) return false;
@@ -51,6 +53,7 @@ internal static class ToolPolicy
     public static string? ReadOnlyRefusal(Tool tool, string[] args) => Acts(tool, args)
         ? $"this PC is shared read-only: `{tool.Name}{(args.Length > 0 ? " " + Util.Format.Clip(string.Join(' ', args.Where(x => x is not ("--script" or "--as-file")).Take(2)), 60) : "")}` would change it (start, stop, write or send input), so it was not run. " +
           "Looking is allowed: triage, ps, proc, stacks, handles, events, crashes, read, ls, windows, ui (without an action), screenshot, dump, trace. " +
-          "For more, the person there starts agentprobe again without --read-only."
+          "For more, the person there starts agentprobe again without --read-only." +
+          (tool.Name == "end" ? " `end` without --remove-exe ends the session." : "")
         : null;
 }

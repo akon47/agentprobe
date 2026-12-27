@@ -40,6 +40,8 @@ internal sealed partial class ShareHost
     private volatile bool _connected; // a developer PC is connected right now
     private int _continueRunsAfter;
     private string? _handingOverTo; // the version a new instance of this exe is taking the session over as
+    private string? _langAsked; // --lang, which the instance that resumes this session has to get too
+    private int _exitCode;
 
     /// <summary>Exit code of share mode when the person pressed D: "this is my developer PC".</summary>
     public const int SwitchToDeveloper = 100;
@@ -56,11 +58,12 @@ internal sealed partial class ShareHost
         if (args.Get("controller") is { } hosts) _extraHosts.AddRange(hosts.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
         _extraHosts.AddRange(args.Positionals);
         Label = args.Get("name");
-        if (args.Get("lang") is { } lang) Lang.Set(lang);
+        _langAsked = args.Get("lang");
+        if (_langAsked != null) Lang.Set(_langAsked);
         IsResume = args.Flag("resume");
     }
 
-    private string? Label { get; }
+    private string? Label { get; set; }
 
     /// <summary><c>share --read-only</c>: the developer PC may look, not change. Said in the window and in the approval question.</summary>
     private static bool ReadOnlyShare { get; set; }
@@ -72,8 +75,29 @@ internal sealed partial class ShareHost
 
     public static async Task<int> RunAsync(string[] argv)
     {
-        var args = ArgParser.Parse(argv, "yes", "resume", "dry-run", "minimized", "read-only");
+        var args = ArgParser.Parse(argv, Switches);
         if (args.Get("lang") is { } lang) Lang.Set(lang);
+        if (OptionWithoutValue(argv) is { } bare)
+        {
+            Console.OutputEncoding = Encoding.UTF8;
+            // `share --yes --name --read-only` would be a PC called "--read-only", shared with full control.
+            Console.WriteLine(Lang.T(
+                $"share: {bare} needs a value after it. Nothing was shared.",
+                $"share: {bare} 뒤에 값이 필요합니다. 공유하지 않았습니다."));
+            return 2;
+        }
+
+        if (UnknownOption(argv) is { } unknown)
+        {
+            Console.OutputEncoding = Encoding.UTF8; // read through a pipe, Korean in the console's code page is not text
+            // Not ignored: `share --yes --readonly` would share this PC with full control, and nobody would know.
+            var meant = ClosestOption(unknown);
+            Console.WriteLine(Lang.T(
+                $"share: there is no option {unknown}{(meant != null ? $" (did you mean --{meant}?)" : "")}. Nothing was shared. The options are: --yes, --trust <key>, --name <name>, --read-only, --minimized, --lang en|ko, --dry-run; a developer PC's address is given without an option.",
+                $"share: {unknown} 옵션은 없습니다{(meant != null ? $" (--{meant} 옵션을 뜻하셨나요?)" : "")}. 공유하지 않았습니다. 옵션: --yes, --trust <키>, --name <이름>, --read-only, --minimized, --lang en|ko, --dry-run. 개발 PC의 주소는 옵션 없이 적습니다."));
+            return 2;
+        }
+
         if (args.Flag("dry-run")) return await new ShareHost(args).DryRunAsync();
         if (args.Get("trust") is { } trust && trust.Replace("-", "").Length != 16)
         {
@@ -123,18 +147,76 @@ internal sealed partial class ShareHost
         return host._switchToDeveloper ? SwitchToDeveloper : code;
     }
 
+    /// <summary>The options of `share` that take no value, and the ones that take one (--resume and --after are what agentprobe gives itself).</summary>
+    private static readonly string[] Switches = ["yes", "resume", "dry-run", "minimized", "read-only"];
+    private static readonly string[] Valued = ["trust", "controller", "name", "lang", "after"];
+
+    /// <summary>The first option that wants a value and is followed by another option or by nothing; null when there is none.</summary>
+    private static string? OptionWithoutValue(string[] argv)
+    {
+        for (var i = 0; i < argv.Length && argv[i] != "--"; i++)
+        {
+            if (!argv[i].StartsWith('-') || !Valued.Contains(argv[i].TrimStart('-'), StringComparer.OrdinalIgnoreCase)) continue;
+            if (i + 1 == argv.Length || argv[i + 1].StartsWith("--", StringComparison.Ordinal)) return argv[i];
+            i++;
+        }
+
+        return null;
+    }
+
+    /// <summary>The first option that `share` does not have, read the way <see cref="ArgParser"/> reads the line (which keeps no list of what it was given); null when there is none.</summary>
+    private static string? UnknownOption(string[] argv)
+    {
+        for (var i = 0; i < argv.Length && argv[i] != "--"; i++)
+        {
+            var a = argv[i];
+            if (a.Length < 2 || a[0] != '-' || double.TryParse(a, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out _)) continue;
+            var name = a.TrimStart('-');
+            var hasValue = name.Contains('=');
+            if (hasValue) name = name[..name.IndexOf('=')];
+            if (Valued.Contains(name, StringComparer.OrdinalIgnoreCase))
+            {
+                if (!hasValue) i++; // its value, which may begin with a dash
+                continue;
+            }
+
+            if (name.ToLowerInvariant() is "help" or "h" or "?") continue; // answered before `share` is reached
+            if (!Switches.Contains(name, StringComparer.OrdinalIgnoreCase)) return hasValue ? a[..a.IndexOf('=')] : a; // as it was typed
+        }
+
+        return null;
+    }
+
+    /// <summary>The option that was probably meant: the same letters without the dashes (readonly), or one or two typing mistakes away.</summary>
+    private static string? ClosestOption(string unknown)
+    {
+        static string Bare(string s) => s.Replace("-", "").Replace("_", "").ToLowerInvariant();
+        static int Distance(string a, string b)
+        {
+            var row = Enumerable.Range(0, b.Length + 1).ToArray(); // edit distance, one row at a time
+            for (var i = 1; i <= a.Length; i++)
+            {
+                var diagonal = row[0];
+                row[0] = i;
+                for (var j = 1; j <= b.Length; j++)
+                {
+                    var above = row[j];
+                    row[j] = Math.Min(Math.Min(above, row[j - 1]) + 1, diagonal + (a[i - 1] == b[j - 1] ? 0 : 1));
+                    diagonal = above;
+                }
+            }
+
+            return row[b.Length];
+        }
+
+        var offered = Switches.Concat(Valued).Where(o => o is not ("resume" or "after" or "controller")).ToList();
+        var best = offered.MinBy(o => Distance(Bare(unknown), Bare(o)))!;
+        return Distance(Bare(unknown), Bare(best)) <= 2 ? best : null;
+    }
+
     private async Task<int> RunAsync()
     {
         Console.OutputEncoding = Encoding.UTF8;
-        try
-        {
-            Console.Title = Lang.T("agentprobe - sharing this PC", "agentprobe - 이 PC 공유 중");
-        }
-        catch (IOException)
-        {
-            // no console window (started hidden)
-        }
-
         string? workDir = null;
         List<string>? resumedHistory = null;
         if (IsResume)
@@ -159,10 +241,24 @@ internal sealed partial class ShareHost
             _minimized |= state.Minimized;
             ReadOnlyShare |= state.ReadOnly;
             _resumePaused = state.Paused;
+
+            // What `share` was started with and the autostart entry does not repeat: the name this PC gave itself,
+            // and the language it was asked to speak. (Given again on this command line, they count.)
+            if (Label == null && state.Label.Length > 0) Label = state.Label;
+            if (_langAsked == null && state.Lang.Length > 0) Lang.Set(_langAsked = state.Lang);
         }
         else
         {
             _identity = TargetIdentity.Load(out _keyKept);
+        }
+
+        try
+        {
+            Console.Title = Lang.T("agentprobe - sharing this PC", "agentprobe - 이 PC 공유 중");
+        }
+        catch (IOException)
+        {
+            // no console window (started hidden)
         }
 
         _runtime = new TargetRuntime(Label, workDir)
@@ -195,7 +291,9 @@ internal sealed partial class ShareHost
 
         using var close = PosixSignalRegistration.Create(PosixSignal.SIGHUP, _ => End(false));
         using var ctrlC = PosixSignalRegistration.Create(PosixSignal.SIGINT, _ => End(false));
+        using var ctrlBreak = PosixSignalRegistration.Create(PosixSignal.SIGQUIT, _ => End(false)); // Ctrl+Break ends the process too
         using var term = PosixSignalRegistration.Create(PosixSignal.SIGTERM, _ => End(false));
+        Badge.SessionEnding = () => End(false, windowsIsEnding: true);
 
         PrintBanner();
         KeepAwake(true);
@@ -220,7 +318,7 @@ internal sealed partial class ShareHost
         }
 
         await probing.ContinueWith(_ => { }, TaskScheduler.Default);
-        return 0;
+        return _exitCode;
     }
 
     /// <summary>
@@ -349,8 +447,10 @@ internal sealed partial class ShareHost
             }
 
             // The developer PC may have moved (DHCP): prefer where it answered a probe most recently.
+            // Its name in that answer is anybody's word until the PC at that address has proved the approved key:
+            // the banner and the `elevate` question must not carry what another host on the network says.
             var endpoint = _seen.TryGetValue(_trustedFingerprint, out var live) ? live.Endpoint : _lastEndpoint;
-            if (live != null) _controllerName = $"{live.Name} ({live.User})";
+            var liveName = live != null ? $"{live.Name} ({live.User})" : null;
             if (endpoint == null)
             {
                 await Task.Delay(1000, ct);
@@ -370,6 +470,7 @@ internal sealed partial class ShareHost
                 await using var channel = await HandshakeAsync(tcp.GetStream(), ct);
                 _trustedKey = channel.PeerPublicKey;
                 _lastEndpoint = endpoint;
+                if (liveName != null) _controllerName = liveName;
                 announcedWaiting = false;
 
                 _runtime.Audit.Write($"connected to {_controllerName} at {endpoint.Address}  key {channel.PeerFingerprint}");
@@ -490,6 +591,7 @@ internal sealed partial class ShareHost
         if (Console.IsInputRedirected)
         {
             Console.WriteLine(Lang.T("Cannot ask for approval without a console. Start with --yes or --trust <key>.", "콘솔이 없어 승인을 물을 수 없습니다. --yes 또는 --trust <키>로 시작하세요."));
+            _exitCode = 2; // nothing was shared: whoever started it this way has to hear that
             _stop.Cancel();
             return null;
         }
@@ -498,17 +600,18 @@ internal sealed partial class ShareHost
         if (AskWithMenu(candidates, ct) is { } answered)
         {
             if (answered.chosen == null) Deny(candidates);
-            else Console.WriteLine(Lang.T($"  Allowed: {answered.chosen.Name}  key {answered.chosen.Fingerprint}", $"  허용함: {answered.chosen.Name}  키 {answered.chosen.Fingerprint}"));
+            else Console.WriteLine(Lang.T($"  Allowed: key {answered.chosen.Fingerprint}  {answered.chosen.Name}", $"  허용함: 키 {answered.chosen.Fingerprint}  {answered.chosen.Name}"));
             return answered.chosen;
         }
 
         Console.WriteLine();
         for (var i = 0; i < candidates.Count; i++)
         {
+            // The key first, as in the menu: it is what the person compares, and nothing the PC calls itself stands before it.
             var c = candidates[i];
             Console.WriteLine(Lang.T(
-                $"  [{i + 1}] {c.Name}  (user {c.User})  {c.Endpoint.Address}  key {c.Fingerprint}",
-                $"  [{i + 1}] {c.Name}  (사용자 {c.User})  {c.Endpoint.Address}  키 {c.Fingerprint}"));
+                $"  [{i + 1}] key {c.Fingerprint}  {c.Name}  (user {c.User})  {c.Endpoint.Address}",
+                $"  [{i + 1}] 키 {c.Fingerprint}  {c.Name}  (사용자 {c.User})  {c.Endpoint.Address}"));
         }
 
         Console.WriteLine();
@@ -568,10 +671,13 @@ internal sealed partial class ShareHost
             : Lang.T(
                 $"Which developer PC may run commands on this PC, with {rights}?",
                 $"어느 개발 PC가 이 PC에서 {rights}으로 명령을 실행하도록 허용할까요?");
+        // The key is what the person compares with the developer PC's `agentprobe list`, so it stands in the label,
+        // and first: the menu cuts a line that is too long at its end, and what a PC calls itself comes from that
+        // PC, unproven. As the grey words at the end, the key was cut off behind a long name that showed another.
         var options = candidates
             .Select(c => new Controller.MenuOption(
-                Lang.T($"Allow {c.Name}", $"{c.Name} 허용"),
-                Lang.T($"user {c.User}   {c.Endpoint.Address}   key {c.Fingerprint}", $"사용자 {c.User}   {c.Endpoint.Address}   키 {c.Fingerprint}")))
+                Lang.T($"Allow key {c.Fingerprint}: {c.Name}", $"키 {c.Fingerprint} 허용: {c.Name}"),
+                Lang.T($"user {c.User}   {c.Endpoint.Address}", $"사용자 {c.User}   {c.Endpoint.Address}")))
             .Append(new Controller.MenuOption(Lang.T("Allow none", "허용 안 함")))
             .ToList();
         var title = Lang.T($"agentprobe - sharing this PC ({Environment.MachineName})", $"agentprobe - 이 PC 공유 ({Environment.MachineName})");
@@ -738,6 +844,8 @@ internal sealed partial class ShareHost
             Minimized = _minimized,
             ReadOnly = ReadOnlyShare,
             Paused = _runtime.Paused,
+            Label = Label ?? "",
+            Lang = _langAsked ?? "",
             ExpiresUtc = DateTime.UtcNow.Add(validFor),
         };
     }
@@ -851,21 +959,22 @@ internal sealed partial class ShareHost
     [LibraryImport("user32.dll")]
     private static partial int PostMessageW(nint window, uint message, nint w, nint l);
 
-    private string PrepareReboot()
+    private (string how, List<string> reverted) PrepareReboot()
     {
         var how = Resume.Register(ResumeStateFor("", TimeSpan.FromHours(24)));
 
         // Settings this session changed (crash-dump capture, a running trace) cannot be tracked across a reboot,
         // so they are reverted now rather than left behind. They can be turned on again afterwards.
         var reverted = _runtime.RunUndo();
-        if (reverted.Count > 0) how += "; reverted before the reboot: " + string.Join(", ", reverted) + " (turn on again afterwards if needed)";
 
         _runtime.RebootPending = true;
+        var attempt = Interlocked.Increment(ref _rebootAttempt);
         _ = Task.Run(async () =>
         {
             // If the reboot does not happen (aborted with shutdown /a, or blocked), stop pretending it will:
-            // otherwise closing this window later would leave the autostart entry and the workspace behind.
-            while (_runtime.RebootPending)
+            // otherwise the autostart entry would stay for a day, and a later `reboot` would be answered with
+            // "already scheduled". (One watch per attempt: that of an attempt that failed ends here.)
+            while (_runtime.RebootPending && attempt == _rebootAttempt)
             {
                 await Task.Delay(5000);
                 if (_runtime.RebootDeadlineUtc is { } deadline && DateTime.UtcNow > deadline)
@@ -876,21 +985,24 @@ internal sealed partial class ShareHost
                 }
             }
         });
-        return how;
+        return (how, reverted);
     }
 
+    private int _rebootAttempt;
     private static ShareHost? _instance;
 
     /// <summary>
     /// Closing the window is not the only way a session ends: logging off or shutting down must clean up too.
     /// .NET's signal API does not report logoff, so the console control handler is registered directly.
+    /// (Windows calls it for these two only as long as the process has not loaded user32; from the first connection
+    /// on the banner has, and its window is told instead: <see cref="Badge.SessionEnding"/>.)
     /// </summary>
     private static unsafe void WatchLogoffAndShutdown() => SetConsoleCtrlHandler(&OnConsoleControl, 1);
 
     [UnmanagedCallersOnly(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvStdcall)])]
     private static int OnConsoleControl(uint type)
     {
-        if (type is 5 or 6) _instance?.End(false); // CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT
+        if (type is 5 or 6) _instance?.End(false, windowsIsEnding: true); // CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT
         return 0; // let the default handling continue
     }
 
@@ -908,7 +1020,8 @@ internal sealed partial class ShareHost
     private static unsafe partial int SetConsoleCtrlHandler(delegate* unmanaged[Stdcall]<uint, int> handler, int add);
 
     /// <summary>Ends sharing: kill what we started, remove the workspace and any autostart. Runs once.</summary>
-    private void End(bool removeExe, bool askedToEnd = false)
+    /// <param name="windowsIsEnding">Windows said that it is logging the person off or shutting down.</param>
+    private void End(bool removeExe, bool askedToEnd = false, bool windowsIsEnding = false)
     {
         if (Interlocked.Exchange(ref _ended, 1) != 0) return;
         TargetScreen.Stop();
@@ -923,7 +1036,7 @@ internal sealed partial class ShareHost
             _runtime.Audit.Write($"restarting as agentprobe {_handingOverTo}");
             _runtime.LeaveWorkDir();
         }
-        else if (_runtime.RebootPending)
+        else if (_runtime.RebootPending && (windowsIsEnding || Native.Win32.GetSystemMetrics(0x2000) != 0)) // SM_SHUTTINGDOWN
         {
             // Windows is going down for the reboot we were asked for: keep the workspace and the resume entry.
             _runtime.Audit.Write("rebooting; will resume after logon");
@@ -931,7 +1044,10 @@ internal sealed partial class ShareHost
         }
         else
         {
-            _runtime.Audit.Write("sharing stopped");
+            // Also when a reboot was asked for and Windows is not going down: the person closed this window (or
+            // pressed Ctrl+C) before it happened, perhaps after cancelling it. Whoever ends sharing by hand must not
+            // find it back at the next logon without having been asked.
+            _runtime.Audit.Write(_runtime.RebootPending ? "sharing stopped before the requested reboot happened; the resume entry was removed, so it does not come back after a reboot" : "sharing stopped");
             _runtime.Cleanup();
             Resume.Unregister();
             if (removeExe)

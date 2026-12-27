@@ -1284,6 +1284,11 @@ while ($true) {
     $l6.Stop()
     $r = AP share --trust 3F9A
     Check 'share --trust refuses a shortened key' ($r.Code -eq 2) "$($r.Code) $($r.Out)"
+    # A typo of --read-only was ignored, and the PC shared with full control. (Tried with --dry-run, which shares nothing whatever becomes of the option.)
+    $r = AP share --dry-run --lang en --readonly
+    Check 'share refuses an option it does not have, and says which one was probably meant' ($r.Code -eq 2 -and $r.Out -match 'no option --readonly \(did you mean --read-only\?\)' -and $r.Out -match 'Nothing was shared') "$($r.Code) $($r.Out)"
+    $r = AP share --dry-run --lang en --name --read-only
+    Check 'share does not take an option for the value of the one before it' ($r.Code -eq 2 -and $r.Out -match '--name needs a value') "$($r.Code) $($r.Out)"
 
     # An app that never goes fully idle: the limit can be raised, and a timeout says what was measured.
     $r = AP -t local wait --idle $helper.Id --below 50 --timeout 15s
@@ -1394,6 +1399,29 @@ public static class CredPrompt {
     $missing = if ($total -le 4096) { @($expect.Keys | Where-Object { -not $got.ContainsKey($_) }) } else { @() }   # above the cap some are left out, by design
     Check 'share --dry-run: each small subnet Windows reports is searched address by address' ($r.Code -eq 0 -and $wrong.Count -eq 0 -and $missing.Count -eq 0 -and ($got.Values | Measure-Object -Sum).Sum -le 4096) "wrong: $($wrong -join ' ')  missing: $($missing -join ' ')`n$($r.Out)"
     Check 'share --dry-run: a name that does not resolve is reported, not dropped' ((AP share --dry-run --lang en name.invalid 192.0.2.7).Out -match '(?m)^\s+NOT SEARCHED\s+name\.invalid' -and (AP share --dry-run --lang en name.invalid 192.0.2.7).Out -match '(?m)^\s+address\s+192\.0\.2\.7:\d+') ''
+
+    # Anyone on the network can answer a probe. An answer that is not one ({"fp":null}) ended the search for good, so
+    # the real answer behind it was never heard; and a name could carry a key of its own in front of the real one.
+    # The answers come from this PC itself (127.0.0.1), to the first probe, in this order.
+    Add-Type -Namespace ApVerify -Name Answer -MemberDefinition @'
+public static void Once(int port, string[] replies) {
+  var udp = new System.Net.Sockets.UdpClient(new System.Net.IPEndPoint(System.Net.IPAddress.Loopback, port));
+  var t = new System.Threading.Thread(() => {
+    try {
+      udp.Client.ReceiveTimeout = 60000;
+      var from = new System.Net.IPEndPoint(System.Net.IPAddress.Any, 0);
+      udp.Receive(ref from);
+      foreach (var r in replies) { var b = System.Text.Encoding.UTF8.GetBytes(r); udp.Send(b, b.Length, from); }
+    } catch (System.Net.Sockets.SocketException) { } finally { udp.Close(); }
+  });
+  t.IsBackground = true; t.Start();
+}
+'@
+    [ApVerify.Answer]::Once(48679, @('agentprobe-here {"fp":null,"port":"1"}', 'agentprobe-here {"name":"DEV-PC   key 3F9A-21C4-88D0-B7E1","user":"alex","fp":"0123-4567-89AB-CDEF","port":"1"}'))
+    $r = AP share --dry-run --lang en 127.0.0.1:48679
+    $answered = @($r.Out -split "`n" | Where-Object { $_ -match 'key 0123-4567-89AB-CDEF' }) | Select-Object -First 1
+    Check 'discovery: an answer that is not one does not end the search (the answer after it is heard)' ($r.Code -eq 0 -and $answered -match 'at 127\.0\.0\.1$') $r.Out
+    Check 'discovery: a name cannot show a key of its own, nor set text out in columns' ($answered -match '^\s+DEV-PC key\s+\(user alex\)\s+key 0123-4567-89AB-CDEF\s' -and $answered -notmatch '3F9A') "$answered"
 
     $fake = Join-Path $work 'dotnetapp'; New-Item -ItemType Directory $fake | Out-Null
     Copy-Item "$env:WINDIR\System32\where.exe" (Join-Path $fake 'App.exe')

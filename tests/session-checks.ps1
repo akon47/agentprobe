@@ -13,9 +13,50 @@ function Start-MoreShare([string]$instance, [string[]]$arguments) {
     return $p
 }
 function MoreLine([string]$pattern) { @((AP list).Out -split "`n" | Where-Object { $_ -match $pattern }) | Select-Object -First 1 }
+# The background process answers `stop` and leaves a moment later: until then a command could still reach it.
+function Stop-MoreDaemon { [void](AP stop); Wait-Until { @(Get-NetTCPConnection -LocalPort ([int]$env:AGENTPROBE_PORT) -State Listen -ErrorAction SilentlyContinue).Count -eq 0 } }
+# The banner of a sharing agentprobe, and messages for it as Windows or another program would send them.
+Add-Type -Namespace ApVerify -Name Banner -MemberDefinition @'
+[DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowExW(IntPtr parent, IntPtr after, string cls, string title);
+[DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out int pid);
+[DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+[DllImport("user32.dll")] public static extern IntPtr SendMessageTimeoutW(IntPtr h, uint m, IntPtr w, IntPtr l, uint flags, uint ms, out IntPtr result);
+[DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr h, uint m, IntPtr w, IntPtr l);
+public static IntPtr Of(int pid) {
+  for (var h = FindWindowExW(IntPtr.Zero, IntPtr.Zero, "agentprobe.badge", null); h != IntPtr.Zero; h = FindWindowExW(IntPtr.Zero, h, "agentprobe.badge", null)) { int owner; GetWindowThreadProcessId(h, out owner); if (owner == pid) return h; }
+  return IntPtr.Zero;
+}
+'@
 try {
     $env:AGENTPROBE_INSTANCE = 'verifymore'; $env:AGENTPROBE_PORT = '48658'
     $moreKey = [regex]::Match((AP list).Out, 'key ([0-9A-F]{4}(-[0-9A-F]{4}){3})').Groups[1].Value
+
+    # The developer PC's key is what every shared PC approved. A key file that cannot be read for a moment (here:
+    # another program has it open and lets nobody read, while writing over it would work) is not a reason for a new key.
+    Stop-MoreDaemon
+    $keyFile = Join-Path $moreStates[0] 'controller.key'; $keyWas = [Convert]::ToBase64String([IO.File]::ReadAllBytes($keyFile))
+    $held = [IO.File]::Open($keyFile, 'Open', 'Read', 'Write')
+    try { $r = AP list } finally { $held.Close() }
+    $keyIs = [Convert]::ToBase64String([IO.File]::ReadAllBytes($keyFile))
+    $keyNow = [regex]::Match((AP list).Out, 'key ([0-9A-F]{4}(-[0-9A-F]{4}){3})').Groups[1].Value
+    Check 'a key file that cannot be read right now is left as it is: the background process does not start, and the key is the same afterwards' ($r.Code -ne 0 -and $r.Out -notmatch 'key [0-9A-F]{4}-' -and $keyIs -eq $keyWas -and $keyNow -eq $moreKey) "$($r.Code) $($r.Out)`nkey before $moreKey, after $keyNow"
+
+    # A PC is known by its key's fingerprint, and the import of a key ignores bytes after its end: with any appended the
+    # same key had another fingerprint. The first message of a target is sent here by hand, with such a key and a plain one.
+    function Hello-Answered([byte[]]$key, [byte[]]$session) {
+        $hello = [byte[]](@(0x41, 0x50, 0x52, 0x42, 1) + [BitConverter]::GetBytes([uint16]$key.Length) + $key + [BitConverter]::GetBytes([uint16]$session.Length) + $session + (New-Object byte[] 32))
+        $tcp = New-Object Net.Sockets.TcpClient
+        try {
+            $tcp.Connect('127.0.0.1', [int]$env:AGENTPROBE_PORT); $s = $tcp.GetStream(); $s.ReadTimeout = 60000
+            $all = [byte[]]([BitConverter]::GetBytes([int]$hello.Length) + $hello); $s.Write($all, 0, $all.Length)
+            return $s.Read((New-Object byte[] 4), 0, 4) -gt 0   # 0: closed without an answer
+        } catch [IO.IOException] { return $false } finally { $tcp.Close() }
+    }
+    $k = [Security.Cryptography.CngKey]::Create([Security.Cryptography.CngAlgorithm]::ECDsaP256)
+    $keyStart = [byte[]]@(0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01, 0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00, 0x04)   # how every P-256 public key begins; X and Y follow
+    $plain = [byte[]]($keyStart + $k.Export([Security.Cryptography.CngKeyBlobFormat]::EccPublicBlob)[8..71])
+    $asPlain = Hello-Answered $plain $plain; $asLonger = Hello-Answered ([byte[]]($plain + 0)) $plain
+    Check 'a key with a byte after its end is refused at the first message, where the key alone is answered' ($asPlain -and -not $asLonger) "plain key answered: $asPlain, with a byte appended: $asLonger"
 
     # Workspaces of sessions that were cut off: an old one goes, one that was used lately or has settings in it stays.
     $wf = Join-Path $mt 'agentprobe'
@@ -32,6 +73,19 @@ try {
     else {
         Wait-Until { -not (Test-Path "$wf\work-0ld00000") } 20
         Check 'a workspace nobody used for days is removed at the next start; one used lately and one with remembered settings stay' (-not (Test-Path "$wf\work-0ld00000") -and -not (Test-Path "$wf\work-0ld00000.inuse") -and (Test-Path "$wf\work-new00000\file.txt") -and (Test-Path "$wf\work-kept0000\kept\a.reg")) ((Get-ChildItem $wf).Name -join ', ')
+
+        # ------------------------------------------------------------------ a file that cannot be read; the banner
+        $heldDb = Join-Path $m 'held.db'; Set-Content $heldDb 'data'
+        $lock = [IO.File]::Open($heldDb, 'Open', 'ReadWrite', 'None')
+        $r = AP -t gpu-rig pull $heldDb (Join-Path $m 'held-copy.db')
+        $lock.Close()
+        $next = AP -t gpu-rig exec 'Write-Output still-connected'
+        Check 'pull of a file another program holds is that command''s error (exit 1, naming the file), not a lost connection' ($r.Code -eq 1 -and $r.Out -match '(?m)^pull: .*held\.db' -and $next.Code -eq 0 -and $next.Out -match '(?m)^still-connected$' -and -not (Test-Path (Join-Path $m 'held-copy.db'))) "$($r.Code) $($r.Out)`n$($next.Code) $($next.Out)"
+        # WM_CLOSE is what `taskkill` without /F posts. Sent, not posted: it has been answered when the call returns.
+        Wait-Until { [ApVerify.Banner]::Of($moreShare.Id) -ne [IntPtr]::Zero }
+        $banner = [ApVerify.Banner]::Of($moreShare.Id); $answer = [IntPtr]::Zero
+        [void][ApVerify.Banner]::SendMessageTimeoutW($banner, 0x10, [IntPtr]::Zero, [IntPtr]::Zero, 2, 10000, [ref]$answer)
+        Check 'the banner does not go away when a program asks its window to close' ($banner -ne [IntPtr]::Zero -and [ApVerify.Banner]::Of($moreShare.Id) -eq $banner -and [ApVerify.Banner]::IsWindowVisible($banner)) "banner $banner, now $([ApVerify.Banner]::Of($moreShare.Id))"
 
         # ------------------------------------------------------------------ http
         $webPort = 48677; $web = Join-Path $m 'web.ps1'
@@ -140,6 +194,18 @@ while ($true) {
         $slowest = 0; while (-not $push.HasExited) { $one = [Diagnostics.Stopwatch]::StartNew(); [void](AP -t gpu-rig ls C:\Windows\Fonts --top 1); $slowest = [Math]::Max($slowest, $one.ElapsedMilliseconds) }
         $whole = $clock.ElapsedMilliseconds
         Check 'other commands are answered while a pushed folder is unpacked' ($push.ExitCode -eq 0 -and ($slowest -lt 1000 -or $slowest -lt $whole / 3)) "slowest answer $slowest ms, whole push $whole ms, exit $($push.ExitCode)"
+        # The connection goes while a push is arriving (the background process here is stopped; `list` starts it again
+        # and the target connects again by itself). The push was listed as running for the rest of the session.
+        $f = [IO.File]::Create($big); $f.SetLength(4GB); $f.Close()
+        $push = Start-Process $Exe -ArgumentList '-t', 'gpu-rig', 'push', "`"$big`"", 'cut-off.bin' -WindowStyle Hidden -PassThru; [void]$push.Handle
+        Wait-Until { (AP -t gpu-rig history --last 1).Out -match 'running\s+push ' -or $push.HasExited } 30
+        $early = -not $push.HasExited
+        Stop-MoreDaemon
+        [void]$push.WaitForExit(30000)
+        Wait-Until { MoreLine '^gpu-rig\s' }
+        $h = (AP -t gpu-rig history --last 3).Out
+        Check 'a push cut off by a lost connection is closed in the history (orphaned, exit 1), not left as running' ($early -and $h -match '(?m)orphaned exit 1\s+push ' -and $h -notmatch '(?m)running\s+push ') "cut off in time: $early`n$h"
+        Remove-Item $big -Force
 
         $r = AP -t gpu-rig exec "'x' * 5000 + 'THE-END'"
         $saved = [regex]::Match($r.Out, 'the whole line: (.+?\.txt)\]').Groups[1].Value
@@ -176,11 +242,68 @@ while ($true) {
         [void](AP -t gpu-rig start --name writer "while (`$true) { Set-Content '$kd\a.json' (Get-Date).Ticks -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 50 }")
         [void](AP -t gpu-rig keep "$m\locked.txt")
         $lock = [IO.File]::Open("$m\locked.txt", 'Create', 'ReadWrite', 'None')
+        # A read-only file in the workspace (a pushed build has them) kept the workspace from being deleted, and `end`
+        # had said "workspace removed" before anything was tried.
+        $ws = @((AP -t gpu-rig exec 'Set-Content read-only.txt x; (Get-Item read-only.txt).IsReadOnly = $true; (Get-Location).Path').Out -split "`n")[0].Trim()
         $e = AP -t gpu-rig end
         $lock.Close(); [void]$moreShare.WaitForExit(20000)
         Check 'end puts remembered settings back, after the job that kept writing them was stopped' ($e.Out -match 'put back: .*settings ' -and (KeepState) -eq $was) "$($e.Out)`n$(KeepState)`nwas`n$was"
         Check 'end says what could not be put back' ($e.Out -match 'could NOT be put back: settings \S*locked\.txt') $e.Out
+        Check 'end removes the workspace, read-only files and all, before it says so' ($ws -like "$wf\work-*" -and $e.Out -match 'jobs stopped, workspace removed' -and -not (Test-Path $ws)) "$ws`n$($e.Out)"
         Remove-Item $kk -Recurse -Force
+
+        # ------------------------------------------------------------------ Windows ends the session
+        # Under the same name: it is the same PC with the same key, and the checks after this one need the name to be taken.
+        Wait-Until { -not (MoreLine '^gpu-rig\s') }
+        $moreShare = Start-MoreShare 'verifymore' @('--name', 'gpu-rig')
+        Wait-Until { MoreLine '^gpu-rig\s' }
+        if (-not (MoreLine '^gpu-rig\s')) { Check 'the target for the end-of-session checks connects' $false (AP list).Out }
+        else {
+            # Windows ends the session of the person at the PC (logoff, shutdown). It asks every window, then tells it:
+            # the banner is the window agentprobe has. What Windows sends then is sent here by hand; that Windows sends
+            # it is not something a check can see without logging off.
+            $ls = Join-Path $m 'logoff-settings.txt'; Set-Content $ls 'as it was'
+            [void](AP -t gpu-rig keep $ls); Set-Content $ls 'changed in the session'
+            Wait-Until { [ApVerify.Banner]::Of($moreShare.Id) -ne [IntPtr]::Zero }
+            $banner = [ApVerify.Banner]::Of($moreShare.Id); $may = [IntPtr]::Zero; $answer = [IntPtr]::Zero
+            [void][ApVerify.Banner]::SendMessageTimeoutW($banner, 0x11, [IntPtr]::Zero, [IntPtr]::Zero, 2, 10000, [ref]$may)       # WM_QUERYENDSESSION
+            [void][ApVerify.Banner]::SendMessageTimeoutW($banner, 0x16, [IntPtr]::Zero, [IntPtr]::Zero, 2, 10000, [ref]$answer)    # WM_ENDSESSION, wParam 0: it was called off
+            $calledOff = -not $moreShare.HasExited -and (Get-Content $ls -Raw).Trim() -eq 'changed in the session'
+            [void][ApVerify.Banner]::PostMessageW($banner, 0x16, [IntPtr]1, [IntPtr]::Zero)                                          # WM_ENDSESSION: it ends
+            $left = $moreShare.WaitForExit(60000)
+            Check 'when Windows ends the session, agentprobe puts back what the session changed and closes (and not when the end is called off)' ($may.ToInt64() -eq 1 -and $calledOff -and $left -and (Get-Content $ls -Raw).Trim() -eq 'as it was') "may end: $may, untouched when called off: $calledOff, closed: $left, file: $(Get-Content $ls -Raw)"
+        }
+
+        # ------------------------------------------------------------------ coming back after a reboot
+        # The logon entry runs `share --resume` and nothing else, so the name given with --name was lost. The file a target
+        # writes before a reboot is made here by hand (for a PC with a key of its own), and what the entry runs is run.
+        Add-Type -AssemblyName System.Security
+        $mine = [Security.Cryptography.CngKey]::Import([Security.Cryptography.ProtectedData]::Unprotect([IO.File]::ReadAllBytes((Join-Path $moreStates[0] 'controller.key')), $null, 'CurrentUser'), [Security.Cryptography.CngKeyBlobFormat]::Pkcs8PrivateBlob)
+        $p = New-Object Security.Cryptography.CngKeyCreationParameters; $p.ExportPolicy = [Security.Cryptography.CngExportPolicies]::AllowPlaintextExport
+        $its = [Security.Cryptography.CngKey]::Create([Security.Cryptography.CngAlgorithm]::ECDsaP256, [NullString]::Value, $p)
+        $state = @{
+            controllerKey = [Convert]::ToBase64String([byte[]]($keyStart + $mine.Export([Security.Cryptography.CngKeyBlobFormat]::EccPublicBlob)[8..71])); controllerHost = '127.0.0.1'; controllerPort = [int]$env:AGENTPROBE_PORT
+            targetKey = [Convert]::ToBase64String($its.Export([Security.Cryptography.CngKeyBlobFormat]::Pkcs8PrivateBlob)); label = 'back-rig'; lang = 'en'; expiresUtc = [DateTime]::UtcNow.AddHours(1).ToString('o')
+        } | ConvertTo-Json
+        New-Item -ItemType Directory $moreStates[1] -Force | Out-Null
+        [IO.File]::WriteAllBytes((Join-Path $moreStates[1] 'resume.bin'), [Security.Cryptography.ProtectedData]::Protect([Text.Encoding]::UTF8.GetBytes($state), $null, 'CurrentUser'))
+        $env:AGENTPROBE_INSTANCE = 'verifymoreb'; $env:TEMP = $mt; $env:TMP = $mt
+        try { $back = Start-Minimized $Exe @('share', '--resume') } finally { $env:AGENTPROBE_INSTANCE = 'verifymore'; $env:TEMP = $moreTemp; $env:TMP = $moreTmp }
+        $script:extra += $back
+        Wait-Until { (MoreLine '^back-rig\s') -or $back.HasExited }
+        Check 'a session that resumes after a reboot has the name it was shared under' ([bool](MoreLine '^back-rig\s')) "ended: $($back.HasExited)`n$((AP list).Out)"
+        [void](AP -t back-rig end); [void]$back.WaitForExit(20000)
+        if (-not $back.HasExited) { Stop-Process -Id $back.Id -Force }
+
+        # ------------------------------------------------------------------ sharing that cannot ask
+        # No console to ask in, and neither --yes nor --trust: nothing is shared, and the exit code says so.
+        $env:AGENTPROBE_INSTANCE = 'verifymoreb'
+        $psi = New-Object System.Diagnostics.ProcessStartInfo $Exe, 'share --lang en'
+        $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true; $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true
+        try { $asking = [System.Diagnostics.Process]::Start($psi) } finally { $env:AGENTPROBE_INSTANCE = 'verifymore' }
+        $said = $asking.StandardOutput.ReadToEndAsync(); $ended = $asking.WaitForExit(60000)
+        if (-not $ended) { Stop-Process -Id $asking.Id -Force -ErrorAction SilentlyContinue }
+        Check 'share that cannot ask for approval (no console, no --yes, no --trust) ends with exit 2' ($ended -and $asking.ExitCode -eq 2 -and $said.Result -match 'Cannot ask for approval') "ended: $ended, exit $(if ($ended) { $asking.ExitCode })`n$($said.Result)"
 
         # ------------------------------------------------------------------ another PC under a name that is taken; read-only
         $other = Start-MoreShare 'verifymoreb' @('--name', 'gpu-rig', '--read-only')
@@ -196,7 +319,20 @@ while ($true) {
             }
             $r = AP -t $name http "$base/health"
             Check 'read-only: http with GET is looking' ($r.Code -eq 0) "$($r.Code) $($r.Out)"
-            [void](AP -t $name end)
+            $r = AP -t $name end --remove-exe
+            Check 'read-only: end --remove-exe, which deletes a file of that PC, is refused; the session and the exe stay' ($r.Code -eq 6 -and (Test-Path $Exe) -and -not $other.HasExited -and (MoreLine 'read-only')) "$($r.Code) $($r.Out)"
+
+            # `end` when the workspace cannot be removed: a file in it is held by another program (this one).
+            [void](AP -t $name ls .)   # a relative path: the session gets its workspace
+            $ws = @(Get-ChildItem $wf -Directory -Filter 'work-*' | Where-Object { $_.Name -notin 'work-new00000', 'work-kept0000' })
+            if ($ws.Count -ne 1) { Check 'end: the workspace of the read-only session is found' $false ((Get-ChildItem $wf).Name -join ', ') }
+            else {
+                $lock = [IO.File]::Open((Join-Path $ws[0].FullName 'held.txt'), 'Create', 'ReadWrite', 'None')
+                $e = AP -t $name end
+                [void]$other.WaitForExit(20000); $stays = Test-Path $ws[0].FullName; $lock.Close()
+                Check 'end says that the workspace could not be removed, and why' ($e.Code -eq 0 -and $e.Out -match 'workspace NOT removed \(.*held\.txt.*\): ' -and $e.Out.Contains($ws[0].FullName) -and $e.Out -notmatch 'workspace removed' -and $stays) "$($e.Code) $($e.Out)`nfolder still there: $stays"
+            }
+            if (-not $other.HasExited) { [void](AP -t $name end) }
         }
         [void]$other.WaitForExit(8000)
 
