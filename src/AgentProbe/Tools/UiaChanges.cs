@@ -8,10 +8,17 @@ namespace AgentProbe.Tools;
 /// <summary>What a listing says about one control: <paramref name="Key"/> tells controls apart, <paramref name="Text"/> is its line.</summary>
 internal readonly record struct UiEntry(string Key, string Text);
 
+/// <summary>
+/// What a `ui` listing of a window said, kept for the next <c>--diff</c>: with the options it was made with (two
+/// listings with different ones do not hold the same controls) and what of the window it left out ("" when nothing).
+/// </summary>
+internal sealed record UiListing(DateTime At, List<UiEntry> Entries, string Options, string LeftOut);
+
 /// <summary>The screen right before an input action, to say afterwards what the action changed.</summary>
 internal sealed class UiWatch
 {
     public nint Hwnd;
+    public bool Visible; // the window was shown at this look (a hidden one cannot "go away" under an action)
     public string Title = "";
     public int Pid;
     public string ProcessName = "";
@@ -43,7 +50,7 @@ internal static unsafe partial class UiaTools
     private const int WatchEntries = 400;
     private const int WatchLines = 10;
 
-    private static readonly Dictionary<nint, (DateTime at, List<UiEntry> entries)> Listings = [];
+    private static readonly Dictionary<nint, UiListing> Listings = [];
 
     /// <summary>Tells controls apart across two looks: the type with the id, or with the name when there is no id.</summary>
     private static string KeyOf(Node n) => TypeName(n.Type) + (n.Id.Length > 0 && !n.Id.All(char.IsDigit) ? " #" + n.Id : n.Name.Length > 0 ? " \"" + n.Name + "\"" : "");
@@ -75,7 +82,7 @@ internal static unsafe partial class UiaTools
         if (root == 0) return null;
         var (withClass, withPos) = (_withClass, _withPos);
         var nodes = Walk(automation, root, 30, maxNodes, false, out var deeper, Stopwatch.GetTimestamp() + (long)(2.5 * Stopwatch.Frequency));
-        var timedOut = _walkTimedOut;
+        var timedOut = _walkTimedOut || _walkFailed != 0; // either way not all of it was read
         try
         {
             var list = new List<UiEntry>();
@@ -122,6 +129,7 @@ internal static unsafe partial class UiaTools
         var top = Win32.GetAncestor(hwnd, 2) is var root && root != 0 ? root : hwnd; // GA_ROOT
         var watch = new UiWatch { Hwnd = top, Windows = Noticeable() };
         if (top == 0) return watch;
+        watch.Visible = Win32.IsWindowVisible(top);
         var buf = stackalloc char[300];
         watch.Title = new string(buf, 0, Math.Max(0, Win32.GetWindowText(top, buf, 300)));
         Win32.GetWindowThreadProcessId(top, out watch.Pid);
@@ -473,28 +481,36 @@ internal static unsafe partial class UiaTools
     }
 
     /// <summary>Keeps what a listing of a window said, and returns what the listing before it said (null: there was none).</summary>
-    private static (DateTime at, List<UiEntry> entries)? RememberListing(nint hwnd, List<UiEntry> entries)
+    private static UiListing? RememberListing(nint hwnd, UiListing listing)
     {
         lock (Listings)
         {
-            (DateTime, List<UiEntry>)? earlier = Listings.TryGetValue(hwnd, out var e) ? e : null;
+            var earlier = Listings.GetValueOrDefault(hwnd);
             if (Listings.Count > 40)
             {
                 foreach (var gone in Listings.Keys.Where(h => !Win32.IsWindowVisible(h)).ToList()) Listings.Remove(gone);
             }
 
-            Listings[hwnd] = (DateTime.UtcNow, entries);
+            Listings[hwnd] = listing;
             return earlier;
         }
     }
 
-    private static string DiffListing(string title, List<UiEntry> before, List<UiEntry> after, TimeSpan ago)
+    /// <summary>What differs between two listings of a window that were made with the same options.</summary>
+    private static string DiffListing(string title, UiListing before, UiListing after)
     {
-        var changes = DiffEntries(before, after, null);
+        var changes = DiffEntries(before.Entries, after.Entries, null);
+        var ago = Format.Duration(after.At - before.At);
+
+        // A listing that left part of the window out is compared as far as it goes, and the first line says so: a
+        // control on the other side of that limit is neither "went" nor "appeared", and one that crossed it is both.
+        static string Left(UiListing l) => l.LeftOut.Length > 0 ? l.LeftOut : "nothing";
+        var partly = before.LeftOut.Length + after.LeftOut.Length == 0 ? ""
+            : $" [NOT THE WHOLE WINDOW: the earlier listing left out {Left(before)}, this one {Left(after)}; what changed there is not seen, and a control that crossed such a limit shows as appeared or went]";
         var head = $"window {WindowName(title)}: ";
-        if (changes.Count == 0) return head + $"nothing changed among its {after.Count} listed controls since the last `ui` of it, {Format.Duration(ago)} ago";
+        if (changes.Count == 0) return head + $"nothing changed among its {after.Entries.Count} listed controls since the last `ui` of it, {ago} ago{partly}";
         const int most = 60;
-        return head + $"{changes.Count} change{(changes.Count == 1 ? "" : "s")} since the last `ui` of it, {Format.Duration(ago)} ago (~ reads differently, + appeared, - went)\n" +
+        return head + $"{changes.Count} change{(changes.Count == 1 ? "" : "s")} since the last `ui` of it, {ago} ago (~ reads differently, + appeared, - went){partly}\n" +
                string.Join('\n', changes.Take(most)) + (changes.Count > most ? $"\n… {changes.Count - most} more: `ui` without --diff lists the window as it is now" : "");
     }
 
@@ -523,7 +539,8 @@ internal static unsafe partial class UiaTools
 
     /// <summary>
     /// One control, looked up by name or #id as the actions do it. Status 0: found, with its line (no position)
-    /// and where it is; 1: the window has no such control; 2: the window was not found or could not be read.
+    /// and where it is; 1: the window has no such control; 2: the window was not found or could not be read, or only
+    /// part of it was read and the control is not in that part (which is not "no such control").
     /// </summary>
     public static (int status, string text, RECT rect, nint hwnd, bool offscreen) Probe(string? window, string spec, int nth = 1) => Probe(window, spec, nth, out _);
 
@@ -540,13 +557,29 @@ internal static unsafe partial class UiaTools
             var root = RootFor(automation, window, out var title, out var error, out var hwnd);
             picked = _windowChoice;
             if (root == 0) return (2, error);
-            var nodes = Walk(automation, root, 40, 4000, true, out _);
+            const int most = 4000;
+            var nodes = Walk(automation, root, 40, most, true, out var deeper);
+            var failed = _walkFailed;
             try
             {
                 var all = FindAll(nodes, spec);
                 if (all.Count < nth)
-                    return (1, $"no control '{spec}' in {(title.Length > 0 ? $"window \"{Format.Clip(title, 60)}\"" : $"window 0x{(long)hwnd:X} {UiTools.Describe(hwnd)}")}" +
-                               (all.Count > 0 ? $" (--nth {nth}, and {all.Count} have that name)" : NotFoundHint(nodes, spec)));
+                {
+                    var where = title.Length > 0 ? $"window \"{Format.Clip(title, 60)}\"" : $"window 0x{(long)hwnd:X} {UiTools.Describe(hwnd)}";
+                    var counted = all.Count > 0 ? $" (--nth {nth}, and {all.Count} of the ones read have that name)" : "";
+
+                    // Not found in a search that did not cover the window is not "there is no such control":
+                    // `expect --no-ui` would pass on it, and a control further down is as much there as the first.
+                    var notRead = nodes.Count >= most ? $"only the first {most} controls of {where} were read"
+                        : failed != 0 ? $"part of {where} could not be read ({Hr(failed)})"
+                        : deeper ? $"the controls of {where} below depth 40 were not read"
+                        : null;
+                    if (notRead != null)
+                        return (2, $"{notRead}, and no control '{spec}' is among the ones that were{counted}: the search is INCOMPLETE, whether there is one is not known. " +
+                                   (nodes.Count >= most ? "`ui --grep` searches up to 20000 controls." : failed != 0 ? "Try again." : "`ui --grep --depth N` searches deeper."));
+                    return (1, $"no control '{spec}' in {where}" + (all.Count > 0 ? $" (--nth {nth}, and {all.Count} have that name)" : NotFoundHint(nodes, spec)));
+                }
+
                 var node = all[nth - 1];
                 (rect, found, off) = (node.Rect, hwnd, node.Offscreen || node.Rect.Width <= 0);
                 return (0, Core(node));

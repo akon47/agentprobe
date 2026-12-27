@@ -129,12 +129,31 @@ internal static unsafe partial class UiaTools
         return value;
     }
 
+    /// <summary>
+    /// The first call through <see cref="Out"/> on this thread that failed since this was last set to 0, as its HRESULT.
+    /// "No element" is also what a tree walker answers at the last child, so only this tells "there is none" from
+    /// "it could not be asked" (the control went while its program rebuilt a list, the program did not answer in time).
+    /// </summary>
+    [ThreadStatic]
+    private static int _outFailed;
+
     private static nint Out(nint obj, int slot, nint arg)
     {
         nint result = 0;
-        ((delegate* unmanaged[Stdcall]<nint, nint, nint*, int>)(*(void***)obj)[slot])(obj, arg, &result);
-        return result;
+        var hr = ((delegate* unmanaged[Stdcall]<nint, nint, nint*, int>)(*(void***)obj)[slot])(obj, arg, &result);
+        if (hr >= 0) return result;
+        if (_outFailed == 0) _outFailed = hr;
+        return 0;
     }
+
+    /// <summary>An HRESULT as it is printed, with what the ones UI Automation gives most often mean.</summary>
+    private static string Hr(int hr) => $"0x{hr:X8}" + (uint)hr switch
+    {
+        0x80040201 => ": a control was gone before it could be read", // UIA_E_ELEMENTNOTAVAILABLE
+        0x80131505 => ": the program did not answer in time", // UIA_E_TIMEOUT
+        0x80070005 => ": access denied", // E_ACCESSDENIED
+        _ => "",
+    };
 
     private static nint Pattern(nint element, int patternId, Guid iid)
     {
@@ -216,6 +235,9 @@ internal static unsafe partial class UiaTools
     [ThreadStatic]
     private static bool _walkTimedOut; // the last walk on this thread stopped at its deadline
 
+    [ThreadStatic]
+    private static int _walkFailed; // not 0: the last walk on this thread could not read part of the tree, with this HRESULT
+
     /// <summary>" (selected)", " (checked)", " (expanded)"... as the control reports them; "" for one that reports none.</summary>
     private static string StateOf(Node n)
     {
@@ -259,11 +281,31 @@ internal static unsafe partial class UiaTools
 
     // ---- the work, on its own COM thread with a time limit (a hung app blocks UI Automation calls)
 
-    private static (int code, string text) OnComThread(Func<nint, (int, string)> work, int seconds = 20)
+    /// <summary>
+    /// Where one call stands between reading the window and acting on it. The thread that does the work goes on after
+    /// the caller's time limit (a call into a busy program cannot be taken back), so the two settle here which of
+    /// them was first: the worker moves <see cref="Stage"/> from 0 to 1 right before it acts, the caller from 0 to -1
+    /// when it gives up. Whoever loses does not do its part: an action is never carried out after the caller has
+    /// answered that it was not, and the caller does not say "not done" of one that was begun.
+    /// </summary>
+    private sealed class Gate
+    {
+        public int Stage;
+        public int DoneCode;
+        public volatile string? Done; // what the action answered, once it has come back
+    }
+
+    [ThreadStatic]
+    private static Gate? _gate; // of the call this thread works for
+
+    /// <param name="acts">The work ends in an action on a control (the answer at the time limit then says what became of it).</param>
+    private static (int code, string text) OnComThread(Func<nint, (int, string)> work, int seconds = 20, bool acts = false)
     {
         (int, string) result = (1, "ui: no result");
+        var gate = new Gate();
         var thread = new Thread(() =>
         {
+            _gate = gate;
             CoInitializeEx(0, 0); // multithreaded apartment
             nint automation = 0;
             try
@@ -288,10 +330,15 @@ internal static unsafe partial class UiaTools
             Name = "uia",
         };
         thread.Start();
-        return thread.Join(TimeSpan.FromSeconds(seconds))
-            ? result
-            : (1, $"ui: not finished within {seconds}s; whatever was read so far is not shown. Either the application's UI thread is busy or hung (`windows`, `threads <pid>`), " +
-                  "or the window has more controls than can be read in that time (a smaller --depth, or the HWND of a part of it).");
+        if (thread.Join(TimeSpan.FromSeconds(seconds))) return result;
+        const string why = "Either the application's UI thread is busy or hung (`windows`, `threads <pid>`), or the window has more controls than can be read in that time (a smaller --depth, or the HWND of a part of it).";
+        if (Interlocked.CompareExchange(ref gate.Stage, -1, 0) == 0)
+            return (1, $"ui: not finished within {seconds}s; whatever was read so far is not shown{(acts ? ", and the control was not acted on: nothing was done and nothing will be" : "")}. {why}");
+
+        // The action was begun before the limit. What it answered is the answer; only the look at what it changed is missing.
+        if (gate.Done is { } done)
+            return (gate.DoneCode, $"{done}\n[the look at what changed afterwards did not finish within {seconds}s: the line above is what the action itself answered, and it is not repeated or undone. `ui` or `windows` shows what it led to]");
+        return (1, $"ui: the action was begun within the {seconds}s limit and has not come back: it is not stopped, so it may have taken effect or still do so. Look before repeating it (`ui`, `windows`). {why}");
     }
 
     /// <summary>When several windows had the name: which was taken, for the answer (set by <see cref="RootFor"/> on this thread).</summary>
@@ -338,12 +385,16 @@ internal static unsafe partial class UiaTools
 
         var buf = stackalloc char[300];
         title = new string(buf, 0, Math.Max(0, Win32.GetWindowText(hwnd, buf, 300)));
+        _outFailed = 0;
         var root = Out(automation, 6, hwnd); // ElementFromHandle
         if (root == 0)
         {
-            error = !Win32.IsWindow(hwnd)
-                ? $"ui: that window is gone (0x{(long)hwnd:X} is no window now): it closed before it could be read."
-                : "ui: could not attach to that window (a window of a program with higher rights? run agentprobe elevated on the target).";
+            // Why not is said as UI Automation said it: only "access denied" means a program with higher rights.
+            var hr = _outFailed;
+            error = !Win32.IsWindow(hwnd) ? $"ui: that window is gone (0x{(long)hwnd:X} is no window now): it closed before it could be read."
+                : hr == unchecked((int)0x80070005) ? $"ui: could not attach to that window ({Hr(hr)}): it belongs to a program with higher rights than agentprobe has on the target. `elevate` asks the person there for administrator rights."
+                : hr != 0 ? $"ui: could not attach to that window ({Hr(hr)}). Its controls were not read, which is not the same as it having none; `windows` shows whether it responds."
+                : "ui: could not attach to that window: UI Automation gave no element for it and no reason. Its controls were not read, which is not the same as it having none.";
         }
 
         return root;
@@ -357,15 +408,25 @@ internal static unsafe partial class UiaTools
     }
 
     /// <summary>Depth-first walk of the control view. The caller releases every returned element.</summary>
+    /// <remarks>
+    /// A step to a child or a sibling that fails ends that branch like its last child would, and the walk goes on with
+    /// the rest: <see cref="_walkFailed"/> then has the HRESULT, and what was read is not the whole tree.
+    /// </remarks>
     /// <param name="deadline">A <see cref="System.Diagnostics.Stopwatch"/> timestamp after which the walk stops where it is (0: none); <see cref="_walkTimedOut"/> then says so.</param>
     private static List<Node> Walk(nint automation, nint root, int maxDepth, int maxNodes, bool includeOffscreen, out bool deeper, long deadline = 0)
     {
         deeper = false;
         _walkTimedOut = false;
+        _walkFailed = 0;
+        _outFailed = 0;
         var cutByDepth = false;
         var nodes = new List<Node>();
         var walker = ControlViewWalker(automation);
-        if (walker == 0) return nodes;
+        if (walker == 0)
+        {
+            _walkFailed = unchecked((int)0x80004005); // E_FAIL: nothing was read, which is not a window without controls
+            return nodes;
+        }
 
         void Visit(nint element, int depth)
         {
@@ -416,6 +477,7 @@ internal static unsafe partial class UiaTools
         Visit(root, 0);
         Release(walker);
         deeper = cutByDepth;
+        _walkFailed = _outFailed;
         return nodes;
     }
 
@@ -624,6 +686,7 @@ internal static unsafe partial class UiaTools
         var nth = a.Has("nth") ? a.GetInt("nth", 0) : (int?)null;
         if (nth is < 1) return Task.FromResult(ctx.Fail("ui: --nth wants a number from 1."));
         if (a.Flag("diff") && (isAction || grep != null)) return Task.FromResult(ctx.Fail("ui --diff compares two listings of a window: it goes with `ui [window]`, not with --grep or an action (an action says what changed by itself)."));
+        var depth = a.GetInt("depth", isAction || grep != null ? 40 : 12);
         string? picked = null; // several windows had that name: which one was taken
         var (code, text) = OnComThread(automation =>
         {
@@ -633,25 +696,31 @@ internal static unsafe partial class UiaTools
             picked = _windowChoice;
             if (root == 0) return (2, error);
             var listingTitle = title.Length > 0 ? title : "\0" + $"0x{(long)hwnd:X} [{Format.Clip(UiTools.ClassOf(hwnd), 50)}]"; // a window without a title: by handle and class
-            var nodes = Walk(automation, root, a.GetInt("depth", isAction || grep != null ? 40 : 12), walkLimit, a.Flag("all") || isAction || grep != null, out var deeper);
+            var nodes = Walk(automation, root, depth, walkLimit, a.Flag("all") || isAction || grep != null, out var deeper);
+            var failed = _walkFailed;
             try
             {
                 _mouseOnly = a.Flag("mouse");
-                if (isAction) return Act(ctx, verb, a.Positionals, nodes, nth, hwnd, title, nodes.Count >= walkLimit ? walkLimit : 0, automation, !a.Flag("no-watch"));
+                if (isAction) return Act(ctx, verb, a.Positionals, nodes, nth, hwnd, title, nodes.Count >= walkLimit ? walkLimit : 0, failed, automation, !a.Flag("no-watch"));
                 var entries = grep == null ? new List<UiEntry>() : null;
-                var listing = Render(nodes, listingTitle, grep, a.Flag("all"), max, walkLimit, deeper, a.Flag("items"), entries);
+                var listing = Render(nodes, listingTitle, grep, a.Flag("all"), max, walkLimit, deeper, a.Flag("items"), entries, failed, out var leftOut);
                 if (entries == null) return (0, listing);
-                var earlier = RememberListing(hwnd, entries);
+
+                // What a listing holds depends on how it was asked for: the next --diff must know, or every control
+                // below an earlier --depth 3 would be one that "appeared".
+                var now = new UiListing(DateTime.UtcNow, entries, $"--depth {depth} --max {max}{(a.Flag("all") ? " --all" : "")}{(a.Flag("items") ? " --items" : "")}", leftOut);
+                var earlier = RememberListing(hwnd, now);
                 if (!a.Flag("diff")) return (0, listing);
-                return (0, earlier == null
-                    ? $"[--diff: this is the first `ui` of that window in this session, so there is nothing to compare with; the whole listing follows]\n{listing}"
-                    : DiffListing(listingTitle, earlier.Value.entries, entries, DateTime.UtcNow - earlier.Value.at));
+                if (earlier == null) return (0, $"[--diff: this is the first `ui` of that window in this session, so there is nothing to compare with; the whole listing follows]\n{listing}");
+                if (earlier.Options != now.Options)
+                    return (0, $"[--diff: the last `ui` of that window was made with other options ({earlier.Options}; this one with {now.Options}), and two such listings do not hold the same controls: nothing was compared, the whole listing follows]\n{listing}");
+                return (0, DiffListing(listingTitle, earlier, now));
             }
             finally
             {
                 foreach (var n in nodes) Release(n.Element);
             }
-        }, grep != null ? 60 : isAction ? 30 : 20);
+        }, grep != null ? 60 : isAction ? 30 : 20, isAction && verb != "get");
 
         if (picked != null) text = picked + "\n" + text;
         (code == 0 ? ctx.Out : ctx.Err).WriteLine(text.TrimEnd());
@@ -680,8 +749,10 @@ internal static unsafe partial class UiaTools
             // was cut before it got there, which the answer then says).
             const int most = 60;
             var cutAbove = false;
+            var failedAbove = 0;
             if (walker != 0)
             {
+                _outFailed = 0;
                 var up = Out(walker, 3, element); // GetParentElement
                 while (up != 0 && above.Count < most)
                 {
@@ -690,8 +761,9 @@ internal static unsafe partial class UiaTools
                 }
 
                 cutAbove = up != 0;
+                failedAbove = _outFailed; // the chain ended at a parent that could not be asked, not at the desktop
                 Release(up);
-                if (!cutAbove && above.Count > 0)
+                if (!cutAbove && failedAbove == 0 && above.Count > 0)
                 {
                     Release(above[^1]);
                     above.RemoveAt(above.Count - 1);
@@ -703,13 +775,16 @@ internal static unsafe partial class UiaTools
             for (var i = 0; i < above.Count; i++) sb.Append(Line(Describe(above[i], 0), i)).Append('\n');
 
             inside = Walk(automation, element, depth, 400, true, out var deeper);
+            var failedInside = _walkFailed;
             for (var i = 0; i < inside.Count; i++)
             {
                 var line = Line(inside[i], above.Count + inside[i].Depth);
                 sb.Append(i == 0 ? "> " + line.TrimStart().PadLeft(line.TrimStart().Length + Math.Max(0, (above.Count * 2) - 2)) : line).Append('\n');
             }
 
-            var note = (cutAbove ? $" (only the nearest {most} of what it lies in)" : "") + (inside.Count >= 400 ? " (stopped at 400 controls inside it)" : deeper ? $" (more below depth {depth}: raise --depth)" : "");
+            var note = (cutAbove ? $" (only the nearest {most} of what it lies in)" : failedAbove != 0 ? $" (INCOMPLETE: what it lies in could not be read up to its window, {Hr(failedAbove)})" : "") +
+                       (inside.Count >= 400 ? " (stopped at 400 controls inside it)" : deeper ? $" (more below depth {depth}: raise --depth)" : "") +
+                       (failedInside != 0 ? $" (INCOMPLETE: reading what is inside it failed part way, {Hr(failedInside)})" : "");
             return (0, $"at {x},{y}: '>' marks the control there; above it the {above.Count} it lies in, below it the {Math.Max(0, inside.Count - 1)} inside it{note}; [class] after each type\n" + sb);
         }
         finally
@@ -722,7 +797,9 @@ internal static unsafe partial class UiaTools
     }
 
     /// <param name="entries">When given, filled with what the listing says about each control it lists (for <c>--diff</c>).</param>
-    private static string Render(List<Node> nodes, string title, Regex? grep, bool all, int max, int walkLimit, bool deeper, bool items, List<UiEntry>? entries)
+    /// <param name="failed">Not 0 when the walk could not read part of the tree: its HRESULT.</param>
+    /// <param name="leftOut">In a few words what of the window is not in the listing ("" when it is whole), for <c>--diff</c>.</param>
+    private static string Render(List<Node> nodes, string title, Regex? grep, bool all, int max, int walkLimit, bool deeper, bool items, List<UiEntry>? entries, int failed, out string leftOut)
     {
         _clipped = false;
         var sb = new StringBuilder();
@@ -841,22 +918,34 @@ internal static unsafe partial class UiaTools
             : (matched > shown ? $" of {matched} that match (--max prints more)" : "") +
               (cut ? $" (INCOMPLETE: the search stopped after {walkLimit} controls, there may be more matches; name a smaller window)" : "");
         if (deeper) note += grep == null ? " (more controls exist below the depth limit: raise --depth)" : " (controls below the depth limit were not searched: raise --depth)";
+
+        // A step of the walk failed: what is below or after that control is missing, and nothing else shows it.
+        if (failed != 0) note += $" (INCOMPLETE: part of the window could not be read, {Hr(failed)}; {(grep == null ? "controls are missing here" : "there may be more matches")}, try again)";
+        leftOut = string.Join(" and ", new[]
+        {
+            cut ? $"what comes after the first {walkLimit} controls" : cutLines ? $"what comes after the first {max} lines" : "",
+            deeper ? "what lies below the depth limit" : "",
+            failed != 0 ? "a part that could not be read" : "",
+        }.Where(x => x.Length > 0));
         var what = grep == null ? "controls" : matched > shown ? "matching controls shown" : "controls match";
         var positions = _withPos ? "'@x,y' is each control's center on screen" : "--pos adds positions (@x,y)";
         if (_clipped) positions += "; a long name or value ends in … (cut: `ui get <name>` gives it whole)";
         return $"window {WindowName(title)}: {shown} {what}{note}; {positions}\n" +
-               (shown > 0 ? sb.ToString() : grep != null && (cut || deeper) ? "[no match among the controls that were searched; see the first line for what was not]\n" : "[no control matches]\n");
+               (shown > 0 ? sb.ToString() : grep != null && (cut || deeper || failed != 0) ? "[no match among the controls that were searched; see the first line for what was not]\n" : "[no control matches]\n");
     }
 
     /// <param name="cutAt">Not 0 when only the first that many controls of the window were read.</param>
+    /// <param name="failed">Not 0 when the walk could not read part of the window: its HRESULT.</param>
     /// <param name="watch">Also say what changed on the screen in the moment after the action.</param>
-    private static (int, string) Act(ToolContext ctx, string verb, List<string> positionals, List<Node> nodes, int? nth, nint hwnd, string title, int cutAt, nint automation, bool watch)
+    private static (int, string) Act(ToolContext ctx, string verb, List<string> positionals, List<Node> nodes, int? nth, nint hwnd, string title, int cutAt, int failed, nint automation, bool watch)
     {
         var (code, text, node, several) = ActOn(ctx, verb, positionals, nodes, nth, hwnd, title, watch && verb != "get" ? automation : 0, out var watching);
-        if (code != 0 && watching != null && node != null && watching.Hwnd != 0 && !Win32.IsWindowVisible(watching.Hwnd))
+        if (code != 0 && watching != null && node != null && watching.Hwnd != 0 && watching.Visible && _acted && !Win32.IsWindowVisible(watching.Hwnd))
         {
             // The window went away under the action (a button that closes it, or ends the program): the control
-            // could not answer any more, which is not the same as the action not having run.
+            // could not answer any more, which is not the same as the action not having run. Only when the window
+            // was there before and the control was really called or input sent: a refusal that came before
+            // that (a disabled button of a hidden window) stays the refusal it is.
             code = 0;
             text = $"acted on {TypeName(node.Type)} \"{Format.Clip(node.Name.Length > 0 ? node.Name : node.Id, 50)}\": its window went away during the action, so the control gave no proper answer; the action did run";
         }
@@ -869,6 +958,8 @@ internal static unsafe partial class UiaTools
 
         if (cutAt > 0 && (code != 0 || several > 1))
             text += $"\n[only the first {cutAt} controls of the window were read: there may be more with that name]";
+        if (failed != 0 && (code != 0 || several > 1))
+            text += $"\n[INCOMPLETE: part of the window could not be read ({Hr(failed)}): there may be controls with that name that were not looked at; try again]";
 
         // Several controls have that name: say so, and where the one that was taken is, so a wrong pick shows.
         if (several > 1 && node != null && nth == null)
@@ -917,8 +1008,21 @@ internal static unsafe partial class UiaTools
         }
 
         if (watchWith != 0) watching = Before(watchWith, hwnd);
+
+        // The caller waits only so long, and reading the window (or the look before) may have taken longer: it has
+        // then answered that nothing was done, and nothing is. See Gate.
+        var changes = verb != "get";
+        if (changes && _gate is { } gate && Interlocked.CompareExchange(ref gate.Stage, 1, 0) != 0)
+        {
+            watching?.Process?.Dispose();
+            watching = null;
+            return (1, $"ui {verb}: the time limit passed before the action; nothing was done.", null, 0);
+        }
+
         _scrolledInto = null;
+        _acted = false;
         (code, text) = Do(ctx, verb, positionals, node, nodes, hwnd, title);
+        if (changes && _gate is { } begun) (begun.DoneCode, begun.Done) = (code, text);
         return (code, text, _scrolledInto ?? node, several);
     }
 
@@ -1071,8 +1175,25 @@ internal static unsafe partial class UiaTools
             ? $"ui {verb}: {label} is at {x},{y}, but {wrong}"
             : null;
 
+    /// <summary>
+    /// <see cref="Covered"/>, and also that Windows lets the mouse through to that window: its program may have higher
+    /// rights. <paramref name="unsure"/>: a line for the answer when that could not be told, else "". (Touch needs no
+    /// such look: Windows refuses it with an error.)
+    /// </summary>
+    private static string? OutOfReach(string verb, string label, int x, int y, nint hwnd, string title, out string unsure)
+    {
+        unsure = "";
+        if (Covered(verb, label, x, y, hwnd, title) is { } covered) return covered;
+        var higher = UiTools.HigherRights(hwnd, out var note);
+        if (note != null) unsure = "\n" + note;
+        return higher == null ? null : $"ui {verb}: {label} needs the mouse here, but {higher}";
+    }
+
     [ThreadStatic]
     private static Node? _scrolledInto; // the control as it was after the last action scrolled it into view
+
+    [ThreadStatic]
+    private static bool _acted; // the last action on this thread got as far as calling into the control or sending it input
 
     private static (int, string) Do(ToolContext ctx, string verb, List<string> positionals, Node node, List<Node> nodes, nint hwnd, string title)
     {
@@ -1127,6 +1248,7 @@ internal static unsafe partial class UiaTools
                 if (value == 0) return (1, $"ui set: {label} does not accept text. Click it and use `type` instead.");
                 var before = ReadValue(node.Element);
                 int hr;
+                _acted = true;
                 fixed (char* p = text)
                 {
                     var bstr = SysAllocString(p);
@@ -1164,20 +1286,22 @@ internal static unsafe partial class UiaTools
                 if (node.Offscreen || node.Rect.Width <= 0) return (1, $"ui {verb}: {label} is not visible on screen.{triedToScroll}");
                 var x = (node.Rect.Left + node.Rect.Right) / 2;
                 var y = (node.Rect.Top + node.Rect.Bottom) / 2;
-                if (Covered(verb, label, x, y, hwnd, title) is { } covered) return (1, covered + triedToScroll);
+                if (OutOfReach(verb, label, x, y, hwnd, title, out var unsure) is { } covered) return (1, covered + triedToScroll);
                 ctx.Runtime.Audit.Write($"ui {verb} {label} at {x},{y}");
                 var blocked = UiTools.DisabledWindowAt(x, y); // these two go through the mouse, which a disabled window ignores
-                UiTools.Mouse(x, y, 0x0001);
+                var sent = UiTools.Mouse(x, y, 0x0001);
                 Thread.Sleep(40);
                 var (down, up, times) = verb == "rclick" ? (0x0008u, 0x0010u, 1) : (0x0002u, 0x0004u, 2);
                 for (var i = 0; i < times; i++)
                 {
-                    UiTools.Mouse(x, y, down);
-                    UiTools.Mouse(x, y, up);
+                    sent &= UiTools.Mouse(x, y, down);
+                    sent &= UiTools.Mouse(x, y, up);
                     Thread.Sleep(60);
                 }
 
-                return (0, $"{(verb == "rclick" ? "right-clicked" : "double-clicked")} {label} at {x},{y}{seen}" + (blocked != null ? "\n" + blocked : ""));
+                if (!sent) return (1, $"ui {verb}: {label} at {x},{y}: {UiTools.InputNotTaken}");
+                _acted = true;
+                return (0, $"{(verb == "rclick" ? "right-clicked" : "double-clicked")} {label} at {x},{y}{seen}{unsure}" + (blocked != null ? "\n" + blocked : ""));
             }
 
             default:
@@ -1197,6 +1321,7 @@ internal static unsafe partial class UiaTools
                     if (t == 0) return null;
                     if (!logged) ctx.Runtime.Audit.Write($"ui click {label}");
                     logged = true;
+                    _acted = true;
                     var result = ((delegate* unmanaged[Stdcall]<nint, int>)(*(void***)t)[3])(t);
                     Release(t);
                     if (result < 0)
@@ -1215,6 +1340,7 @@ internal static unsafe partial class UiaTools
                     if (sel == 0) return null;
                     if (!logged) ctx.Runtime.Audit.Write($"ui click {label}");
                     logged = true;
+                    _acted = true;
                     var result = ((delegate* unmanaged[Stdcall]<nint, int>)(*(void***)sel)[3])(sel); // Select
                     Release(sel);
                     if (result < 0)
@@ -1280,8 +1406,9 @@ internal static unsafe partial class UiaTools
                     if (patternId == 10000) hadInvoke = true;
                     if (!logged) ctx.Runtime.Audit.Write($"ui click {label}"); // before the call: a button that opens a dialog may not return for a while
                     logged = true;
+                    _acted = true;
                     if (!ActWithin(p, ActionPatience, out var hr)) // Invoke / Select
-                        return (0, $"{what} {label} (its action has not come back after {ActionPatience.TotalSeconds:0.#}s: the program is still in its click handler, as it is for as long as a dialog it opened there stays open)");
+                        return (0, $"{what} {label} (its action has not come back after {Number(ActionPatience.TotalSeconds)}s: the program is still in its click handler, as it is for as long as a dialog it opened there stays open)");
                     if (hr >= 0) return (0, $"{what} {label}");
                     refused = $" (its own action answered 0x{hr:X8} first, and may have had an effect)";
                 }
@@ -1289,8 +1416,9 @@ internal static unsafe partial class UiaTools
                 BringIntoView();
                 var x = (node.Rect.Left + node.Rect.Right) / 2;
                 var y = (node.Rect.Top + node.Rect.Bottom) / 2;
+                var unsure = "";
                 var unreachable = node.Offscreen || node.Rect.Width <= 0 ? $"ui click: {label} is not visible on screen, and the mouse is the only way here ({why}){refused}.{triedToScroll}"
-                    : Covered(verb, label, x, y, hwnd, title) is { } covered ? covered + refused + triedToScroll
+                    : OutOfReach(verb, label, x, y, hwnd, title, out unsure) is { } covered ? covered + refused + triedToScroll
                     : null;
                 if (unreachable != null)
                 {
@@ -1305,11 +1433,13 @@ internal static unsafe partial class UiaTools
                 // No action of its own: the mouse does it, and a disabled window ignores the mouse.
                 ctx.Runtime.Audit.Write($"ui click {label} at {x},{y} (mouse)");
                 var blocked = UiTools.DisabledWindowAt(x, y);
-                UiTools.Mouse(x, y, 0x0001);
+                var sent = UiTools.Mouse(x, y, 0x0001);
                 Thread.Sleep(40);
-                UiTools.Mouse(x, y, 0x0002);
-                UiTools.Mouse(x, y, 0x0004);
-                return (0, $"clicked {label} at {x},{y} with the mouse ({why}){refused}{seen}" + (blocked != null ? "\n" + blocked : ""));
+                sent &= UiTools.Mouse(x, y, 0x0002);
+                sent &= UiTools.Mouse(x, y, 0x0004);
+                if (!sent) return (1, $"ui click: {label} at {x},{y}: {UiTools.InputNotTaken}{refused}");
+                _acted = true;
+                return (0, $"clicked {label} at {x},{y} with the mouse ({why}){refused}{seen}{unsure}" + (blocked != null ? "\n" + blocked : ""));
             }
         }
     }

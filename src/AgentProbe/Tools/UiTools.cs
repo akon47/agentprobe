@@ -57,12 +57,12 @@ internal static partial class UiTools
             """, WindowsAsync) { Quiet = true },
         new("screenshot", "Desktop", "Capture the screen (or one display/window) to a PNG on the developer PC",
             """
-            screenshot [-o file.png] [--display N] [--window TITLE|HWND [--raise]] [--scale 0.5]
+            screenshot [-o file.png] [--display N | --window TITLE|HWND [--raise]] [--scale 0.5]
                        [--control NAME|#ID [--nth N]] [--region X,Y,W,H] [--diff] [--stats] [--text [--lang TAG]]
               Saved on the developer PC, in its temp folder unless -o says where (the path is printed); open the
               file to look at it. click/drag coordinates refer to the latest screenshot.
               What an image costs to read depends on how many pixels it has, not on its file size: ask for the
-              part you need. --window gives one window, --scale shrinks it, and:
+              part you need. --window gives one window, --scale (0.1 to 1) shrinks it, and:
               --control NAME  only that control (found by name or #id as `ui click` finds it, in --window or
                               the foreground window), with a small margin
               --region X,Y,W,H  only that rectangle of the screen (screen coordinates, as `windows` and
@@ -137,8 +137,14 @@ internal static partial class UiTools
               type has no window of its own, `focus` one first. For Enter or Tab use: key enter / key tab
             """, TypeAsync),
         new("key", "Desktop", "Press a key or shortcut",
-            "key <combo> [more combos...] [--no-watch]     e.g. key ctrl+s   key alt+f4   key win+r   key enter   key ctrl+shift+esc", KeyAsync),
-        new("focus", "Desktop", "Bring a window to the foreground", "focus <TITLE|HWND>", FocusAsync),
+            """
+            key <combo> [more combos...] [--no-watch]     e.g. key ctrl+s   key alt+f4   key win+r   key enter   key ctrl+shift+esc
+              Keys are joined with +; the plus key itself is written plus (key ctrl+plus). A character the keyboard
+              of the target writes with Shift or AltGr is pressed with it (key ? is Shift+/ on a US keyboard); a
+              letter is its key whatever its case (ctrl+S is ctrl+s), and so is a digit in a shortcut with Ctrl, Alt
+              or Win. For text use `type`.
+            """, KeyAsync),
+        new("focus", "Desktop", "Bring a window to the foreground", "focus <TITLE|HWND>     exit 1 when Windows did not bring it to the front", FocusAsync),
     ];
 
     public static unsafe List<WindowInfo> EnumerateWindows()
@@ -870,6 +876,12 @@ internal static partial class UiTools
     {
         var a = ArgParser.Parse(ArgParser.JoinNumbers(args, "--region", 4), ScreenshotFlags);
         if (a.Flag("text") && (a.Flag("diff") || a.Flag("stats") || a.Has("thumb"))) return ctx.Fail("screenshot: --text reads the whole picture; it does not go with --diff, --stats or --thumb.");
+
+        // An option that would not be followed is refused, before a window is raised or a picture taken.
+        if (a.Has("display") && (a.Has("window") || a.Has("control")))
+            return ctx.Fail($"screenshot: --display and {(a.Has("window") ? "--window" : "--control")} are different areas (a window is taken where it is, on whichever display); give one. No picture was taken.");
+        if (a.Has("scale") && a.GetDouble("scale", 1.0) is not (>= 0.1 and <= 1.0))
+            return ctx.Fail($"screenshot: --scale is from 0.1 to 1 (it makes the picture smaller, never larger); {a.Get("scale")} is not. No picture was taken.");
         var monitors = Monitors();
         RECT area;
         string what;
@@ -959,6 +971,7 @@ internal static partial class UiTools
         // --thumb W: a small preview for the dashboard. It must not disturb an agent's work in progress.
         var thumb = a.Has("thumb");
         var scale = thumb ? Math.Clamp(a.GetInt("thumb", 480) / (double)area.Width, 0.05, 1.0) : Math.Clamp(a.GetDouble("scale", 1.0), 0.1, 1.0);
+        var shrunk = scale < 1 ? $" at {scale.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture)}x" : ""; // the same text on every PC, whatever its language writes a decimal with
         var width = Math.Max(1, (int)(area.Width * scale));
         var height = Math.Max(1, (int)(area.Height * scale));
 
@@ -1088,7 +1101,7 @@ internal static partial class UiTools
                 var read = await ScreenText.ReadAsync(temp, a.Get("lang"), ctx.Ct, w => why = w);
                 if (read is not { } text) return ctx.Fail($"screenshot --text: {why}. Nothing was read and no picture was sent.");
                 ctx.Runtime.Audit.Write($"screenshot of {what} (text recognition only, no image)");
-                ctx.Out.WriteLine($"{text.lines.Count} line{(text.lines.Count == 1 ? "" : "s")} of text read in {width}x{height} pixels of {what}{(scale < 1 ? $" at {scale:0.##}x" : "")} by Windows' text recognition ({text.language}); no image sent. " +
+                ctx.Out.WriteLine($"{text.lines.Count} line{(text.lines.Count == 1 ? "" : "s")} of text read in {width}x{height} pixels of {what}{shrunk} by Windows' text recognition ({text.language}); no image sent. " +
                                   "@x,y is the middle of a line on the screen. A reading, not a fact: small or stylized text comes out wrong or is missing.");
                 foreach (var l in text.lines)
                     ctx.Out.WriteLine($"@{area.Left + (int)Math.Round((l.X + (l.Width / 2.0)) / scale)},{area.Top + (int)Math.Round((l.Y + (l.Height / 2.0)) / scale)}  {Format.Clip(l.Text, 300)}");
@@ -1127,7 +1140,7 @@ internal static partial class UiTools
             var top = Array.IndexOf(buckets, buckets.Max());
             static string Share(long part, long whole) => (100.0 * part / whole).ToString("0.#", System.Globalization.CultureInfo.InvariantCulture);
             ctx.Runtime.Audit.Write($"screenshot of {what} (statistics only, no image)");
-            ctx.Out.WriteLine($"{width}x{height} pixels of {what}{(scale < 1 ? $" at {scale:0.##}x" : "")} ({Method(fromScreen)}), no image sent: average color #{sumR / count:X2}{sumG / count:X2}{sumB / count:X2}; " +
+            ctx.Out.WriteLine($"{width}x{height} pixels of {what}{shrunk} ({Method(fromScreen)}), no image sent: average color #{sumR / count:X2}{sumG / count:X2}{sumB / count:X2}; " +
                               $"{Share(black, count)}% near black, {Share(white, count)}% near white; the most common color, about #{((top >> 8) << 4) + 8:X2}{(((top >> 4) & 15) << 4) + 8:X2}{((top & 15) << 4) + 8:X2}, covers {Share(buckets[top], count)}%" +
                               (diffNote.Length > 0 ? "; " + diffNote : ""));
             if (BlackCaveat(area, fromScreen, (double)black / count) is { } caveat) ctx.Out.WriteLine(caveat);
@@ -1146,7 +1159,7 @@ internal static partial class UiTools
         {
             (_shotX, _shotY, _shotScale) = (area.Left, area.Top, scale); // click coordinates follow the agent's own screenshots only
             ctx.Runtime.Audit.Write($"screenshot of {what}");
-            ctx.Out.WriteLine($"{width}x{height} PNG of {what}" + (scale < 1 ? $" at {scale:0.##}x" : "") + $" ({Method(fromScreen)}); click/drag take coordinates in this image");
+            ctx.Out.WriteLine($"{width}x{height} PNG of {what}{shrunk} ({Method(fromScreen)}); click/drag take coordinates in this image");
             if (diffNote.Length > 0) ctx.Out.WriteLine(diffNote);
             if (BlackCaveat(area, fromScreen, NearBlack(pixels)) is { } caveat) ctx.Out.WriteLine(caveat);
             if (itself != null)
@@ -1253,7 +1266,50 @@ internal static partial class UiTools
     private static (int x, int y) ToScreen(double x, double y, bool raw)
         => raw ? ((int)x, (int)y) : (_shotX + (int)Math.Round(x / _shotScale), _shotY + (int)Math.Round(y / _shotScale));
 
-    internal static unsafe void Mouse(int x, int y, uint flags, uint data = 0)
+    /// <summary>For the answer when SendInput took less than it was given: said, not passed over as done.</summary>
+    internal const string InputNotTaken = "Windows did not take the input (SendInput accepted less than was sent): input is blocked now, by another program or because the desktop " +
+                                          "that has the input is not this one (a UAC prompt, the lock screen). What went out before that may be half done.";
+
+    private static int Rank(string? integrity) => integrity switch { "untrusted" => 0, "low" => 1, "medium" => 2, "high" => 3, "system" => 4, _ => -1 };
+
+    private static readonly Lazy<(int rank, string name)> OwnRights = new(() => ProcessDetails.TokenInfo(-1).integrity is { } own ? (Rank(own), own) : (-1, "?")); // -1: this process
+
+    /// <summary>
+    /// Windows drops mouse and keyboard input that a program sends to a window of a program with higher rights than
+    /// its own (an elevated one, seen from an agentprobe that is not), and SendInput reports success all the same:
+    /// "clicked" would be a lie. So the rights are compared before anything is sent. Null when input can go to that
+    /// window, else the refusal. When the rights of its program cannot be read, nothing is refused and
+    /// <paramref name="unsure"/> is a note for the answer.
+    /// </summary>
+    internal static string? HigherRights(nint window, out string? unsure)
+    {
+        unsure = null;
+        var root = Win32.GetAncestor(window, 2) is var top && top != 0 ? top : window; // GA_ROOT
+        var (own, ownName) = OwnRights.Value;
+        if (root == 0 || own is < 0 or >= 4) return null;
+        Win32.GetWindowThreadProcessId(root, out var pid);
+        if (pid == 0 || pid == Environment.ProcessId) return null;
+        string? theirs = null;
+        var process = ProcessDetails.Open(pid);
+        if (process != 0)
+        {
+            theirs = ProcessDetails.TokenInfo(process).integrity;
+            Win32.CloseHandle(process);
+        }
+
+        if (theirs == null)
+        {
+            unsure = $"[the rights of the program of {Describe(root)} could not be read: if it runs with higher rights than agentprobe on the target ({ownName} integrity), Windows dropped this input without an error]";
+            return null;
+        }
+
+        return Rank(theirs) <= own ? null
+            : $"{Describe(root)} belongs to a program that runs with higher rights ({theirs} integrity) than agentprobe on the target ({ownName}): Windows drops mouse and keyboard input sent to it from here, " +
+              "and reports no error. Nothing was sent. `elevate` asks the person at the target to let the session go on with administrator rights.";
+    }
+
+    /// <returns>False when Windows did not take the event.</returns>
+    internal static unsafe bool Mouse(int x, int y, uint flags, uint data = 0)
     {
         var vx = Win32.GetSystemMetrics(76);
         var vy = Win32.GetSystemMetrics(77);
@@ -1265,7 +1321,7 @@ internal static partial class UiTools
         input.mi.dy = (int)Math.Round((y - vy) * 65535.0 / (vh - 1));
         input.mi.mouseData = data;
         input.mi.dwFlags = flags | 0x8000 | 0x4000; // ABSOLUTE | VIRTUALDESK
-        Win32.SendInput(1, &input, sizeof(INPUT));
+        return Win32.SendInput(1, &input, sizeof(INPUT)) == 1;
     }
 
     private static bool Coordinates(ToolContext ctx, ArgParser a, int count, out double[] values)
@@ -1294,6 +1350,10 @@ internal static partial class UiTools
         var a = ArgParser.Parse(args, "double", "screen", "hover", "raise", "no-watch");
         var raw = ExpandAt(a) | a.Flag("screen");
         if (!Coordinates(ctx, a, 2, out var v)) return 2;
+
+        // A button that is not one of the three is refused, not taken for the left one.
+        var button = a.Has("button") ? (a.Get("button") ?? "").ToLowerInvariant() : "left";
+        if (button is not ("left" or "right" or "middle")) return ctx.Fail($"click: --button is left, right or middle; '{a.Get("button")}' is none of them. Nothing was clicked.");
         var (x, y) = ToScreen(v[0], v[1], raw);
         if (OutsideDesktop(x, y, raw) is { } outside) return ctx.Fail("click: " + outside);
         if ((!a.Flag("hover") || a.Has("window")) && !TargetOk(ctx, "click", a, x, y)) return 2; // moving the pointer alone presses nothing
@@ -1301,15 +1361,17 @@ internal static partial class UiTools
         if (a.Flag("hover"))
         {
             // Two steps, so the window under the pointer sees a real movement and not only a jump.
-            Mouse(x - 2, y - 2, 0x0001);
+            var moved = Mouse(x - 2, y - 2, 0x0001);
             await Task.Delay(40, ctx.Ct);
-            Mouse(x, y, 0x0001);
+            moved &= Mouse(x, y, 0x0001);
+            if (!moved) return ctx.Fail("click --hover: " + InputNotTaken);
             ctx.Runtime.Audit.Write($"pointer moved to {x},{y}");
             ctx.Out.WriteLine($"pointer at screen {x},{y}");
             return 0;
         }
 
-        var (down, up) = (a.Get("button") ?? "left").ToLowerInvariant() switch
+        if (HigherRights(RootAt(x, y), out var unsure) is { } higher) return ctx.Fail("click: " + higher);
+        var (down, up) = button switch
         {
             "right" => (0x0008u, 0x0010u),
             "middle" => (0x0020u, 0x0040u),
@@ -1317,17 +1379,24 @@ internal static partial class UiTools
         };
         var blocked = DisabledWindowAt(x, y); // looked at before the click: the click itself may change what is open
         var watch = await WatchAsync(a.Flag("no-watch"), RootAt(x, y));
-        Mouse(x, y, 0x0001); // move
+        var sent = Mouse(x, y, 0x0001); // move
         await Task.Delay(40, ctx.Ct);
         for (var i = 0; i < (a.Flag("double") ? 2 : 1); i++)
         {
-            Mouse(x, y, down);
-            Mouse(x, y, up);
+            sent &= Mouse(x, y, down);
+            sent &= Mouse(x, y, up);
             await Task.Delay(60, ctx.Ct);
         }
 
-        ctx.Runtime.Audit.Write($"click at {x},{y}");
+        ctx.Runtime.Audit.Write($"click at {x},{y}{(sent ? "" : " (Windows did not take all of it)")}");
+        if (!sent)
+        {
+            UiaTools.Drop(watch);
+            return ctx.Fail($"click: at screen {x},{y} on {onWhat}: {InputNotTaken}");
+        }
+
         ctx.Out.WriteLine($"clicked at screen {x},{y} on {onWhat}");
+        if (unsure != null) ctx.Out.WriteLine(unsure);
         await ReportAsync(ctx, watch);
         if (blocked != null) ctx.Out.WriteLine(blocked);
         SystemPrompts.Warn(ctx.Out);
@@ -1593,27 +1662,35 @@ internal static partial class UiTools
         if ((OutsideDesktop(x1, y1, raw) ?? OutsideDesktop(x2, y2, raw)) is { } outside) return ctx.Fail("drag: " + outside);
         if (WrongTarget(x1, y1, 0, "Bring the app to the front first (`focus <its title>`).") is { } wrong) return ctx.Fail("drag: " + wrong);
         if (IsOwnWindow(RootAt(x2, y2))) return ctx.Fail($"drag: {x2},{y2}, where the drag would end, is on agentprobe's own window on the target; nothing was done.");
+        if (HigherRights(RootAt(x1, y1), out var unsure) is { } higher) return ctx.Fail("drag: " + higher);
         var watch = await WatchAsync(a.Flag("no-watch"), RootAt(x1, y1));
-        Mouse(x1, y1, 0x0001);
+        var sent = Mouse(x1, y1, 0x0001);
         await Task.Delay(50, ctx.Ct);
-        Mouse(x1, y1, 0x0002);
+        sent &= Mouse(x1, y1, 0x0002);
         var (x, y) = (x1, y1);
         try
         {
             for (var i = 1; i <= 12; i++)
             {
                 (x, y) = (x1 + ((x2 - x1) * i / 12), y1 + ((y2 - y1) * i / 12));
-                Mouse(x, y, 0x0001);
+                sent &= Mouse(x, y, 0x0001);
                 await Task.Delay(15, ctx.Ct);
             }
         }
         finally
         {
-            Mouse(x, y, 0x0004); // the button is released even if the command is cancelled half way
+            sent &= Mouse(x, y, 0x0004); // the button is released even if the command is cancelled half way
         }
 
-        ctx.Runtime.Audit.Write($"drag {x1},{y1} -> {x2},{y2}");
+        ctx.Runtime.Audit.Write($"drag {x1},{y1} -> {x2},{y2}{(sent ? "" : " (Windows did not take all of it)")}");
+        if (!sent)
+        {
+            UiaTools.Drop(watch);
+            return ctx.Fail($"drag: {x1},{y1} -> {x2},{y2}: {InputNotTaken}");
+        }
+
         ctx.Out.WriteLine($"dragged {x1},{y1} -> {x2},{y2}");
+        if (unsure != null) ctx.Out.WriteLine(unsure);
         await ReportAsync(ctx, watch);
         return 0;
     }
@@ -1622,39 +1699,65 @@ internal static partial class UiTools
     {
         var a = ArgParser.Parse(args, "screen", "no-watch");
         var raw = ExpandAt(a) | a.Flag("screen");
-        if (a.Positionals.Count == 0 || !int.TryParse(a.Positionals[0], out var notches)) return Task.FromResult(ctx.Fail("scroll: how many notches? (negative = down)"));
-        if (a.Positionals.Count >= 3 && double.TryParse(a.Positionals[1], out var px) && double.TryParse(a.Positionals[2], out var py))
+        var invariant = System.Globalization.CultureInfo.InvariantCulture; // 640.5 is the same number on every PC
+        if (a.Positionals.Count == 0 || !int.TryParse(a.Positionals[0], System.Globalization.NumberStyles.Integer, invariant, out var notches)) return Task.FromResult(ctx.Fail("scroll: how many notches? (negative = down)"));
+
+        // A position is two numbers. One number, or words that are none, are refused: scrolling where the pointer
+        // happens to be instead would turn the wheel for another window than the one that was meant.
+        if (a.Positionals.Count is not (1 or 3))
+            return Task.FromResult(ctx.Fail($"scroll: after the notches comes nothing (the wheel turns where the pointer is) or a position, x and y: scroll {notches} 640 400. Nothing was scrolled."));
+
+        // Where the wheel turns: at the position given, else where the pointer is. Everything is checked there
+        // before anything is sent, the move of the pointer included.
+        var known = true;
+        POINT where;
+        if (a.Positionals.Count == 3)
         {
+            if (!double.TryParse(a.Positionals[1], System.Globalization.NumberStyles.Float, invariant, out var px) || !double.TryParse(a.Positionals[2], System.Globalization.NumberStyles.Float, invariant, out var py))
+                return Task.FromResult(ctx.Fail($"scroll: '{a.Positionals[1]} {a.Positionals[2]}' is not a position (two numbers: scroll {notches} 640 400). Nothing was scrolled."));
             var (x, y) = ToScreen(px, py, raw);
             if (OutsideDesktop(x, y, raw) is { } outside) return Task.FromResult(ctx.Fail("scroll: " + outside));
             if (WrongTarget(x, y, 0, "Bring the app to the front first (`focus <its title>`).") is { } wrong) return Task.FromResult(ctx.Fail("scroll: " + wrong));
-            Mouse(x, y, 0x0001);
+            where = new POINT { X = x, Y = y };
         }
-        else if (GetCursorPos(out var at) && IsOwnWindow(RootAt(at.X, at.Y)))
+        else
         {
-            // The wheel turns for the window under the pointer.
-            return Task.FromResult(ctx.Fail("scroll: the pointer is on agentprobe's own window on the target; nothing was done. Give a position: scroll <notches> <x> <y>."));
+            known = GetCursorPos(out where);
+            if (known && IsOwnWindow(RootAt(where.X, where.Y)))
+                return Task.FromResult(ctx.Fail("scroll: the pointer is on agentprobe's own window on the target; nothing was done. Give a position: scroll <notches> <x> <y>."));
         }
 
-        var watch = !a.Flag("no-watch") && GetCursorPos(out var pointer) ? UiaTools.Watch(RootAt(pointer.X, pointer.Y)) : null;
+        var under = known ? RootAt(where.X, where.Y) : 0; // the wheel turns for the window under the pointer
+        if (HigherRights(under, out var unsure) is { } higher) return Task.FromResult(ctx.Fail("scroll: " + higher));
+        var sent = a.Positionals.Count != 3 || Mouse(where.X, where.Y, 0x0001);
+        var watch = !a.Flag("no-watch") && known ? UiaTools.Watch(under) : null;
         var input = default(INPUT);
         input.type = 0;
         input.mi.mouseData = unchecked((uint)(notches * 120));
         input.mi.dwFlags = 0x0800; // WHEEL
-        Win32.SendInput(1, &input, sizeof(INPUT));
+        sent &= Win32.SendInput(1, &input, sizeof(INPUT)) == 1;
+        ctx.Runtime.Audit.Write($"scroll {notches}{(known ? $" at {where.X},{where.Y}" : "")}{(sent ? "" : " (Windows did not take all of it)")}");
+        if (!sent)
+        {
+            UiaTools.Drop(watch);
+            return Task.FromResult(ctx.Fail("scroll: " + InputNotTaken));
+        }
+
         ctx.Out.WriteLine($"scrolled {notches}");
+        if (unsure != null) ctx.Out.WriteLine(unsure);
         if (watch != null) ctx.Out.WriteLine(UiaTools.Report(watch));
         return Task.FromResult(0);
     }
 
-    private static unsafe void Key(ushort vk, ushort scan, uint flags)
+    /// <returns>False when Windows did not take the event.</returns>
+    private static unsafe bool Key(ushort vk, ushort scan, uint flags)
     {
         var input = default(INPUT);
         input.type = 1;
         input.ki.wVk = vk;
         input.ki.wScan = scan;
         input.ki.dwFlags = flags;
-        Win32.SendInput(1, &input, sizeof(INPUT));
+        return Win32.SendInput(1, &input, sizeof(INPUT)) == 1;
     }
 
     /// <summary>Keys go to the foreground window. When that is agentprobe's own, nothing is typed: why, else null.</summary>
@@ -1696,6 +1799,7 @@ internal static partial class UiTools
         var text = string.Join(' ', words);
         if (text.Length == 0) return ctx.Fail("type: no text.");
         if (KeyboardOnOwnWindow() is { } own) return ctx.Fail("type: " + own);
+        if (HigherRights(Win32.GetForegroundWindow(), out var unsure) is { } higher) return ctx.Fail("type: " + higher);
         var watch = await WatchAsync(noWatch, Win32.GetForegroundWindow());
         var typed = 0;
         foreach (var ch in text)
@@ -1709,28 +1813,27 @@ internal static partial class UiTools
                 return ctx.Fail($"type: stopped after {typed} of {text.Length} characters: {stop}");
             }
 
-            typed++;
-            if (ch == '\n')
+            var took = ch switch
             {
-                Key(0x0D, 0, 0);
-                Key(0x0D, 0, 2);
-            }
-            else if (ch == '\t')
+                '\n' => Key(0x0D, 0, 0) & Key(0x0D, 0, 2),
+                '\t' => Key(0x09, 0, 0) & Key(0x09, 0, 2),
+                '\r' => true,
+                _ => Key(0, ch, 4) & Key(0, ch, 4 | 2), // KEYEVENTF_UNICODE
+            };
+            if (!took)
             {
-                Key(0x09, 0, 0);
-                Key(0x09, 0, 2);
-            }
-            else if (ch != '\r')
-            {
-                Key(0, ch, 4); // KEYEVENTF_UNICODE
-                Key(0, ch, 4 | 2);
+                UiaTools.Drop(watch);
+                ctx.Runtime.Audit.Write($"type stopped after {typed} of {text.Length} characters (Windows did not take the input)");
+                return ctx.Fail($"type: stopped after {typed} of {text.Length} characters: {InputNotTaken}");
             }
 
+            typed++;
             await Task.Delay(4, ctx.Ct);
         }
 
         ctx.Runtime.Audit.Write($"type {text.Length} characters");
         ctx.Out.WriteLine($"typed {text.Length} characters");
+        if (unsure != null) ctx.Out.WriteLine(unsure);
         await ReportAsync(ctx, watch);
         return 0;
     }
@@ -1758,8 +1861,13 @@ internal static partial class UiTools
         foreach (var combo in args)
         {
             var keys = new List<ushort>();
-            foreach (var part in combo.Split('+', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            var (needs, digit) = (0, 0); // the modifiers the keyboard layout wants for the characters in this combo, and for a digit in it
+
+            // The plus sign joins the keys, so the plus key has a name; "ctrl++" and a lone "+" mean it too.
+            var spelled = combo == "+" ? "plus" : combo.EndsWith("++", StringComparison.Ordinal) ? combo[..^1] + "plus" : combo;
+            foreach (var word in spelled.Split('+', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
             {
+                var part = word.Equals("plus", StringComparison.OrdinalIgnoreCase) ? "+" : word;
                 if (KeyNames.TryGetValue(part, out var vk)) keys.Add(vk);
                 else if (part.Length > 1 && (part[0] is 'f' or 'F') && int.TryParse(part[1..], out var fn) && fn is >= 1 and <= 24) keys.Add((ushort)(0x70 + fn - 1));
                 else if (part.Length == 1)
@@ -1767,14 +1875,26 @@ internal static partial class UiTools
                     var scan = Win32.VkKeyScanW(part[0]);
                     if (scan == -1) return ctx.Fail($"key: cannot map '{part}'.");
                     keys.Add((ushort)(scan & 0xFF));
+
+                    // The high byte is how that character is written on this keyboard: 1 with Shift, 2 with Ctrl,
+                    // 4 with Alt ("?" is Shift+/ on a US keyboard). Without it `key ?` pressed "/" and said "pressed ?".
+                    // A letter names its key whatever its case: ctrl+S is the shortcut Ctrl+S, not Ctrl+Shift+S. So
+                    // does a digit in a shortcut: ctrl+1 is the key 1 also where 1 is written with Shift (a French
+                    // keyboard). Alone it is the character.
+                    if (char.IsAsciiDigit(part[0])) digit |= (scan >> 8) & 7;
+                    else needs |= (scan >> 8) & (char.IsLetter(part[0]) ? 6 : 7); // a letter that is written with AltGr is no key without it
                 }
                 else return ctx.Fail($"key: unknown key '{part}'.");
             }
 
             if (keys.Count == 0) return ctx.Fail($"key: '{combo}' names no key.");
+            if (!keys.Any(k => k is 0x11 or 0x12 or 0x5B)) needs |= digit;
+            foreach (var (bit, modifier) in new[] { (1, (ushort)0x10), (4, (ushort)0x12), (2, (ushort)0x11) })
+                if ((needs & bit) != 0 && !keys.Contains(modifier)) keys.Insert(0, modifier); // held before the key it belongs to
             combos.Add(keys);
         }
 
+        if (HigherRights(Win32.GetForegroundWindow(), out var unsure) is { } higher) return ctx.Fail("key: " + higher);
         var watch = await WatchAsync(noWatch, Win32.GetForegroundWindow());
         var pressed = 0;
         foreach (var keys in combos)
@@ -1786,13 +1906,13 @@ internal static partial class UiTools
                 return ctx.Fail($"key: stopped after {pressed} of {combos.Count}: {stop}");
             }
 
-            pressed++;
+            var took = true;
             var down = new List<ushort>();
             try
             {
                 foreach (var k in keys)
                 {
-                    Key(k, 0, extended.Contains(k) ? 1u : 0u);
+                    took &= Key(k, 0, extended.Contains(k) ? 1u : 0u);
                     down.Add(k);
                 }
 
@@ -1801,14 +1921,23 @@ internal static partial class UiTools
             finally
             {
                 // Released even when the command is cancelled: a modifier left "held" would corrupt everything typed next.
-                for (var i = down.Count - 1; i >= 0; i--) Key(down[i], 0, 2 | (extended.Contains(down[i]) ? 1u : 0u));
+                for (var i = down.Count - 1; i >= 0; i--) took &= Key(down[i], 0, 2 | (extended.Contains(down[i]) ? 1u : 0u));
             }
 
+            if (!took)
+            {
+                UiaTools.Drop(watch);
+                ctx.Runtime.Audit.Write("key " + string.Join(' ', args.Take(pressed)) + $" (stopped after {pressed} of {combos.Count}: Windows did not take the input)");
+                return ctx.Fail($"key: stopped at '{args[pressed]}', after {pressed} of {combos.Count}: {InputNotTaken}");
+            }
+
+            pressed++;
             await Task.Delay(60, ctx.Ct);
         }
 
         ctx.Runtime.Audit.Write("key " + string.Join(' ', args));
         ctx.Out.WriteLine("pressed " + string.Join(' ', args));
+        if (unsure != null) ctx.Out.WriteLine(unsure);
         await ReportAsync(ctx, watch);
         return 0;
     }
@@ -1821,8 +1950,15 @@ internal static partial class UiTools
         if (choice != null) ctx.Out.WriteLine(choice);
         if (IsOwnWindow(w.Hwnd)) return ctx.Fail("focus: that is agentprobe's own window on the target; it is not brought to the front remotely.");
         await Task.Yield();
-        ctx.Out.WriteLine(BringToFront(w.Hwnd) ? $"focused \"{Format.Clip(w.Title, 60)}\"" : $"asked Windows to focus \"{Format.Clip(w.Title, 60)}\" but it refused (elevated window?)");
-        return 0;
+        if (BringToFront(w.Hwnd))
+        {
+            ctx.Out.WriteLine($"focused \"{Format.Clip(w.Title, 60)}\"");
+            return 0;
+        }
+
+        // Not exit 0: the steps of a `run` file that follow would type into whatever window is in front instead.
+        ctx.Err.WriteLine($"focus: asked Windows to bring \"{Format.Clip(w.Title, 60)}\" to the front but it refused (elevated window?); {Describe(Win32.GetForegroundWindow())} is in front.");
+        return 1;
     }
 
     [LibraryImport("gdi32.dll")]

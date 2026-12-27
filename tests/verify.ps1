@@ -1866,6 +1866,39 @@ if ($State -eq 'min') { $f.WindowState = 'Minimized' }
     $r = AP -t local touch dtap 10 10 --screen --hold 300ms --window 'AP Verify Window'
     Check 'touch dtap --hold: refused, a double tap has a finger''s timing' ($r.Code -ne 0 -and $r.Out -match 'touch dtap: --hold is not one of its options \(a double tap') "$($r.Code) $($r.Out)"
 
+    # A value that is not one of an option's, or that would not be followed, is refused before anything is done: it was
+    # taken for the default without a word (a click with the left button, a turn of the wheel wherever the pointer was).
+    $r = AP -t local click 10 10 --screen --button rigth
+    Check 'click --button with an unknown button: refused, nothing clicked' ($r.Code -eq 2 -and $r.Out -match '--button is left, right or middle' -and $r.Out -match 'Nothing was clicked') "$($r.Code) $($r.Out)"
+    $r = AP -t local scroll 3 640; $r2 = AP -t local scroll 3 abc def
+    Check 'scroll with half a position, or with words for one: refused, nothing scrolled' ($r.Code -eq 2 -and $r.Out -match 'Nothing was scrolled' -and $r2.Code -eq 2 -and $r2.Out -match "'abc def' is not a position") "$($r.Code) $($r.Out) / $($r2.Code) $($r2.Out)"
+    $none = Join-Path $work 'refused.png'
+    $r = AP -t local screenshot --scale 3 -o $none; $r2 = AP -t local screenshot --display 1 --window 'AP Verify Window' -o $none
+    Check 'screenshot --scale above 1, or --display together with --window: refused, no picture' ($r.Code -eq 2 -and $r.Out -match 'from 0\.1 to 1' -and $r2.Code -eq 2 -and $r2.Out -match '--display and --window' -and -not (Test-Path $none)) "$($r.Code) $($r.Out) / $($r2.Code) $($r2.Out)"
+    $r = AP -t local display modes 99; $r2 = AP -t local display modes 1
+    Check 'display modes of a display that is not there: an error, not an empty answer' ($r.Code -eq 2 -and $r.Out -match 'display 99 does not exist' -and ($r2.Code -ne 0 -or $r2.Out -match '(?m)^display 1: ')) "$($r.Code) $($r.Out) / $($r2.Code) $($r2.Out)"
+
+    # Windows off the screen that never take the focus: one with more controls than a look for one control reads, one
+    # whose program goes deaf for longer than `ui click` waits, and one that changes its color all over (session checks).
+    $quietScript = Join-Path $work 'quiet.ps1'; $quietClick = Join-Path $work 'quiet-click.txt'; $quietGo = Join-Path $work 'quiet-go.txt'
+    @'
+param($Mode, $ClickFile, $GoFile)
+Add-Type -ReferencedAssemblies System.Windows.Forms, System.Drawing -TypeDefinition 'public class Quiet : System.Windows.Forms.Form { protected override bool ShowWithoutActivation { get { return true; } } protected override System.Windows.Forms.CreateParams CreateParams { get { var p = base.CreateParams; p.ExStyle |= 0x08000080; return p; } } }'
+$f = New-Object Quiet; $f.Text = "AP Quiet $Mode"; $f.Width = 300; $f.Height = 200; $f.StartPosition = 'Manual'; $f.Left = -4000; $f.Top = -4000; $f.ShowInTaskbar = $false
+$b = New-Object Windows.Forms.Button; $b.Name = 'press'; $b.Text = 'Press'; $b.Add_Click({ [IO.File]::WriteAllText($ClickFile, 'clicked') }); $f.Controls.Add($b)
+if ($Mode -eq 'many') { $l = New-Object Windows.Forms.ListBox; $l.Top = 40; $l.Height = 90; $l.Items.AddRange([object[]](1..5000 | ForEach-Object { "row $_" })); $f.Controls.Add($l) }
+if ($Mode -eq 'flash') { $f.FormBorderStyle = 'None'; $f.Controls.Clear(); $f.BackColor = 'Red' }
+$t = New-Object Windows.Forms.Timer; $t.Interval = 200; $t.Add_Tick({ if ($Mode -eq 'busy' -and (Test-Path $GoFile)) { $t.Stop(); [IO.File]::WriteAllText("$GoFile.seen", 'x'); [Threading.Thread]::Sleep(45000); [IO.File]::WriteAllText("$GoFile.done", 'x') } elseif ($Mode -eq 'flash' -and (Test-Path "$GoFile.flash")) { $t.Stop(); $f.BackColor = 'Blue' } }); $t.Start()
+[Windows.Forms.Application]::Run($f)
+'@ | Set-Content $quietScript -Encoding UTF8
+    $quiet = @(foreach ($mode in 'many', 'busy', 'flash') { Start-Process powershell -ArgumentList '-NoProfile', '-STA', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-File', "`"$quietScript`"", $mode, "`"$quietClick`"", "`"$quietGo`"" -PassThru })
+    $script:extra += $quiet
+    $shown = (AP -t local wait --window 'AP Quiet many' --timeout 90s).Code -eq 0 -and (AP -t local wait --window 'AP Quiet busy' --timeout 90s).Code -eq 0
+    # Whether the look ends at 4000 controls or at its time limit depends on the machine: neither is "gone".
+    $r = AP -t local expect --no-ui 'NoSuchControlZz' --in 'AP Quiet many' --timeout 1s
+    Check 'expect --no-ui in a window with more controls than were read: not "gone", and it says why' ($shown -and $r.Code -eq 1 -and $r.Out -match 'could not be looked in: (only the first 4000 controls|ui: not finished within)') "$($r.Code) $($r.Out)"
+    Stop-Process -Id $quiet[0].Id -Force -ErrorAction SilentlyContinue
+
     # raw input: focus, click by coordinates from the tree, select all, type, press the button with the keyboard
     if (-not $SkipInput) {
     Remove-Item $clickFile -ErrorAction SilentlyContinue
@@ -1884,6 +1917,11 @@ if ($State -eq 'min') { $f.WindowState = 'Minimized' }
         Check 'click + type put the text in the field, backslashes untouched, --no-watch not typed' ((AP -t local ui get '#inputBox' --window 'AP Verify Window').Out -match '=typed 한글 a\\nb @') (AP -t local ui get '#inputBox' --window 'AP Verify Window').Out
         [void](AP -t local key tab); [void](AP -t local key space); Start-Sleep -Milliseconds 500
         Check 'key presses reached the app (button pressed with the keyboard)' ((Test-Path $clickFile) -and ((Get-Content $clickFile -Raw -Encoding UTF8) -eq 'clicked:typed 한글 a\nb')) "file: $(if (Test-Path $clickFile) { Get-Content $clickFile -Raw -Encoding UTF8 })"
+        # A character that is written with Shift, and the plus sign, which joins the keys of a combination.
+        [void](AP -t local click $ex $ey --screen); [void](AP -t local key ctrl+a --no-watch)
+        $r = AP -t local key ? --no-watch; $r2 = AP -t local key plus --no-watch; Start-Sleep -Milliseconds 300
+        $got = (AP -t local ui get '#inputBox' --window 'AP Verify Window').Out
+        Check 'key ? and key plus arrive as those characters, with the Shift they need' ($r.Code -eq 0 -and $r2.Code -eq 0 -and $got -match '=\?\+ @') "$($r.Out) / $($r2.Out) / $got"
     } else { Check 'ui: edit field position' $false $edit }
 
     # Touch: the app must see a finger, not the mouse (Windows marks the mouse messages it makes from touch).
@@ -2692,6 +2730,11 @@ Write-Output 'script-done'
                     $second = AP -t verify ui 'AP Verify Window' --diff
                     $third = AP -t verify ui 'AP Verify Window' --diff
                     Check 'ui --diff: the first look is the whole listing and says why; then only what changed; then nothing' ($first.Out -match 'nothing to compare with' -and $first.Out -match 'Button "Press me"' -and $second.Out -match '1 change since the last `ui` of it' -and $second.Out -match '(?m)^~ Edit.* #inputBox =diff me' -and $second.Out -notmatch 'Press me' -and $third.Out -match 'nothing changed among its \d+ listed controls') "$($first.Out)`n$($second.Out)`n$($third.Out)"
+                    [void](AP -t verify ui 'AP Verify Window' --depth 1)
+                    $r = AP -t verify ui 'AP Verify Window' --diff
+                    Check 'ui --diff after a listing with other options: the whole listing, and no control "appeared"' ($r.Code -eq 0 -and $r.Out -match 'made with other options \(--depth 1 ' -and $r.Out -match 'nothing was compared' -and $r.Out -match 'Button "Press me"' -and $r.Out -notmatch '(?m)^\+ ') $r.Out
+                    [void](AP -t verify ui 'AP Verify Window' --max 3); $r = AP -t verify ui 'AP Verify Window' --max 3 --diff
+                    Check 'ui --diff of listings that were cut: the first line says that it is not the whole window' ($r.Code -eq 0 -and ($r.Out -split "`n")[0] -match 'NOT THE WHOLE WINDOW: the earlier listing left out what comes after the first') $r.Out
                     $d1 = Join-Path $work 'd1.png'; $d2 = Join-Path $work 'd2.png'; $d3 = Join-Path $work 'd3.png'
                     # When the person at the PC changes the window in front meanwhile, the title bar is drawn in another
                     # colour and is rightly part of what changed (the region then starts at 0,0): once more then.
@@ -2714,6 +2757,17 @@ Write-Output 'script-done'
                     } else { Check 'the cover window for the screenshot --diff check appeared' $false '' }
                 }
                 Stop-Process -Id $form2.Id -Force -ErrorAction SilentlyContinue
+
+                # An action whose time limit passed before it was begun is not carried out later: the target lives on after
+                # the answer (a -t local process would not), and the agent would have clicked a second time meanwhile.
+                Remove-Item $quietClick -ErrorAction SilentlyContinue
+                Set-Content $quietGo 'go'; Wait-Until { Test-Path "$quietGo.seen" }
+                $r = AP -t verify ui click Press --window 'AP Quiet busy' --no-watch
+                Wait-Until { Test-Path "$quietGo.done" } 120; Start-Sleep 5
+                Check 'ui click at its time limit: says that nothing was done, and nothing is done later' ($r.Code -ne 0 -and ($r.Out -notmatch 'not finished within' -or $r.Out -match 'nothing was done and nothing will be') -and (Test-Path "$quietGo.done") -and -not (Test-Path $quietClick)) "$($r.Code) $($r.Out) / clicked later: $(Test-Path $quietClick)"
+                $r = AP -t verify ui click Press --window 'AP Quiet busy' --no-watch
+                1..100 | ForEach-Object { if (-not (Test-Path $quietClick)) { Start-Sleep -Milliseconds 100 } }
+                Check 'ui click: the same button is pressed when its program answers again' ($r.Code -eq 0 -and (Test-Path $quietClick)) "$($r.Code) $($r.Out)"
 
                 # MCP: several lines in one `run` are steps.
                 $mp = [System.Diagnostics.Process]::Start($mcp)
@@ -3228,6 +3282,28 @@ $f.Controls.AddRange(@($t, $p, $b, $l, $s)); [void]$f.ShowDialog()
                     $again = (AP -t local ui get '#status' --window 'Learn Test').Out
                     Check 'learn: run with those steps does the same again' ($r.Code -eq 0 -and $first -match '"saved Kim Co / two"' -and $again -match '"saved Kim Co / two"') "first: $first / again: $again / $($r.Out)"
                     Stop-Process -Id $lf.Id -Force -ErrorAction SilentlyContinue
+
+                    # Enter right after the last letter (the text was up to 0.2 s old then), a text that looks like an option,
+                    # and a right-click and a double-click on something without a name.
+                    $lf = & $newForm; $script:extra += $lf
+                    $on = AP -t verify learn on $lf.Id
+                    & $click '#customer'; [void](AP -t local type --no-watch '--' '-report'); [void](AP -t local key enter --no-watch); Start-Sleep 1
+                    $at = (AP -t local ui get '#save' --window 'Learn Test').Out
+                    $bare = if ($at -match '@(\d+),(\d+)') { @(([int]$Matches[1] + 150), [int]$Matches[2]) } else { @(0, 0) }
+                    [void](AP -t local click $bare[0] $bare[1] --screen --button right --no-watch); Start-Sleep 1
+                    [void](AP -t local click $bare[0] $bare[1] --screen --double --no-watch); Start-Sleep 1
+                    $learned = AP -t verify learn off
+                    Stop-Process -Id $lf.Id -Force; Start-Sleep 1
+                    # On a machine that stood still just then the text may be older, and a # line above the step says so.
+                    $whole = $learned.Out -match '(?m)^ui set --window "Learn Test" -- "#customer" "-report"\s*$'
+                    Check 'learn: the text as it was when Enter was pressed, written so that it is not read as an option' ($on.Code -eq 0 -and ($whole -or $learned.Out -match 'may lack the last letters typed') -and $learned.Out -match '(?m)^key enter\s*$') $learned.Out
+                    Check 'learn: a right-click and a double-click on something without a name, by place' ($learned.Out -match "(?m)^click $($bare[0]) $($bare[1]) --screen --button right\s*$" -and $learned.Out -match "(?m)^click $($bare[0]) $($bare[1]) --screen --double\s*$") $learned.Out
+                    Set-Content "$work\learned2.txt" $learned.Out -Encoding UTF8
+                    $lf = & $newForm; $script:extra += $lf
+                    $r = AP -t verify run "$work\learned2.txt"
+                    $again = (AP -t local ui get '#customer' --window 'Learn Test').Out
+                    Check 'learn: run takes those steps too, and the text is in the field' ($r.Code -eq 0 -and ($again -match '=-report @' -or -not $whole)) "$again / $($r.Code) $($r.Out)"
+                    Stop-Process -Id $lf.Id -Force -ErrorAction SilentlyContinue
                 }
                 $r = AP -t verify learn
                 Check 'learn when it is off: says so' ($r.Code -ne 0 -and $r.Out -match 'not on') $r.Out
@@ -3458,6 +3534,19 @@ $t.Add_Tick({ if (Test-Path '__WORK__\rec-go.txt') { $script:t.Stop(); $script:l
                 $r = AP -t verify record
                 Check 'record after stop: an error, nothing is recorded' ($r.Code -ne 0 -and $r.Out -match 'nothing is being recorded') "$($r.Code) $($r.Out)"
                 Stop-Process -Id $rec.Id -Force -ErrorAction SilentlyContinue
+
+                # Looks that got no picture are not looks at which nothing changed; a change of the whole picture is not a new size.
+                Add-Type -Namespace ApVerify -Name ShowWin -MemberDefinition '[DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowW(string c, string t); [DllImport("user32.dll")] static extern bool ShowWindowAsync(IntPtr h, int how); public static bool Set(string title, int how) { return ShowWindowAsync(FindWindowW(null, title), how); }'
+                [void](AP -t verify record start --window 'AP Quiet flash' --interval 100ms --for 5m); Start-Sleep 1
+                [void][ApVerify.ShowWin]::Set('AP Quiet flash', 7)   # SW_SHOWMINNOACTIVE
+                Wait-Until { (AP -t verify record).Out -match 'looks got no picture' }
+                [void][ApVerify.ShowWin]::Set('AP Quiet flash', 4)   # SW_SHOWNOACTIVATE
+                Wait-Until { (AP -t verify record).Out -match 'a picture again' }
+                $r = AP -t verify record
+                Check 'record: looks without a picture are counted in the first line and marked in the timeline' (($r.Out -split "`n")[0] -match '\d+ of \d+ looks got no picture' -and $r.Out -match '(?m)s  ! no picture from here on \(the window is minimized\)' -and $r.Out -match '(?m)s  ! a picture again, after \d+ look' -and $r.Out -notmatch 'nothing changed in what was recorded') $r.Out
+                Set-Content "$quietGo.flash" 'go'; Wait-Until { (AP -t verify record).Out -match '(?m)s  changed.*of the picture|changed its size' }
+                $r = AP -t verify record stop -o (Join-Path $work 'rec-flash')
+                Check 'record: a window that changes all over is a change of 100% of the picture, not a new size' ($r.Out -match '(?m)s  changed.*: 100(\.0)?% of the picture' -and $r.Out -notmatch 'changed its size') $r.Out
 
                 # ------------------------------------------------------------------ history --as-steps and report
                 $stepFile = Join-Path $work 'step-made.txt'

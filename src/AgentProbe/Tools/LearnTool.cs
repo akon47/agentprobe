@@ -15,46 +15,91 @@ namespace AgentProbe.Tools;
 /// This must not become a key logger. Only clicks inside the named program are noted. Typed letters are not looked at:
 /// what counts is what an edit field holds when the person leaves it, which `ui get` could read as well, and never a
 /// password field. Of the keyboard only Enter, Esc, the function keys and shortcuts with Ctrl or Alt are noted, and only
-/// while that program is in front.
+/// while that program is in front. (Tab is seen too, and not noted: it is a moment to read the field that is being left.)
+/// </para>
+/// <para>
+/// Three threads. The hooks hand each click and noted key to the reader and hold it back for a moment
+/// (<see cref="HoldMs"/>): the reader reads what the input is about to change (what the field with the focus holds,
+/// which control is at that point) and lets the hook go. Only then does the program see the input. The worker does
+/// what may take long (counting the controls of that name) and writes the steps, in the order the reader passes them on.
 /// </para>
 /// </summary>
 internal sealed unsafe partial class Learner : IDisposable
 {
-    private readonly record struct Input(DateTime At, uint Message, int X, int Y, uint Key, string Mods);
+    /// <summary>One step line. <paramref name="Window"/>: the window it acts in; <paramref name="Note"/>: what to check about it, printed as a # line above it.</summary>
+    internal sealed record Step(DateTime At, string Line, string? Window = null, string? Note = null);
+
+    /// <summary>A click or key as the hook saw it, with what was read for it. Message 0: nothing was pressed, it only carries steps.</summary>
+    private sealed class Input
+    {
+        public DateTime At;
+        public uint Message;
+        public int X, Y;
+        public uint Key;
+        public string Mods = "";
+        public nint Root; // a mouse button: the window at that point when the hook saw it, before the click did anything
+        public readonly ManualResetEventSlim Read = new(); // set by the reader; the hook waits for it, but not for long
+        public volatile bool Passed; // the hook waited no longer: the program has the input, what is read from now on is read late
+        public bool Ours; // it went to the program that is watched
+        public List<Step> Before = []; // steps that come before this input's own: what was entered in the field that had the focus
+        public UiaTools.Hit? Hit; // a mouse button: the control at that point, or null when none could be read
+        public bool Late; // Hit was read when the click may have taken effect already
+        public bool Moved; // ... and by then another window was at that point: Hit is not what was clicked
+        public string? Failed; // why it could not be read at all
+    }
+
+    /// <summary>
+    /// How long a hook holds an input back for the reader, in ms. A low-level hook that takes long makes the whole PC's
+    /// input lag, and Windows removes one that passes its limit (300 ms by default): this stays far below it.
+    /// </summary>
+    private const int HoldMs = 70;
 
     private static Learner? _current; // the hook callbacks are static functions
-    private readonly BlockingCollection<Input> _inputs = new(2000);
-    private readonly List<(DateTime at, string line)> _steps = [];
-    private readonly Thread _hooks, _worker;
+    private readonly BlockingCollection<Input> _inputs = new(2000); // hooks -> reader
+    private readonly BlockingCollection<Input> _read = new(); // reader -> worker
+    private readonly List<Step> _steps = [];
+    private readonly Dictionary<int, (bool ours, long until)> _ours = []; // the reader's: which processes are the watched program
+    private readonly Thread _hooks, _reader, _worker;
     private uint _hookThread;
     private nint _mouse, _keyboard;
-    private Input _down, _lastClick;
+    private Input? _down, _lastClick; // the worker's
     private volatile bool _stopping;
 
     public Learner(string program, string name)
     {
         (Program, Name) = (program, name);
         _current = this;
-        _worker = new Thread(Work) { IsBackground = true, Name = "learn" };
+        var (reading, working, hooked) = (new ManualResetEventSlim(), new ManualResetEventSlim(), new ManualResetEventSlim());
+        _reader = new Thread(() => Reader(reading)) { IsBackground = true, Name = "learn reader" };
+        _worker = new Thread(() => Work(working)) { IsBackground = true, Name = "learn" };
+        _reader.Start();
         _worker.Start();
-        var ready = new ManualResetEventSlim();
         _hooks = new Thread(() =>
         {
             _hookThread = GetCurrentThreadId();
             _mouse = SetWindowsHookExW(14, &OnMouse, GetModuleHandleW(0), 0);      // WH_MOUSE_LL
             _keyboard = SetWindowsHookExW(13, &OnKey, GetModuleHandleW(0), 0);     // WH_KEYBOARD_LL
-            ready.Set();
+            hooked.Set();
             var msg = stackalloc byte[48];
             while (GetMessageW(msg, 0, 0, 0) > 0) { }
             if (_mouse != 0) UnhookWindowsHookEx(_mouse);
             if (_keyboard != 0) UnhookWindowsHookEx(_keyboard);
         }) { IsBackground = true, Name = "learn hooks" };
-        _hooks.Start();
-        ready.Wait(5000);
-        if (_mouse == 0 || _keyboard == 0)
+
+        // The hooks only once somebody reads what they hand over: each input would wait its whole time for nobody.
+        var automation = reading.Wait(5000) && working.Wait(5000);
+        if (automation)
+        {
+            _hooks.Start();
+            hooked.Wait(5000);
+        }
+
+        if (!automation || _mouse == 0 || _keyboard == 0)
         {
             Dispose();
-            throw new InvalidOperationException("Windows did not let it see the mouse and the keyboard (no interactive desktop?)");
+            throw new InvalidOperationException(automation
+                ? "Windows did not let it see the mouse and the keyboard (no interactive desktop?)"
+                : "UI Automation did not start on the target, and without it a click cannot be told as a control's name");
         }
     }
 
@@ -68,138 +113,271 @@ internal sealed unsafe partial class Learner : IDisposable
 
     public int Passwords { get; private set; }
 
-    public List<(DateTime at, string line)> Steps()
+    public List<Step> Steps()
     {
         lock (_steps) return [.. _steps];
     }
 
-    // ------------------------------------------------------------------ the hooks: they only pass on, Windows waits for them
+    // ------------------------------------------------------------------ the hooks: they pass on and wait a moment, Windows waits for them
 
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
     private static nint OnMouse(int code, nint message, nint data)
     {
-        if (code >= 0 && message is 0x201 or 0x202 or 0x204) // left down, left up, right down
-            _current?._inputs.TryAdd(new Input(DateTime.UtcNow, (uint)message, *(int*)data, *(int*)(data + 4), 0, ""));
+        if (code >= 0 && message is 0x201 or 0x202 or 0x204 && _current is { } learner) // left down, left up, right down
+        {
+            var input = new Input { At = DateTime.UtcNow, Message = (uint)message, X = *(int*)data, Y = *(int*)(data + 4) };
+            var down = message != 0x202;
+            if (down) input.Root = UiTools.RootAt(input.X, input.Y); // now: the click may close that window or open another over it
+            learner.Hand(input, down);
+        }
+
         return CallNextHookEx(0, code, message, data);
     }
 
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
     private static nint OnKey(int code, nint message, nint data)
     {
-        if (code >= 0 && message is 0x100 or 0x104)
+        if (code >= 0 && message is 0x100 or 0x104 && _current is { } learner)
         {
             var key = *(uint*)data;
             static bool Down(int vk) => (GetAsyncKeyState(vk) & 0x8000) != 0;
             var (ctrl, alt, shift) = (Down(0x11), Down(0x12), Down(0x10));
 
             // A letter or a digit without Ctrl or Alt is somebody typing: not looked at. Ctrl and Alt together is how
-            // some keyboards write a character (AltGr).
-            var named = key is 0x0D or 0x1B or (>= 0x70 and <= 0x87);
+            // some keyboards write a character (AltGr). Tab is handed over too, to read the field before it is left.
+            var named = key is 0x0D or 0x1B or 0x09 or (>= 0x70 and <= 0x87);
             var shortcut = ctrl != alt && key is (>= 0x30 and <= 0x39) or (>= 0x41 and <= 0x5A) or 0x2E;
-            if (named || shortcut) _current?._inputs.TryAdd(new Input(DateTime.UtcNow, 0x100, 0, 0, key, (ctrl ? "ctrl+" : "") + (alt ? "alt+" : "") + (shift ? "shift+" : "")));
+            if (named || shortcut)
+                learner.Hand(new Input { At = DateTime.UtcNow, Message = 0x100, Key = key, Mods = (ctrl ? "ctrl+" : "") + (alt ? "alt+" : "") + (shift ? "shift+" : "") }, true);
         }
 
         return CallNextHookEx(0, code, message, data);
     }
 
-    // ------------------------------------------------------------------ what it was
-
-    private void Work() => UiaTools.Learn(automation =>
+    /// <summary>
+    /// Gives an input to the reader and, with <paramref name="hold"/>, keeps it from the program until the reader has
+    /// read what it needs or <see cref="HoldMs"/> have passed. Looked at every 200 ms only, a field's text was up to
+    /// that old when Enter or a click ended it (`report` came out as `repor`), and the control under a click was
+    /// looked up after the click had closed its dialog.
+    /// </summary>
+    private void Hand(Input input, bool hold)
     {
-        UiaTools.Field? field = null;
-        while (!_stopping)
+        if (_stopping || !_inputs.TryAdd(input) || !hold) return;
+        if (!input.Read.Wait(HoldMs)) input.Passed = true;
+    }
+
+    // ------------------------------------------------------------------ the reader: what an input is about to change, read before it does
+
+    private void Reader(ManualResetEventSlim started)
+    {
+        try
         {
-            if (!_inputs.TryTake(out var input, 200))
+            UiaTools.Learn(automation =>
             {
-                field = Follow(automation, field);
-                continue;
-            }
-
-            try
-            {
-                if (input.Message == 0x100)
+                started.Set();
+                UiaTools.Field? field = null;
+                while (!_stopping)
                 {
-                    if (!Ours(Win32.GetForegroundWindow())) continue;
-                    field = Left(field);
-                    Add(input.At, $"key {input.Mods}{KeyName(input.Key)}");
-                }
-                else if (input.Message == 0x202)
-                {
-                    // A press and a release far apart is a drag.
-                    if (_down.Message == 0x201 && Math.Abs(input.X - _down.X) + Math.Abs(input.Y - _down.Y) > 12 && Ours(UiTools.RootAt(_down.X, _down.Y)))
+                    if (!_inputs.TryTake(out var input, 200))
                     {
-                        lock (_steps)
-                            if (_steps.Count > 0 && _steps[^1].at == _down.At) _steps.RemoveAt(_steps.Count - 1);
-                        Add(_down.At, $"drag {_down.X} {_down.Y} {input.X} {input.Y} --screen");
-                    }
-                }
-                else
-                {
-                    var root = UiTools.RootAt(input.X, input.Y);
-                    if (!Ours(root))
-                    {
-                        if (!UiTools.IsOwnWindow(root)) Elsewhere++;
-                        _down = default;
+                        // Nothing is pressed: which field has the focus, and what it holds.
+                        var idle = new Input();
+                        field = Follow(automation, field, idle.Before);
+                        if (idle.Before.Count > 0) Pass(idle);
                         continue;
                     }
 
-                    field = Left(field); // what was typed before this click comes before it
-                    var twice = input.Message == 0x201 && _lastClick.Message == 0x201 && (input.At - _lastClick.At).TotalMilliseconds <= GetDoubleClickTime() && Math.Abs(input.X - _lastClick.X) + Math.Abs(input.Y - _lastClick.Y) <= 8;
-                    if (twice)
+                    if (input.Message != 0x202)
                     {
-                        lock (_steps)
-                            if (_steps.Count > 0 && _steps[^1].line.StartsWith("ui click ", StringComparison.Ordinal)) _steps[^1] = (input.At, "ui dblclick " + _steps[^1].line[9..]);
-                        (_down, _lastClick) = (input, default);
-                        continue;
+                        try
+                        {
+                            field = Prepare(automation, input, field);
+                        }
+                        catch (Exception ex) when (ex is InvalidOperationException or ArgumentException)
+                        {
+                            input.Failed = ex.Message;
+                        }
+                        finally
+                        {
+                            input.Read.Set();
+                        }
                     }
 
-                    (_down, _lastClick) = (input, input);
-                    Add(input.At, UiaTools.StepFor(automation, root, input.X, input.Y, input.Message == 0x204 ? "rclick" : "click"));
+                    Pass(input);
                 }
-            }
-            catch (Exception ex) when (ex is InvalidOperationException or ArgumentException)
-            {
-                Add(input.At, $"# a click at {input.X},{input.Y} could not be read: {ex.Message}");
-            }
+
+                // The field the person is still in counts too.
+                var last = new Input();
+                Left(field, last.Before);
+                if (last.Before.Count > 0) Pass(last);
+            });
+        }
+        finally
+        {
+            _read.CompleteAdding(); // the worker writes what it has and ends
+        }
+    }
+
+    private void Pass(Input input)
+    {
+        try
+        {
+            _read.Add(input);
+        }
+        catch (InvalidOperationException)
+        {
+            // learning was ended while this was still being read: nobody takes it any more
+        }
+    }
+
+    /// <summary>
+    /// What has to be read before the program sees the input, while the hook holds it back: what the field with the
+    /// focus holds (Enter or a click may empty it or close its window), and for a click the control at that point.
+    /// Nothing here may take long; what does is the worker's.
+    /// </summary>
+    private UiaTools.Field? Prepare(nint automation, Input input, UiaTools.Field? field)
+    {
+        var key = input.Message == 0x100;
+        var front = Ours(Win32.GetForegroundWindow());
+        input.Ours = key ? front : Ours(input.Root); // a key goes to the window in front, a click to the one under it
+        if (!input.Ours) return field;
+        if (field != null)
+        {
+            var now = front ? UiaTools.Focused(automation) : null;
+
+            // A read counts only when the hook still held the input when it was done: after that the input may have
+            // changed the field already (Enter empties many a field). Then the text of the last look is kept, and
+            // marked as maybe too old unless the field still holds just that.
+            var same = now != null && now.Same(field);
+            if (!input.Passed) field = same ? field with { Now = now!.Now, Unsure = false } : field;
+            else if (!same || now!.Now != field.Now) field = field with { Unsure = true };
         }
 
-        Left(field);
-    });
-
-    private void Add(DateTime at, string line)
-    {
-        lock (_steps) _steps.Add((at, line));
+        if (!(key && input.Key == 0x09)) field = Left(field, input.Before); // what was entered before this click or key comes before it
+        if (key) return field;
+        input.Hit = UiaTools.HitAt(automation, input.X, input.Y);
+        input.Late = input.Passed;
+        input.Moved = input.Late && UiTools.RootAt(input.X, input.Y) != input.Root;
+        return field;
     }
 
     /// <summary>The edit field that has the focus: remembered with what it held when it got it.</summary>
-    private UiaTools.Field? Follow(nint automation, UiaTools.Field? field)
+    private UiaTools.Field? Follow(nint automation, UiaTools.Field? field, List<Step> into)
     {
         if (!Ours(Win32.GetForegroundWindow())) return field;
         var now = UiaTools.Focused(automation);
-        if (now == null || (field != null && now.Same(field)))
-        {
-            if (now != null && field != null) return field with { Now = now.Now };
-            return now == null ? Left(field) : field;
-        }
-
-        Left(field);
-        if (now.Password) Passwords++;
+        if (now != null && field != null && now.Same(field)) return field with { Now = now.Now, Unsure = false };
+        Left(field, into);
+        if (now is { Password: true }) Passwords++;
         return now;
     }
 
     /// <summary>The person left a field: what they entered is a step.</summary>
-    private UiaTools.Field? Left(UiaTools.Field? field)
+    private static UiaTools.Field? Left(UiaTools.Field? field, List<Step> into)
     {
-        if (field is { Password: false, Now: { } text } && text != field.Before)
-            Add(DateTime.UtcNow, text.Contains('\n') || text.Contains('\r') ? $"# {field.Step("...")}: several lines, which a step cannot hold" : field.Step(text));
+        if (field is not { Password: false, Now: { } text } || text == field.Before) return null;
+        var at = DateTime.UtcNow;
+        if (text.Contains('\n') || text.Contains('\r'))
+            into.Add(new Step(at, $"# {field.Step("...") ?? $"the field {field.Spec} in {field.Window}"}: several lines, which a step cannot hold"));
+        else if (field.Step(text) is { } line)
+            into.Add(new Step(at, line, field.Window, field.Unsure ? "the PC was busy when the next step's text was read: it is what the field held up to 0.2 s before it was left, and may lack the last letters typed" : null));
+        else
+            into.Add(new Step(at, $"# the field {field.Spec} in {field.Window} was given a text that a step line cannot hold (it, or one of those names, has both kinds of quotes); enter it another way. The text: {text}"));
         return null;
     }
 
+    /// <summary>
+    /// Is that a window of the watched program? Asked while a hook holds an input back, so the answer for a process
+    /// is kept for a second: listing all processes for every click takes longer than a click should wait.
+    /// </summary>
     private bool Ours(nint window)
     {
         if (window == 0) return false;
         Win32.GetWindowThreadProcessId(window, out var pid);
-        return ProcessTools.Find(ProcessSnapshot.Take(), Program).Any(p => p.Pid == (int)pid);
+        var now = Environment.TickCount64;
+        if (_ours.TryGetValue(pid, out var known) && now < known.until) return known.ours;
+        var ours = ProcessTools.Find(ProcessSnapshot.Take(), Program).Any(p => p.Pid == pid);
+        if (_ours.Count > 200) _ours.Clear();
+        _ours[pid] = (ours, now + 1000);
+        return ours;
+    }
+
+    // ------------------------------------------------------------------ the worker: what it was, as steps
+
+    private void Work(ManualResetEventSlim started) => UiaTools.Learn(automation =>
+    {
+        started.Set();
+        foreach (var input in _read.GetConsumingEnumerable())
+        {
+            lock (_steps) _steps.AddRange(input.Before);
+            try
+            {
+                if (input.Failed != null)
+                {
+                    Add(new Step(input.At, $"# {(input.Message == 0x100 ? "a key" : $"a click at {input.X},{input.Y}")} could not be read: {input.Failed}"));
+                    if (input.Message != 0x100) (_down, _lastClick) = (null, null); // no step to make a drag or a double-click of
+                }
+                else if (input.Message == 0x100)
+                {
+                    if (input.Ours && input.Key != 0x09) Add(new Step(input.At, $"key {input.Mods}{KeyName(input.Key)}"));
+                }
+                else if (input.Message == 0x202)
+                {
+                    // A press and a release far apart is a drag.
+                    if (_down is { Message: 0x201 } down && Math.Abs(input.X - down.X) + Math.Abs(input.Y - down.Y) > 12)
+                    {
+                        lock (_steps)
+                            if (_steps.Count > 0 && _steps[^1].At == down.At) _steps.RemoveAt(_steps.Count - 1);
+                        Add(new Step(down.At, $"drag {down.X} {down.Y} {input.X} {input.Y} --screen"));
+                    }
+                }
+                else if (input.Message != 0)
+                {
+                    if (!input.Ours)
+                    {
+                        if (!UiTools.IsOwnWindow(input.Root)) Elsewhere++;
+                        _down = null;
+                        continue;
+                    }
+
+                    // The second click of a double-click makes the step of the first one a double-click. When that
+                    // step is not there to change, it is a click of its own: never dropped.
+                    var twice = input.Message == 0x201 && _lastClick is { Message: 0x201 } first && (input.At - first.At).TotalMilliseconds <= GetDoubleClickTime()
+                                && Math.Abs(input.X - first.X) + Math.Abs(input.Y - first.Y) <= 8 && Doubled(first, input);
+                    if (twice)
+                    {
+                        (_down, _lastClick) = (input, null);
+                        continue;
+                    }
+
+                    (_down, _lastClick) = (input, input);
+                    Add(UiaTools.StepFor(automation, input.At, input.Root, input.X, input.Y, input.Message == 0x204 ? "rclick" : "click", input.Hit, input.Late, input.Moved));
+                }
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or ArgumentException)
+            {
+                Add(new Step(input.At, $"# a click at {input.X},{input.Y} could not be read: {ex.Message}"));
+            }
+        }
+    });
+
+    /// <summary>Makes the step of the click before a double-click. False when the last step is not that click's.</summary>
+    private bool Doubled(Input first, Input second)
+    {
+        lock (_steps)
+        {
+            if (_steps.Count == 0 || _steps[^1].At != first.At) return false;
+            var last = _steps[^1];
+            if (last.Line.StartsWith("ui click ", StringComparison.Ordinal)) _steps[^1] = last with { At = second.At, Line = "ui dblclick " + last.Line[9..] };
+            else if (last.Line.StartsWith("click ", StringComparison.Ordinal) && !last.Line.Contains(" --button ", StringComparison.Ordinal)) _steps[^1] = last with { At = second.At, Line = last.Line + " --double" };
+            else return false;
+            return true;
+        }
+    }
+
+    private void Add(Step step)
+    {
+        lock (_steps) _steps.Add(step);
     }
 
     private static string KeyName(uint key) => key switch
@@ -215,6 +393,11 @@ internal sealed unsafe partial class Learner : IDisposable
     {
         _stopping = true;
         if (_hookThread != 0) PostThreadMessageW(_hookThread, 0x12, 0, 0); // WM_QUIT
+
+        // The reader ends with the field the person is still in, then the worker with what is left to write. A reader
+        // that is stuck in a program that does not answer is not waited for: the worker ends with what it has.
+        if (_reader.IsAlive) _reader.Join(3000);
+        _read.CompleteAdding();
         if (_worker.IsAlive) _worker.Join(3000);
         if (_current == this) _current = null;
     }
@@ -249,16 +432,46 @@ internal sealed unsafe partial class Learner : IDisposable
 
 internal static partial class UiaTools
 {
-    /// <summary>An edit field with the focus. Now: what it holds (null for a password field, which is never read).</summary>
-    internal sealed record Field(string Spec, string Window, string Place, bool Password, string? Before, string? Now)
+    /// <summary>
+    /// An edit field with the focus. Now: what it holds (null for a password field, which is never read).
+    /// Unsure: Now could not be read again when the field was left, and is as old as the last look at it.
+    /// </summary>
+    internal sealed record Field(string Spec, string Window, string Place, bool Password, string? Before, string? Now, bool Unsure = false)
     {
         public bool Same(Field other) => Place == other.Place && Spec == other.Spec && Window == other.Window;
 
-        public string Step(string text) => $"ui set {Word(Spec)} {Word(text)} --window {Word(Window)}";
+        /// <summary>The step that enters that text again, or null when a step line cannot hold it (see <see cref="Word"/>).</summary>
+        public string? Step(string text)
+        {
+            if (Word(Spec) is not { } spec || Word(text) is not { } value || WindowArg(Window) is not { } window) return null;
+
+            // A text or a name that begins with - would be read as an option (and the word after it as its value:
+            // `ui set "#args" "-v" --window "My App"` set the text "My App"). After a lone -- nothing is an option.
+            return Spec.StartsWith('-') || text.StartsWith('-') ? $"ui set {window} -- {spec} {value}" : $"ui set {spec} {value} {window}";
+        }
     }
 
-    /// <summary>A word of a step line, in quotes when it needs them.</summary>
-    private static string Word(string text) => text.Length > 0 && !text.Any(c => char.IsWhiteSpace(c) || c is '"' or '\'' or '#' or '>') && text[0] != '-' ? text : text.Contains('"') && !text.Contains('\'') ? $"'{text}'" : $"\"{text.Replace("\"", "\\\"")}\"";
+    /// <summary>The control under a click, as far as a step needs it: how `ui click` names it ("" when it has no name), its kind and its place.</summary>
+    internal sealed record Hit(string Spec, int Type, RECT Rect);
+
+    /// <summary>
+    /// A word of a step line, in quotes when it needs them; null when a step line cannot hold it. `run` splits a line
+    /// at spaces and takes what is between two quotes of one kind as it stands: it knows no escape, so a text with
+    /// both kinds of quotes, or with a line break, cannot be written.
+    /// </summary>
+    private static string? Word(string text)
+    {
+        if (text.Contains('\n') || text.Contains('\r')) return null;
+        if (text.Length > 0 && !text.Any(c => char.IsWhiteSpace(c) || c is '"' or '\'' or '#' or '>') && text[0] != '-') return text;
+        if (!text.Contains('"')) return $"\"{text}\"";
+        return text.Contains('\'') ? null : $"'{text}'";
+    }
+
+    /// <summary>
+    /// <c>--window "Title"</c> for a step line, or null when a step line cannot hold the title. A title that begins
+    /// with - is written <c>--window="-x"</c>: as a word of its own it would be taken for an option.
+    /// </summary>
+    internal static string? WindowArg(string window) => Word(window) is not { } word ? null : window.StartsWith('-') ? "--window=" + word : "--window " + word;
 
     /// <summary>Runs <paramref name="work"/> on this thread with UI Automation at hand.</summary>
     internal static unsafe void Learn(Action<nint> work)
@@ -278,10 +491,25 @@ internal static partial class UiaTools
         }
     }
 
-    private static string WindowSpec(nint root)
+    /// <summary>A window as a step names it: its title, its class when it has none, its handle when it is gone.</summary>
+    private static unsafe string WindowSpec(nint root)
     {
-        var w = UiTools.EnumerateWindows().FirstOrDefault(x => x.Hwnd == root);
-        return w == null ? $"0x{(long)root:X}" : w.Title.Length > 0 ? w.Title : w.Class;
+        // Asked of that one window (not looked up in the list of all windows): this is read while a hook holds an input back.
+        if (!Win32.IsWindow(root)) return $"0x{(long)root:X}";
+        var buf = stackalloc char[512];
+        var title = new string(buf, 0, Math.Max(0, Win32.GetWindowText(root, buf, 512)));
+        return title.Length > 0 ? title : UiTools.ClassOf(root);
+    }
+
+    /// <summary>
+    /// A control's kind, name, id and place, and nothing else: read while a hook holds an input back, so not its
+    /// state or its text (<see cref="Describe"/> reads the text of an edit field, which can be long, and a password).
+    /// </summary>
+    private static unsafe (int type, string name, string id, RECT rect) Glance(nint element)
+    {
+        RECT rect = default;
+        ((delegate* unmanaged[Stdcall]<nint, RECT*, int>)(*(void***)element)[43])(element, &rect); // get_CurrentBoundingRectangle
+        return (Int(element, 21), Bstr(element, 23), Bstr(element, 29), rect);
     }
 
     internal static unsafe Field? Focused(nint automation)
@@ -290,13 +518,13 @@ internal static partial class UiaTools
         if (((delegate* unmanaged[Stdcall]<nint, nint*, int>)(*(void***)automation)[8])(automation, &element) < 0 || element == 0) return null; // GetFocusedElement
         try
         {
-            var n = Describe(element, 0);
-            if (n.Type is not (50004 or 50003 or 50030)) return null; // Edit, ComboBox, Document
+            var (type, name, id, rect) = Glance(element);
+            if (type is not (50004 or 50003 or 50030)) return null; // Edit, ComboBox, Document
             var root = Win32.GetAncestor(Win32.GetForegroundWindow(), 2);
             var password = StateProperty(element, 30019) == 1; // IsPassword
             var text = password ? null : ReadValue(element);
-            var spec = n.Id.Length > 0 && !n.Id.All(char.IsDigit) ? "#" + n.Id : n.Name.Length > 0 ? n.Name : $"@{(n.Rect.Left + n.Rect.Right) / 2},{(n.Rect.Top + n.Rect.Bottom) / 2}";
-            return new Field(spec, WindowSpec(root), $"{n.Rect.Left},{n.Rect.Top}", password, text, text);
+            var spec = id.Length > 0 && !id.All(char.IsDigit) ? "#" + id : name.Length > 0 ? name : $"@{(rect.Left + rect.Right) / 2},{(rect.Top + rect.Bottom) / 2}";
+            return new Field(spec, WindowSpec(root), $"{rect.Left},{rect.Top}", password, text, text);
         }
         finally
         {
@@ -304,60 +532,82 @@ internal static partial class UiaTools
         }
     }
 
-    /// <summary>The step that does again what a click at that point did: the control by its id or name as `ui click` would find it.</summary>
-    internal static unsafe string StepFor(nint automation, nint root, int x, int y, string verb)
+    /// <summary>
+    /// The control at a point, as a click there means it: the text or picture inside a button is not what was meant,
+    /// but the nearest thing around it that can be clicked. Null when UI Automation gives none.
+    /// </summary>
+    internal static unsafe Hit? HitAt(nint automation, int x, int y)
     {
-        var window = WindowSpec(root);
-        string ByPlace(string why) => $"{(verb == "rclick" ? "click --right" : "click")} {x} {y} --screen   # {why}";
         nint element = 0;
-        if (((delegate* unmanaged[Stdcall]<nint, long, nint*, int>)(*(void***)automation)[7])(automation, (uint)x | ((long)y << 32), &element) < 0 || element == 0) return ByPlace("no control is known there");
+        if (((delegate* unmanaged[Stdcall]<nint, long, nint*, int>)(*(void***)automation)[7])(automation, (uint)x | ((long)y << 32), &element) < 0 || element == 0) return null; // ElementFromPoint (the POINT goes by value)
         var walker = ControlViewWalker(automation);
-        Node hit;
         try
         {
-            // The text or picture inside a button is not what was meant: the nearest thing around it that can be clicked.
-            hit = Describe(element, 0);
+            var hit = Glance(element);
             var at = element;
-            for (var i = 0; i < 6 && !Clickable(hit.Type); i++)
+            for (var i = 0; i < 6 && walker != 0 && !Clickable(hit.type); i++)
             {
                 var up = Out(walker, 3, at); // GetParentElement
                 if (at != element) Release(at);
                 at = up;
                 if (up == 0) break;
-                var above = Describe(up, 0);
-                if (above.Type == 50032) break; // the window
-                if (Clickable(above.Type)) hit = above;
+                var above = Glance(up);
+                if (above.type == 50032) break; // the window
+                if (Clickable(above.type)) hit = above;
             }
 
             if (at != 0 && at != element) Release(at);
+            return new Hit(hit.id.Length > 0 && !hit.id.All(char.IsDigit) ? "#" + hit.id : hit.name, hit.type, hit.rect);
         }
         finally
         {
             Release(element);
             Release(walker);
         }
+    }
 
-        var spec = hit.Id.Length > 0 && !hit.Id.All(char.IsDigit) ? "#" + hit.Id : hit.Name;
-        if (spec.Length == 0 || hit.Type == 50032) return ByPlace($"a {TypeName(hit.Type)} without a name in {window}");
+    /// <summary>
+    /// The step that does again what a click at that point did: the control by its id or name as `ui click` would find
+    /// it, or the point itself when it has no name. The control was read before the click took effect
+    /// (<paramref name="hit"/>); which of several controls of that name it is, is counted here, afterwards.
+    /// </summary>
+    /// <param name="late">The control was read when the click may have taken effect already.</param>
+    /// <param name="moved">By then another window was at that point: the control that was read is not the one that was clicked.</param>
+    internal static unsafe Learner.Step StepFor(nint automation, DateTime at, nint root, int x, int y, string verb, Hit? hit, bool late, bool moved)
+    {
+        var window = WindowSpec(root);
+        Learner.Step ByPlace(string why) => new(at, verb == "rclick" ? $"click {x} {y} --screen --button right" : $"click {x} {y} --screen", null, why);
+        if (moved) return ByPlace($"a click in {window}, by its place on the screen: the PC was busy, and when the control could be read another window was at that point");
+        if (hit == null) return ByPlace("no control is known there: by its place on the screen");
+        var spec = hit.Spec;
+        if (spec.Length == 0 || hit.Type == 50032) return ByPlace($"a {TypeName(hit.Type)} without a name in {window}: by its place on the screen");
+        if (Word(spec) is not { } name || WindowArg(window) is not { } windowArg)
+            return ByPlace($"a {TypeName(hit.Type)} in {window} whose name, or the window's title, a step line cannot hold (both kinds of quotes, or a line break): by its place on the screen");
 
         // Which of several, as `ui click` counts them. A click that closed the window leaves nothing to count.
         var nth = "";
+        var note = late ? "the PC was busy: the control of the next step was read after the click, not before it; check that it is the one that was clicked" : null;
         var top = Out(automation, 6, root); // ElementFromHandle
         if (top != 0)
         {
-            var nodes = Walk(automation, top, 40, 3000, false, out _, System.Diagnostics.Stopwatch.GetTimestamp() + System.Diagnostics.Stopwatch.Frequency);
+            const int most = 3000;
+            var nodes = Walk(automation, top, 40, most, false, out _, System.Diagnostics.Stopwatch.GetTimestamp() + System.Diagnostics.Stopwatch.Frequency);
+            var partly = _walkTimedOut || _walkFailed != 0 || nodes.Count >= most;
             var same = FindAll(nodes, spec);
-            if (same.Count > 1)
-            {
-                var place = same.FindIndex(n => n.Rect.Left == hit.Rect.Left && n.Rect.Top == hit.Rect.Top && n.Type == hit.Type);
-                if (place > 0) nth = $" --nth {place + 1}";
-            }
+            var place = same.FindIndex(n => n.Rect.Left == hit.Rect.Left && n.Rect.Top == hit.Rect.Top && n.Type == hit.Type);
+            if (same.Count > 1 && place > 0) nth = $" --nth {place + 1}";
 
+            // Counted in a part of the window, or not found among the ones of that name: the number is not known.
+            var unsure = partly ? "the window has more controls than were counted in a second, so which of several with that name the next step means (--nth) may be off"
+                : same.Count > 1 && place < 0 ? $"{same.Count} controls have that name, and which of them was clicked could not be told: the next step takes the first, check --nth"
+                : null;
+            if (unsure != null) note = note == null ? unsure : note + "; " + unsure;
             foreach (var n in nodes) Release(n.Element);
             if (nodes.Count == 0) Release(top);
         }
 
-        return $"ui {verb} {Word(spec)} --window {Word(window)}{nth}";
+        // A name that begins with - would be read as an option: after a lone -- nothing is.
+        return new(at, spec.StartsWith('-') ? $"ui {verb} {windowArg}{nth} -- {name}" : $"ui {verb} {name} {windowArg}{nth}", window, note);
     }
 
     private static bool Clickable(int type) => type is 50000 or 50002 or 50003 or 50004 or 50005 or 50007 or 50011 or 50013 or 50015 or 50016 or 50019 or 50024 or 50029 or 50030 or 50031 or 50035;
@@ -379,7 +629,11 @@ internal static class LearnTools
               Only that program is noted; clicks elsewhere are counted. Letters typed are not recorded as keys, and a
               password field is never read: a # line says where one was filled in.
               Read the steps before running them: a click on something without a name has a place on the screen
-              instead, a list may look different next time, and checks (`expect`) are for you to add.
+              instead (`click X Y --screen`), a list may look different next time, and checks (`expect`) are for you
+              to add. A # line above a step says what to check about it: a control that was read late because the
+              PC was busy, several controls of one name, a text that a step line cannot hold.
+              While it is on, each click and each noted key is held back for up to 70 ms, so that the field and the
+              control are read as they were before it.
             """, (ctx, args) => Task.FromResult(Learn(ctx, args))) { Quiet = true, LoudVerbs = ["on", "off"] },
     ];
 
@@ -427,24 +681,27 @@ internal static class LearnTools
         }
     }
 
+    /// <summary>A note may name a window or a control whose title has a line break: what follows it would be run as a step.</summary>
+    private static string OneLine(string text) => text.Replace('\r', ' ').Replace('\n', ' ');
+
     private static void Print(TextWriter output, Learner learner)
     {
         var steps = learner.Steps();
-        output.WriteLine($"# done by a person in {learner.Name}, {learner.SinceUtc.ToLocalTime():yyyy-MM-dd HH:mm}; {steps.Count} step{(steps.Count == 1 ? "" : "s")}" +
+        output.WriteLine($"# done by a person in {learner.Name}, {learner.SinceUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm", System.Globalization.CultureInfo.InvariantCulture)}; {steps.Count} step{(steps.Count == 1 ? "" : "s")}" +
                          (learner.Elsewhere > 0 ? $"; {learner.Elsewhere} click{(learner.Elsewhere == 1 ? "" : "s")} in other programs left out" : ""));
         if (learner.Passwords > 0) output.WriteLine($"# a password field had the focus {(learner.Passwords == 1 ? "once" : $"{learner.Passwords} times")}: what was entered is not known; add it yourself");
         var window = "";
-        foreach (var (_, line) in steps)
+        foreach (var step in steps)
         {
-            var at = line.LastIndexOf(" --window ", StringComparison.Ordinal);
-            if (at > 0 && !line.StartsWith('#'))
+            // Before the first step in a window: the window has to be there.
+            if (step.Window is { } w && w != window && UiaTools.WindowArg(w) is { } arg)
             {
-                var w = line[(at + 10)..].Split(" --nth ")[0];
-                if (w != window) output.WriteLine($"wait --window {w} --timeout 30s");
+                output.WriteLine($"wait {arg} --timeout 30s");
                 window = w;
             }
 
-            output.WriteLine(line);
+            if (step.Note != null) output.WriteLine("# " + OneLine(step.Note));
+            output.WriteLine(OneLine(step.Line));
         }
     }
 }

@@ -16,10 +16,12 @@ internal sealed class Recorder : IDisposable
 {
     private sealed record Sample(double At, double Share, RECT Box);
 
-    private sealed record Burst(double From, double To, int Samples, double MaxShare, RECT Box, int Frame);
+    /// <param name="Resized">Not a change that was measured: the picture has another size now, so it could not be compared with the one before.</param>
+    private sealed record Burst(double From, double To, int Samples, double MaxShare, RECT Box, int Frame, bool Resized = false);
 
     private readonly List<Burst> _bursts = [];
     private readonly List<(double at, string text)> _windowEvents = [];
+    private readonly List<(double at, string text)> _gaps = []; // where the looks stopped getting a picture, and where they got one again
     private readonly List<(double at, byte[] pixels, int width, int height)> _frames = [];
     private readonly CancellationTokenSource _stop = new();
     private readonly object _gate = new();
@@ -31,6 +33,7 @@ internal sealed class Recorder : IDisposable
     private readonly TimeSpan _limit;
     private byte[]? _previous;
     private int _width, _height, _samples, _framesDropped;
+    private int _blind, _blindRun, _compared; // looks without a picture (in all, in a row), and pairs of pictures that were compared
     private double _burstFrom = -1, _burstMax;
     private int _burstSamples;
     private RECT _burstBox;
@@ -87,7 +90,12 @@ internal sealed class Recorder : IDisposable
             }
             catch (Exception ex) when (ex is InvalidOperationException or IOException)
             {
-                // one sample lost; the next one usually works
+                // One look lost, and counted as that; the next one usually works.
+                lock (_gate)
+                {
+                    _samples++;
+                    Blind(_clock.Elapsed.TotalSeconds, ex.Message);
+                }
             }
         }
     }
@@ -105,7 +113,18 @@ internal sealed class Recorder : IDisposable
                 return false;
             }
 
-            if (w.Minimized || !w.Visible) return true; // nothing to see now; it may come back
+            if (w.Minimized || !w.Visible)
+            {
+                // Nothing to see now; it may come back. A look all the same: what the window does meanwhile is not seen.
+                lock (_gate)
+                {
+                    _samples++;
+                    Blind(_clock.Elapsed.TotalSeconds, w.Minimized ? "the window is minimized" : "the window is hidden");
+                }
+
+                return true;
+            }
+
             area = w.Rect;
             _self = w;
         }
@@ -132,16 +151,28 @@ internal sealed class Recorder : IDisposable
             foreach (var (hwnd, w) in _windows.Where(kv => !windows.ContainsKey(kv.Key)))
                 _windowEvents.Add((at, $"- window \"{Format.Clip(w.title, 60)}\" ({w.process}) went"));
             _windows = windows;
-            if (pixels == null) return true;
+            if (pixels == null)
+            {
+                Blind(at, "Windows gave none: a locked screen, another desktop, or no memory for it");
+                return true;
+            }
+
+            if (_blindRun > 0)
+            {
+                _gaps.Add((at, $"! a picture again, after {_blindRun} look{(_blindRun == 1 ? "" : "s")} without one: a change noted from here on may have happened at any time in between"));
+                _blindRun = 0;
+            }
 
             if (_previous == null || width != _width || height != _height)
             {
                 // The first picture, or the window has another size now: a new start for comparing.
-                if (_previous != null) _bursts.Add(new Burst(at, at, 1, 100, new RECT { Right = width, Bottom = height }, Keep(at, pixels, width, height)));
+                if (_previous != null) _bursts.Add(new Burst(at, at, 1, 100, new RECT { Right = width, Bottom = height }, Keep(at, pixels, width, height), Resized: true));
                 else Keep(at, pixels, width, height);
                 (_previous, _width, _height) = (pixels, width, height);
                 return true;
             }
+
+            _compared++;
 
             int minX = width, minY = height, maxX = -1, maxY = -1;
             long changed = 0;
@@ -181,6 +212,16 @@ internal sealed class Recorder : IDisposable
         }
 
         return true;
+    }
+
+    /// <summary>
+    /// A look that got no picture. It is counted and, where a run of them begins, a line of the timeline: a recording
+    /// that saw nothing must not read as one in which nothing changed. The caller holds the gate and has counted the look.
+    /// </summary>
+    private void Blind(double at, string why)
+    {
+        _blind++;
+        if (_blindRun++ == 0) _gaps.Add((at, $"! no picture from here on ({why}): what changes now is not seen"));
     }
 
     private void CloseBurst(double at, byte[]? settled)
@@ -233,14 +274,17 @@ internal sealed class Recorder : IDisposable
         {
             var sb = new StringBuilder();
             var seconds = _clock.Elapsed.TotalSeconds;
-            sb.Append($"recorded {What} for {T(seconds)}, a look every {Format.Duration(_interval)} ({_samples} looks{(Scale < 1 ? $", at {Scale.ToString("0.##", CultureInfo.InvariantCulture)}x" : "")}): " +
-                      $"{_bursts.Count} change{(_bursts.Count == 1 ? "" : "s")} of the picture, {_windowEvents.Count} window{(_windowEvents.Count == 1 ? "" : "s")} came or went" +
+            // Without two pictures to compare, "0 changes" would be a guess.
+            var unknown = _compared == 0 && _bursts.Count == 0;
+            sb.Append($"recorded {What} for {T(seconds)}, a look every {Format.Duration(_interval)} ({(_blind > 0 ? $"{_blind} of {_samples} looks got no picture" : $"{_samples} looks")}{(Scale < 1 ? $", at {Scale.ToString("0.##", CultureInfo.InvariantCulture)}x" : "")}): " +
+                      (unknown ? "no two pictures to compare, so whether the picture changed is NOT KNOWN" : $"{_bursts.Count} change{(_bursts.Count == 1 ? "" : "s")} of the picture") + $", {_windowEvents.Count} window{(_windowEvents.Count == 1 ? "" : "s")} came or went" +
                       (_ended != null && _ended != "stopped" ? $"; {_ended}" : _ended == null ? "; still recording" : "") + "\n");
             if (FromScreen) sb.Append("The window did not draw itself when asked (or does not answer, or Windows scales it), so it was cut out of the screen: what lay in front of it is in these pictures and counts as change.\n");
             sb.Append($"A change shorter than {Format.Duration(_interval)} between two looks is not seen. Times are from the start of the recording.\n");
 
             var lines = new List<(double at, string text)>();
             lines.AddRange(_windowEvents.Select(e => (e.at, $"{T(e.at),7}  {e.text}")));
+            lines.AddRange(_gaps.Select(e => (e.at, $"{T(e.at),7}  {e.text}")));
             for (var i = 0; i < _bursts.Count; i++)
             {
                 var b = _bursts[i];
@@ -255,14 +299,17 @@ internal sealed class Recorder : IDisposable
                     continue;
                 }
 
-                var share = b.MaxShare >= 99.95 ? "the window changed its size" : $"{(b.MaxShare < 0.1 ? "under 0.1" : Format.Pct(b.MaxShare))}% of the picture";
+                // A picture that changed all over is a change like any other (a new page, a theme, a video): only
+                // one that could not be compared for its size is "changed its size".
+                var share = b.Resized ? "the window changed its size" : $"{(b.MaxShare < 0.1 ? "under 0.1" : Format.Pct(b.MaxShare))}% of the picture";
                 var span = b.Samples > 1 ? $"{T(b.From)}-{T(b.To)}" : T(b.From);
-                lines.Add((b.From, $"{span,7}  changed{(b.Samples > 2 ? $" over {b.Samples} looks (it kept moving)" : "")}: {share}{(b.MaxShare >= 99.95 ? "" : ", " + where)}" + (b.Frame > 0 ? $"  -> frame {b.Frame}" : "")));
+                lines.Add((b.From, $"{span,7}  changed{(b.Samples > 2 ? $" over {b.Samples} looks (it kept moving)" : "")}: {share}{(b.Resized ? "" : ", " + where)}" + (b.Frame > 0 ? $"  -> frame {b.Frame}" : "")));
             }
 
             foreach (var (_, text) in lines.OrderBy(l => l.at).Take(80)) sb.Append(text).Append('\n');
             if (lines.Count > 80) sb.Append($"… {lines.Count - 80} more lines\n");
-            if (lines.Count == 0) sb.Append("nothing changed in what was recorded\n");
+            if (_bursts.Count == 0 && _windowEvents.Count == 0 && !unknown)
+                sb.Append(_blind > 0 ? "nothing changed between the pictures that were taken; what happened during the looks without one is not known\n" : "nothing changed in what was recorded\n");
             if (_framesDropped > 0) sb.Append($"(pictures are kept for the first {MaxFrames} changes; {_framesDropped} later ones have none)\n");
             return sb.ToString();
         }
@@ -275,7 +322,7 @@ internal sealed class Recorder : IDisposable
     {
         lock (_gate)
         {
-            var folder = Path.Combine(parent, $"record-{DateTime.Now:yyyyMMdd-HHmmss}");
+            var folder = Path.Combine(parent, "record-" + DateTime.Now.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture));
             Directory.CreateDirectory(folder);
             for (var i = 0; i < _frames.Count; i++)
             {
@@ -307,7 +354,9 @@ internal static class RecordTools
               Start it, do the thing (or let it run), read the timeline. `record stop` sends the pictures (frame 1
               is the start, a later frame is how it looked when a change had settled; at most 24) to the developer
               PC: look only at the frame a line points to. It stops by itself after --for (default 2m, at most 10m).
-              A large area is recorded smaller (the answer says at which scale); --scale sets it.
+              A large area is recorded smaller (the answer says at which scale); --scale sets it (0.1 to 1).
+              A look that got no picture (a locked screen, a minimized window) is counted in the first line and
+              marked with ! where it begins and ends: what changed meanwhile is not seen.
             """, RecordAsync),
     ];
 
@@ -355,7 +404,8 @@ internal static class RecordTools
                 if (limit > TimeSpan.FromMinutes(10)) limit = TimeSpan.FromMinutes(10);
 
                 // Each look is a picture in memory: a large area is recorded smaller, about 1.5 megapixels at most.
-                var scale = a.Has("scale") ? Math.Clamp(a.GetDouble("scale", 1), 0.1, 1) : Math.Min(1, Math.Sqrt(1_500_000.0 / ((double)area.Width * area.Height)));
+                var scale = a.Has("scale") ? a.GetDouble("scale", 1) : Math.Min(1, Math.Sqrt(1_500_000.0 / ((double)area.Width * area.Height)));
+                if (scale is not (>= 0.1 and <= 1)) return ctx.Fail($"record: --scale takes a number from 0.1 to 1 (it only makes the pictures smaller), not '{a.Get("scale")}'. Nothing is recorded.");
                 if (!a.Has("scale") && scale > 0.9) scale = 1;
                 recorder?.Dispose();
                 ctx.Runtime.Recorder = recorder = new Recorder(what, hwnd, area, scale, interval, limit);

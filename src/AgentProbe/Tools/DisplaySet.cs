@@ -103,8 +103,9 @@ internal static partial class DisplayTools
             var runtime = ctx.Runtime;
             change.Timer = new Timer(_ =>
             {
-                Back(change, runtime);
-                runtime.Audit.Write($"display {d.Number}: back as it was");
+                // Nobody reads an answer here: the activity log is the only place that can say it did not work.
+                var left = Back(change, runtime);
+                runtime.Audit.Write(left == null ? $"display {d.Number}: back as it was" : $"display {d.Number}: {left}");
             }, null, wait, Timeout.InfiniteTimeSpan);
         }
 
@@ -137,9 +138,15 @@ internal static partial class DisplayTools
 
     private static int ListModes(ToolContext ctx, ArgParser a)
     {
-        foreach (var d in DisplayInfo.GdiDisplays())
+        // A display that is not there is an error, as for `display set`: no lines and exit 0 would read as "it offers nothing".
+        var displays = DisplayInfo.GdiDisplays();
+        var n = 0;
+        if (a.Positionals.Count > 1 && !int.TryParse(a.Positionals[1], out n)) return ctx.Fail($"display modes: '{a.Positionals[1]}' is not a display's number. For example: display modes 1.");
+        if (a.Positionals.Count > 1 && !displays.Any(d => d.Number == n)) return ctx.Fail($"display modes: display {n} does not exist ({displays.Count} display(s)).");
+        if (displays.Count == 0) return ctx.Fail("display modes: no display (no interactive desktop?).");
+        foreach (var d in displays)
         {
-            if (a.Positionals.Count > 1 && a.Positionals[1] != d.Number.ToString()) continue;
+            if (a.Positionals.Count > 1 && d.Number != n) continue;
             var path = DisplayInfo.ActivePaths(out _).FirstOrDefault(p => p.GdiName.Equals(d.Name, StringComparison.OrdinalIgnoreCase));
             var scales = path != null && DisplaySwitch.Scale(path) is { } s ? $"; scale {string.Join(", ", s.offered)} (now {s.now})" : "; Windows does not say which scales";
             ctx.Out.WriteLine($"display {d.Number}: {Offered(DisplaySwitch.Modes(d.Name))}{scales}");
