@@ -263,7 +263,7 @@ agentprobe reboot --wait --timeout 10m
 The tested PC registers a **one-shot** autostart, reboots, and reconnects when the same user logs on again, without
 asking a second time. No service is installed: a service would run in session 0 as SYSTEM, where GUI apps are
 invisible and the user's profile is not loaded, which is the wrong place to reproduce a user's problem. The autostart
-entry removes itself. Unattended PCs need Windows auto-logon. Background jobs do not survive the reboot; the session
+entry removes itself, and closing agentprobe's window before the reboot removes it too: the session then does not come back. Unattended PCs need Windows auto-logon. Background jobs do not survive the reboot; the session
 workspace, the approval (for 24 hours) and the command history do, so `agentprobe history` still shows what ran before
 the reboot and which command the reboot cut off.
 
@@ -282,7 +282,7 @@ agentprobe gives a remote machine command execution on a PC, so the design assum
   pauses remote commands until Enter is pressed: every new command is refused and tells the agent why, the session stays. agentprobe's input
   tools do not act on that window, and typing that is under way stops when it comes to the front.
 - **Looking without touching.** `agentprobe share --read-only` shares a PC for diagnosis only: processes, logs, the
-  screen and dumps can be read; running, clicking, sending files and every other change is refused and logged as
+  screen and dumps can be read; running, clicking, sending files, `end --remove-exe` and every other change is refused and logged as
   refused. The window and the approval prompt say so, and only the person at that PC can lift it.
 - **There is a record.** Every command that changes something, every file read or transferred, screenshot, clipboard
   read and input action is appended to `agentprobe-activity.log` next to the exe (in `%LOCALAPPDATA%\agentprobe\logs`

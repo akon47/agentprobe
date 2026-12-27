@@ -662,6 +662,6 @@ agentprobe's own messages come out in Korean, set `AGENTPROBE_LANG=en`.
 
 A PC shared with `agentprobe share --read-only` (`list` shows `read-only`) may be looked at and not touched:
 `triage`, `ps`, `stacks`, `events`, `read`, `ui` without an action, `screenshot`, `dump`, `pull`, `trace`, `record`,
-`wait` and `expect` work; `exec`, `start`, `kill`, `push`, clicks and keys, `freeze` and every other command that
-changes something end with exit 6 and are written to that PC's activity log as refused. Only the person there can
+`wait` and `expect` work; `exec`, `start`, `kill`, `push`, clicks and keys, `freeze`, `end --remove-exe` and every other
+command that changes something end with exit 6 (plain `end` works) and are written to that PC's activity log as refused. Only the person there can
 change it, by starting agentprobe again without `--read-only`.

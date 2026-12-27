@@ -683,7 +683,7 @@ internal sealed partial class ShareHost
         var title = Lang.T($"agentprobe - sharing this PC ({Environment.MachineName})", $"agentprobe - 이 PC 공유 ({Environment.MachineName})");
 
         // Nothing is preselected: allowing a PC takes a click on its line or its number, never a stray Enter.
-        var picked = Controller.ConsoleMenu.Choose(title, question, options, -1, ct);
+        var picked = Controller.ConsoleMenu.Choose(title, question, options, -1, ct, escape: Lang.T("allow none", "허용 안 함"));
         if (picked == null) return null;
         return (picked >= 0 && picked < candidates.Count ? candidates[picked.Value] : null, true);
     }
@@ -857,6 +857,8 @@ internal sealed partial class ShareHost
     /// </summary>
     private string UpdateTo(string newExe, string version)
     {
+        // The reboot has written down how the session goes on after it; a handover would overwrite that.
+        if (_runtime.RebootPending) throw new InvalidOperationException("a reboot of this PC is scheduled. Nothing was changed: update after it.");
         var state = ResumeStateFor("update", TimeSpan.FromMinutes(5));
         Controller.Updater.Replace(newExe, AppInfo.ExePath);
         try
@@ -900,6 +902,7 @@ internal sealed partial class ShareHost
     /// </summary>
     private (int code, string text) Elevate(TimeSpan wait, string? why)
     {
+        if (_runtime.RebootPending) return (1, "a reboot of this PC is scheduled. Nobody was asked and nothing was changed: ask again after it.");
         _runtime.Audit.Write($"{_controllerName} asks for administrator rights{(why != null ? $": {Format.Clip(why, 120)}" : "")}");
         var title = Lang.T("agentprobe: administrator rights?", "agentprobe: 관리자 권한으로 계속할까요?");
         var reason = why != null ? Lang.T($"\n\nReason given: {Format.Clip(why, 300)}", $"\n\n이유: {Format.Clip(why, 300)}") : "";
