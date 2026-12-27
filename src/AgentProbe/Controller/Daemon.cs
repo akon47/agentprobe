@@ -461,10 +461,9 @@ internal sealed partial class Daemon
         _targets.Values.FirstOrDefault(r => r.Key != key && r.Online && r.Machine.Equals(name, StringComparison.OrdinalIgnoreCase));
 
     /// <summary>Gives a PC a name. Returns what is wrong with the name, for a person (in Korean when <paramref name="ko"/>), or "".</summary>
-    public string SetLabel(string key, string? label, bool ko = false) => SetLabel(key, label, ko, out _);
 
     /// <param name="note">What the caller should be told although the name was given, or "".</param>
-    private string SetLabel(string key, string? label, bool ko, out string note)
+    public string SetLabel(string key, string? label, bool ko, out string note)
     {
         note = "";
         var machineId = key;

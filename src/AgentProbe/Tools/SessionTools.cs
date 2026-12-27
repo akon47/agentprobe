@@ -365,7 +365,7 @@ internal static class SessionTools
 
         return Task.Run(() =>
         {
-            var (code, text) = ctx.Runtime.Elevate(wait, a.Get("why"));
+            var (code, text) = ctx.Runtime.Elevate(wait, a.Get("why"), ctx.Ct);
             (code == 0 ? ctx.Out : ctx.Err).WriteLine("elevate: " + text);
             return code;
         });

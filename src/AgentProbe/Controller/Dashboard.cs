@@ -165,8 +165,8 @@ internal sealed class Dashboard(Daemon daemon)
 
                 case "/api/name" when method == "POST":
                 {
-                    var problem = daemon.SetLabel(id, query.GetValueOrDefault("name"), query.GetValueOrDefault("lang") == "ko");
-                    await RespondAsync(stream, problem.Length == 0 ? 200 : 400, "text/plain; charset=utf-8", Encoding.UTF8.GetBytes(problem));
+                    var problem = daemon.SetLabel(id, query.GetValueOrDefault("name"), query.GetValueOrDefault("lang") == "ko", out var note);
+                    await RespondAsync(stream, problem.Length == 0 ? 200 : 400, "text/plain; charset=utf-8", Encoding.UTF8.GetBytes(problem.Length == 0 ? note.Trim('[', ']') : problem));
                     break;
                 }
 

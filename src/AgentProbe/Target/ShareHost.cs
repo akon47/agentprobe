@@ -913,11 +913,7 @@ internal sealed partial class ShareHost
             Resume.Register(state, autostart: false);
             var start = new ProcessStartInfo(AppInfo.ExePath) { UseShellExecute = true };
             foreach (var word in new[] { "share", "--resume", "--after", Environment.ProcessId.ToString() }) start.ArgumentList.Add(word);
-            if (Label != null)
-            {
-                start.ArgumentList.Add("--name");
-                start.ArgumentList.Add(Label);
-            }
+            if (Label != null) start.ArgumentList.Add("--name=" + Label); // in one word: a name may look like an option
 
             Process.Start(start)?.Dispose();
         }
@@ -947,7 +943,7 @@ internal sealed partial class ShareHost
     /// The same exe again, with administrator rights, continuing this session. Only the person at this PC can allow
     /// that: first a box that says who asks and why, then Windows' own question.
     /// </summary>
-    private (int code, string text) Elevate(TimeSpan wait, string? why)
+    private (int code, string text) Elevate(TimeSpan wait, string? why, CancellationToken cancelled)
     {
         // The question can stay open for minutes: a reboot asked for meanwhile would lose its resume step to this one.
         lock (_runtime.RestartGate)
@@ -960,7 +956,7 @@ internal sealed partial class ShareHost
         var code = -1;
         try
         {
-            (code, var text) = ElevateNow(wait, why);
+            (code, var text) = ElevateNow(wait, why, cancelled);
             return (code, text);
         }
         finally
@@ -969,7 +965,7 @@ internal sealed partial class ShareHost
         }
     }
 
-    private (int code, string text) ElevateNow(TimeSpan wait, string? why)
+    private (int code, string text) ElevateNow(TimeSpan wait, string? why, CancellationToken cancelled)
     {
         _runtime.Audit.Write($"{_controllerName} asks for administrator rights{(why != null ? $": {Format.Clip(why, 120)}" : "")}");
         var title = Lang.T("agentprobe: administrator rights?", "agentprobe: 관리자 권한으로 계속할까요?");
@@ -979,11 +975,19 @@ internal sealed partial class ShareHost
         var answer = 0;
         var box = new Thread(() => answer = MessageBoxW(0, text, title, 0x1 | 0x30 | 0x100 | 0x40000 | 0x10000)) { IsBackground = true }; // OK/Cancel, warning, Cancel is the default, topmost, to the front
         box.Start();
-        if (!box.Join(wait))
+        var until = DateTime.UtcNow + wait;
+        while (!box.Join(200) && DateTime.UtcNow < until && !cancelled.IsCancellationRequested) { }
+        if (box.IsAlive)
         {
             var window = FindWindowW("#32770", title);
             if (window != 0) PostMessageW(window, 0x10, 0, 0); // WM_CLOSE: as Cancel
             box.Join(2000);
+            if (cancelled.IsCancellationRequested)
+            {
+                _runtime.Audit.Write("administrator rights: the question was withdrawn (the command was cancelled)");
+                return (1, "cancelled: the question at the target was withdrawn. Nothing was changed.");
+            }
+
             return (124, $"nobody answered at the target within {Format.Duration(wait)}. Nothing was changed.");
         }
 
@@ -997,7 +1001,7 @@ internal sealed partial class ShareHost
         try
         {
             Resume.Register(state, autostart: false);
-            var arguments = $"share --resume --after {Environment.ProcessId}" + (Label != null ? $" --name \"{Label.Replace("\"", "")}\"" : "");
+            var arguments = $"share --resume --after {Environment.ProcessId}" + (Label != null ? $" \"--name={Label.Replace("\"", "")}\"" : "");
             Process.Start(new ProcessStartInfo(AppInfo.ExePath, arguments) { UseShellExecute = true, Verb = "runas" })?.Dispose(); // returns when Windows' question is answered
         }
         catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or IOException or UnauthorizedAccessException)

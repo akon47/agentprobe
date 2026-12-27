@@ -363,11 +363,12 @@ while ($true) {
         Wait-Until { MoreLine '^evil\s' } 40
         Check 'a name a PC gives itself holds nothing a file name or -t could not' ([bool](MoreLine '^evil\s')) (AP list).Out
         if (MoreLine '^evil\s') {
-            # The names are kept across a restart of the background process. (Looked at by its process: asking Windows for
+            # The names are kept across a restart of the background process. (Looked at by its mutex: asking Windows for
             # the port takes longer than the old one took to leave.)
-            $daemon = Get-Process -Id (Get-NetTCPConnection -LocalPort ([int]$env:AGENTPROBE_PORT) -State Listen | Select-Object -First 1).OwningProcess; [void]$daemon.Handle
-            $r = AP stop; $gone = $daemon.WaitForExit(50)   # its mutex goes a moment before the process itself
-            Check 'stop answers when the background process has gone, so that the next command cannot reach the old one' ($r.Code -eq 0 -and $r.Out -match 'daemon stopped' -and $gone) "$($r.Code) $($r.Out) gone: $gone"
+            $single = "Local\agentprobe-$env:USERNAME-verifymore-daemon"; $m = $null
+            $was = [Threading.Mutex]::TryOpenExisting($single, [ref]$m); if ($m) { $m.Dispose(); $m = $null }
+            $r = AP stop; $still = [Threading.Mutex]::TryOpenExisting($single, [ref]$m); if ($m) { $m.Dispose() }
+            Check 'stop answers when the background process has gone, so that the next command cannot reach the old one' ($r.Code -eq 0 -and $r.Out -match 'daemon stopped' -and $was -and -not $still) "$($r.Code) $($r.Out) running before: $was, after: $still"
             Wait-Until { MoreLine '^evil\s' } 60
             Check 'a PC has the same name after the background process was restarted' ([bool](MoreLine '^evil\s')) (AP list).Out
             $r = AP -t evil name 'a\b'

@@ -192,7 +192,7 @@ internal sealed class TargetRuntime
     public Func<string, string, string>? UpdateTo { get; set; }
 
     /// <summary>Asks the person at this PC to let agentprobe go on with administrator rights: whether they did, and what to say.</summary>
-    public Func<TimeSpan, string?, (int code, string text)>? Elevate { get; set; }
+    public Func<TimeSpan, string?, CancellationToken, (int code, string text)>? Elevate { get; set; }
 
     /// <summary>Set by the host: ends sharing (optionally deleting the exe).</summary>
     public Action<bool>? RequestEnd { get; set; }

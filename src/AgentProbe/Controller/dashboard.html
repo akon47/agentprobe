@@ -746,6 +746,7 @@ $('#ren-form').addEventListener('submit', async e => {
   let ok = false, text;
   try { const r = await api(`/api/name?id=${encodeURIComponent(t.id)}&lang=${lang}&name=${encodeURIComponent($('#ren-name').value)}`, {method: 'POST'}); ok = r.ok; text = await r.text(); } catch { text = T('noanswer'); }
   if (!ok) { $('#ren-err').hidden = false; $('#ren-err').textContent = text; return; }
+  if (text) { $('#ren-err').hidden = false; $('#ren-err').textContent = T('renamed') + '. ' + text; load(); return; }   // it took the name of a PC that is away: too long for a toast
   $('#ren').classList.remove('open'); toast(T('renamed')); load();
 });
 $('#q').oninput = render;
