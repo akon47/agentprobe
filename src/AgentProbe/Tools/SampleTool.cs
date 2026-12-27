@@ -39,6 +39,7 @@ internal static partial class InspectTools
         var profile = new Profile();
         string how;
         var net = !native && !wow && EventPipe.Available().Contains(p.Pid);
+        ctx.Runtime.Audit.Write($"stacks of {p.Name} ({p.Pid}) sampled for {Format.Duration(length)}: {(net ? "by the .NET runtime, the process paused for a moment at the end" : "each thread that runs stopped for an instant at a time")}");
         if (net)
         {
             if (DotNetSamples(p.Pid, length, onlyTid, profile, ctx.Ct, out how) is { } problem) return ctx.Fail($"stacks --sample: {problem}");

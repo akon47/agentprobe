@@ -26,6 +26,13 @@ internal static partial class DepsTool
               A .NET app is also looked at the way its host (apphost/hostfxr) sees it: the app's DLL, its
               .runtimeconfig.json and .deps.json, the files the .deps.json lists, the runtime it asks for. An app
               that fails there shows no window, writes no log and leaves nothing in the event log.
+              The runtime is looked for where the host looks: the folder DOTNET_ROOT (DOTNET_ROOT_X64, ...) names,
+              else the registered install location, else Program Files\dotnet, and as far forward as rollForward
+              (or DOTNET_ROLL_FORWARD) lets it go. NO RUNTIME names the folder and goes by the environment of a
+              program started on the PC (the user's and the PC's variables); when agentprobe's own environment
+              leads elsewhere, what a program that agentprobe starts would find is said too.
+              A Visual C++ 2005/2008 runtime (msvcr90.dll, ...) is looked for in WinSxS and in a Microsoft.VC90.CRT
+              folder next to the program; it counts as found only when a manifest names that assembly.
               --run answers "what does the .NET host do with it?" by starting the app once with the host's own
               tracing switched on (COREHOST_TRACE) and reading the trace: the mode the host took, the runtime it
               chose, what it wrote when it gave up, the exit code. No administrator rights are needed. The app is
@@ -40,6 +47,7 @@ internal static partial class DepsTool
         public string Path = "";
         public Machine Machine;
         public bool Managed;
+        public bool Arm64X;
         public string Description = "";
         public List<(string dll, List<string> functions)> Imports = [];
         public List<string> DelayImports = [];
@@ -56,6 +64,19 @@ internal static partial class DepsTool
             if (h.PEHeader == null) return null;
             var image = new Image { Path = path, Machine = h.CoffHeader.Machine, Managed = h.CorHeader != null, Description = FileTools.DescribePe(path) ?? "" };
             var is64 = h.PEHeader.Magic == PEMagic.PE32Plus;
+
+            // ARM64X: ARM64 in the header and x64 (ARM64EC) code in the same file, which its load configuration
+            // shows by pointing to the description of that code (CHPEMetadataPointer, at 0xC8 of the 64-bit form).
+            var loadConfig = h.PEHeader.LoadConfigTableDirectory;
+            if (image.Machine == Machine.Arm64 && loadConfig.Size > 0 && loadConfig.RelativeVirtualAddress > 0)
+            {
+                var r = pe.GetSectionData(loadConfig.RelativeVirtualAddress).GetReader();
+                if (r.RemainingBytes >= 0xD0 && r.ReadUInt32() >= 0xD0)
+                {
+                    r.Offset = 0xC8;
+                    image.Arm64X = r.ReadUInt64() != 0;
+                }
+            }
 
             var imports = h.PEHeader.ImportTableDirectory;
             if (imports.Size > 0 && imports.RelativeVirtualAddress > 0)
@@ -155,6 +176,61 @@ internal static partial class DepsTool
     private static bool SideBySide(string dll)
         => Regex.IsMatch(dll, @"^(comctl32|gdiplus|msvc[rpm](80|90)|mfc(80|90)u?|atl(80|90))\.dll$", RegexOptions.IgnoreCase);
 
+    /// <summary>
+    /// The Visual C++ 2005/2008 runtimes are in no folder the loader searches: Windows takes them from WinSxS, or
+    /// from a Microsoft.VC90.CRT folder next to the program, when a manifest names that assembly. Says where such a
+    /// copy of the DLL is (null: nowhere), in how many versions, and the assembly's name.
+    /// </summary>
+    private static (string? where, int versions, string assembly) SideBySideCopy(string dll, Image root, string windir)
+    {
+        var m = Regex.Match(dll, @"^(msvc[rpm]|mfc|atl)(80|90)", RegexOptions.IgnoreCase);
+        if (!m.Success) return (null, 0, "");
+        var assembly = $"Microsoft.VC{m.Groups[2].Value}.{m.Groups[1].Value.ToLowerInvariant() switch { "mfc" => "MFC", "atl" => "ATL", _ => "CRT" }}";
+        var beside = Path.Combine(Path.GetDirectoryName(root.Path)!, assembly);
+        if (File.Exists(Path.Combine(beside, dll))) return (beside, 1, assembly);
+        var arch = root.Machine == Machine.I386 ? "x86" : root.Machine == Machine.Amd64 ? "amd64" : null;
+        if (arch == null) return (null, 0, assembly);
+        try
+        {
+            // amd64_microsoft.vc90.crt_<key token>_<version>_none_<hash>
+            var found = Directory.EnumerateDirectories(Path.Combine(windir, "WinSxS"), $"{arch}_{assembly}_*")
+                .Where(d => File.Exists(Path.Combine(d, dll)))
+                .OrderBy(d => System.Version.TryParse(Path.GetFileName(d).Split('_') is { Length: > 3 } parts ? parts[3] : "", out var v) ? v : new Version())
+                .ToList();
+            return (found.LastOrDefault(), found.Count, assembly);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return (null, 0, assembly);
+        }
+    }
+
+    /// <summary>
+    /// Is the assembly named in the file, where a manifest built into it would be, or in the manifest file next
+    /// to it? Null when that could not be looked at.
+    /// </summary>
+    private static bool? NamesAssembly(string file, string assembly)
+    {
+        try
+        {
+            foreach (var candidate in new[] { file + ".manifest", file })
+            {
+                if (!File.Exists(candidate)) continue;
+                using var fs = new FileStream(candidate, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                if (fs.Length > 64 * 1024 * 1024) return null;
+                var bytes = new byte[fs.Length];
+                fs.ReadExactly(bytes);
+                if (bytes.AsSpan().IndexOf(Encoding.ASCII.GetBytes(assembly)) >= 0 || bytes.AsSpan().IndexOf(Encoding.Unicode.GetBytes(assembly)) >= 0) return true;
+            }
+
+            return false;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
     private static string? Hint(string dll, Machine machine)
     {
         var arch = machine == Machine.I386 ? "x86" : machine == Machine.Arm64 ? "arm64" : "x64";
@@ -202,6 +278,8 @@ internal static partial class DepsTool
         var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var deep = a.Flag("deep");
         int resolved = 0, apiSets = 0;
+        var notes = new List<string>(); // said, not counted as problems
+        var arm64X = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         string? Resolve(string dll)
         {
@@ -229,6 +307,31 @@ internal static partial class DepsTool
                 if (found == null)
                 {
                     var hint = Hint(dll, root.Machine);
+                    var (copy, versions, assembly) = SideBySide(dll) ? SideBySideCopy(dll, root, windir) : (null, 0, "");
+                    if (copy != null)
+                    {
+                        // Only a manifest makes Windows look there: the one of the DLL that needs it, else the program's.
+                        var named = NamesAssembly(image.Path, assembly);
+                        var holder = Path.GetFileName(image.Path);
+                        if (named != true && image != root && NamesAssembly(root.Path, assembly) is var byRoot && byRoot != false) (named, holder) = (byRoot, Path.GetFileName(root.Path));
+                        var inWinSxS = versions == 1 ? "" : $", the newest of {versions} versions there";
+                        if (named != false)
+                        {
+                            resolved++;
+                            notes.Add($"side by side: {dll} is in {copy}{inWinSxS}, where Windows takes it from through a manifest that names {assembly}" +
+                                      (named == true ? $" ({holder} has one; that the version it asks for is served by that copy was not checked)" : $" (whether {holder} has one could not be looked at)"));
+                            tree.Append(indent).Append(dll).Append("  ").Append(copy).Append("  (side by side)\n");
+                            continue;
+                        }
+
+                        hint = $"it is in {copy}{inWinSxS}, but Windows takes it from there only through a manifest that names {assembly}, and none was found in {Path.GetFileName(image.Path)}" +
+                               (image == root ? "" : $" or {Path.GetFileName(root.Path)}") + " (looked for the name in the file and in a .manifest file next to it)";
+                    }
+                    else if (assembly.Length > 0)
+                    {
+                        hint += $"; no {assembly} with {dll} was found in {Path.Combine(windir, "WinSxS")} or next to the program";
+                    }
+
                     problems.Add($"MISSING     {dll}  needed by {chain}{(hint != null ? $"\n            -> {hint}" : "")}");
                     tree.Append(indent).Append(dll).Append("  MISSING\n");
                     continue;
@@ -244,12 +347,18 @@ internal static partial class DepsTool
                     continue;
                 }
 
-                if (dep.Machine != root.Machine && !(dep.Managed && dep.Machine == Machine.I386))
-                    problems.Add($"WRONG ARCH  {found} is {dep.Description.Split(' ')[0]} but {Path.GetFileName(root.Path)} is {root.Description.Split(' ')[0]} (fails with 0xC000007B)  needed by {chain}");
+                // Windows on ARM64 gives an x64 program its system DLLs as ARM64X files, and loads their x64 side.
+                // The export list read here is the ARM64 side's, so it is not compared for them. This rule is
+                // written from the file format; it has not been tried on a PC with Windows on ARM64.
+                var hybrid = dep.Arm64X && root.Machine == Machine.Amd64;
+                var fitsHybrid = hybrid && System.Runtime.InteropServices.RuntimeInformation.OSArchitecture == System.Runtime.InteropServices.Architecture.Arm64;
+                if (fitsHybrid) arm64X.Add(found);
+                if (dep.Machine != root.Machine && !fitsHybrid && !(dep.Managed && dep.Machine == Machine.I386))
+                    problems.Add($"WRONG ARCH  {found} is {(hybrid ? "ARM64X (ARM64 and x64 code in one file, which only Windows on ARM64 loads into an x64 program)" : dep.Description.Split(' ')[0])} but {Path.GetFileName(root.Path)} is {root.Description.Split(' ')[0]} (fails with 0xC000007B)  needed by {chain}");
 
                 // Common controls, GDI+ and the VC++ 2005/2008 runtimes are picked from WinSxS by the app's manifest,
                 // not from the folder searched here, so their export lists cannot be judged from this copy.
-                if (dep.Exports != null && dep.Exports.Count > 0 && !SideBySide(dll))
+                if (dep.Exports != null && dep.Exports.Count > 0 && !SideBySide(dll) && !fitsHybrid)
                 {
                     var missing = functions.Where(f => f.Length > 0 && !dep.Exports.Contains(f)).ToList();
                     if (missing.Count > 0)
@@ -272,6 +381,8 @@ internal static partial class DepsTool
         }
 
         foreach (var p in problems.Distinct()) o.WriteLine(p);
+        foreach (var n in notes.Distinct()) o.WriteLine(n);
+        if (arm64X.Count > 0) o.WriteLine($"{arm64X.Count} of the DLLs are ARM64X files (ARM64 and x64 code in one file): taken as fitting this x64 program, as Windows on ARM64 loads their x64 side; the functions that side exports were not compared");
         if (optionalMissing.Count > 0) o.WriteLine($"delay-loaded, missing (fails only when that feature is used): {string.Join(", ", optionalMissing)}");
         o.WriteLine(problems.Count == 0
             ? $"ok: {resolved} imports resolved{(apiSets > 0 ? $", {apiSets} API-set imports left to Windows" : "")}; searched {Path.GetDirectoryName(path)}, {systemDir}, PATH"
@@ -361,18 +472,37 @@ internal static partial class DepsTool
 
             o.WriteLine($".NET app, framework-dependent; {depsNote}" + (ownRuntime ? $"; the folder also has hostfxr.dll and coreclr.dll of its own (host {hostVersion})" : ""));
             var is32 = root.Description.StartsWith("x86", StringComparison.Ordinal) || root.Description.Contains("32-bit preferred", StringComparison.Ordinal);
-            var programFiles = Environment.GetEnvironmentVariable(is32 ? "ProgramFiles(x86)" : "ProgramFiles") ?? @"C:\Program Files";
+            var arch = is32 ? "x86" : root.Machine == Machine.Arm64 ? "arm64" : "x64";
+
+            // Where the host looks, and how far it rolls forward, depends on the environment the program starts
+            // in (DOTNET_ROOT, DOTNET_ROLL_FORWARD). A program started on this PC (Start menu, Explorer, a
+            // shortcut) gets the user's and the PC's variables, and that decides whether there is a problem. One
+            // that agentprobe starts gets agentprobe's own, which a shell may have changed: said when it differs.
+            var configured = ConfiguredRollForward(options);
+            var here = HostView.Of(arch, is32, configured, n => Environment.GetEnvironmentVariable(n, EnvironmentVariableTarget.User) is { Length: > 0 } user ? user : Environment.GetEnvironmentVariable(n, EnvironmentVariableTarget.Machine), "the user's or the PC's environment");
+            var own = HostView.Of(arch, is32, configured, Environment.GetEnvironmentVariable, "agentprobe's own environment");
+            var differs = !own.Root.Equals(here.Root, StringComparison.OrdinalIgnoreCase) || own.Roll != here.Roll;
             foreach (var (name, version) in wanted)
             {
-                var dir = Path.Combine(programFiles, "dotnet", "shared", name);
-                var installed = Directory.Exists(dir) ? Directory.GetDirectories(dir).Select(Path.GetFileName).ToList() : [];
-                var major = version.Split('.')[0];
-
-                // Default roll-forward: same major, equal or newer minor/patch.
-                var usable = installed.Where(v => v!.Split('.')[0] == major && System.Version.TryParse(v.Split('-')[0], out var have) && System.Version.TryParse(version.Split('-')[0], out var need) && have >= need).ToList();
-                o.WriteLine($".NET app needs {name} {version} ({(is32 ? "x86" : "x64")}); installed: {(installed.Count > 0 ? string.Join(", ", installed) : "none")}");
-                if (usable.Count == 0)
-                    problems.Add($"NO RUNTIME  {name} {major}.x ({(is32 ? "x86" : "x64")}) >= {version} is not installed in {dir}\n            -> install the .NET {major} {(name.Contains("WindowsDesktop", StringComparison.Ordinal) ? "Desktop " : name.Contains("AspNetCore", StringComparison.Ordinal) ? "ASP.NET Core " : "")}Runtime ({(is32 ? "x86" : "x64")})");
+                var installed = here.Installed(name);
+                var kind = name.Contains("WindowsDesktop", StringComparison.Ordinal) ? "Desktop " : name.Contains("AspNetCore", StringComparison.Ordinal) ? "ASP.NET Core " : "";
+                o.WriteLine($".NET app needs {name} {version} ({arch}{(here.Roll != "minor" ? ", rollForward " + here.RollName : "")}); in {here.Root} ({here.Why}): {(installed.Count > 0 ? string.Join(", ", installed) : "none")}");
+                var fits = installed.Any(v => Fits(v, version, here.Roll));
+                var ownInstalled = differs ? own.Installed(name) : installed;
+                var ownFits = differs ? ownInstalled.Where(v => Fits(v, version, own.Roll)).ToList() : [];
+                if (!fits)
+                {
+                    problems.Add($"NO RUNTIME  {Wanted(name, version, here.Roll)} ({arch}) was not found in {Path.Combine(here.Root, "shared", name)}, where the .NET host looks for a program started on this PC ({here.Why})\n" +
+                                 $"            -> install the .NET {version.Split('.')[0]} {kind}Runtime ({arch})" +
+                                 (!differs ? "" : ownFits.Count > 0
+                                     ? $"\n            -> a program that agentprobe starts (start, exec, deps --run) finds {string.Join(", ", ownFits)} in {own.Root} ({own.Why}); one started from the Start menu or Explorer does not"
+                                     : $"\n            -> nor in {own.Root}, where it looks for a program that agentprobe starts ({own.Why})"));
+                }
+                else if (differs && ownFits.Count == 0)
+                {
+                    // Not a problem of the app on this PC, but of starting it from here: said, not counted.
+                    o.WriteLine($"! a program that agentprobe starts (start, exec, deps --run) gets {own.Why}: the .NET host then looks in {own.Root} only, where {Wanted(name, version, own.Roll)} was not found ({(ownInstalled.Count > 0 ? "there: " + string.Join(", ", ownInstalled) : "none there")}), and ends with 0x80008096");
+                }
             }
         }
         catch (Exception ex) when (ex is System.Text.Json.JsonException or IOException or KeyNotFoundException or InvalidOperationException or UnauthorizedAccessException)
@@ -385,6 +515,126 @@ internal static partial class DepsTool
 
     /// <summary>The .NET host reads its JSON files with comments allowed; a file is only called unreadable when the host would say so too.</summary>
     private static readonly System.Text.Json.JsonDocumentOptions HostJson = new() { CommentHandling = System.Text.Json.JsonCommentHandling.Skip };
+
+    /// <summary>
+    /// What the .NET host of a framework-dependent app goes by in one environment: the folder it takes for the .NET
+    /// installation, why that one, and how far it may roll forward from the version asked for (in lower case).
+    /// </summary>
+    private sealed record HostView(string Root, string Why, string Roll)
+    {
+        public string RollName => Roll switch { "latestpatch" => "LatestPatch", "latestminor" => "LatestMinor", "latestmajor" => "LatestMajor", "major" => "Major", "disable" => "Disable", "minor" => "Minor", _ => Roll };
+
+        /// <param name="configured">rollForward of the app's runtimeconfig, when it has one.</param>
+        /// <param name="env">The variables of the environment looked at; <paramref name="whose"/> names it in the answer.</param>
+        public static HostView Of(string arch, bool is32, string? configured, Func<string, string?> env, string whose)
+        {
+            var roll = (env("DOTNET_ROLL_FORWARD") is { Length: > 0 } set ? set : configured ?? "Minor").ToLowerInvariant(); // the variable goes before the file
+
+            // dotnet/runtime, get_dotnet_root_from_env: the first of these variables that names a folder which exists,
+            // and then nowhere else. Without one (fxr_resolver.cpp): the registered install location, else the default folder.
+            var names = new List<string> { "DOTNET_ROOT_" + arch.ToUpperInvariant() };
+            if (is32 && Environment.Is64BitOperatingSystem) names.Add("DOTNET_ROOT(x86)");
+            names.Add("DOTNET_ROOT");
+            foreach (var name in names)
+                if (env(name) is { Length: > 0 } value && Directory.Exists(value)) return new(Path.GetFullPath(value).TrimEnd('\\'), $"{name} in {whose}", roll);
+
+            var none = $"no {string.Join(" or ", names)} in {whose}";
+            try
+            {
+                using var machine = Microsoft.Win32.RegistryKey.OpenBaseKey(Microsoft.Win32.RegistryHive.LocalMachine, Microsoft.Win32.RegistryView.Registry32);
+                using var key = machine.OpenSubKey($@"SOFTWARE\dotnet\Setup\InstalledVersions\{arch}");
+                if (key?.GetValue("InstallLocation") is string { Length: > 0 } registered) return new(registered.TrimEnd('\\'), $"the registered install location; {none}", roll);
+            }
+            catch (Exception ex) when (ex is System.Security.SecurityException or UnauthorizedAccessException or IOException)
+            {
+                // then the default folder, as for the host
+            }
+
+            // x86 has its folder under Program Files (x86), and x64 on Windows on ARM64 under dotnet\x64.
+            var programFiles = Environment.GetEnvironmentVariable(is32 ? "ProgramFiles(x86)" : "ProgramFiles") ?? @"C:\Program Files";
+            var emulated = arch == "x64" && System.Runtime.InteropServices.RuntimeInformation.OSArchitecture == System.Runtime.InteropServices.Architecture.Arm64;
+            return new(Path.Combine(programFiles, "dotnet") + (emulated ? @"\x64" : ""), $"the default folder; {none}, and no registered install location", roll);
+        }
+
+        /// <summary>The versions of a framework in this installation.</summary>
+        public List<string> Installed(string framework)
+        {
+            try
+            {
+                var dir = Path.Combine(Root, "shared", framework);
+                return Directory.Exists(dir) ? Directory.GetDirectories(dir).Select(d => Path.GetFileName(d)).ToList() : [];
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                return [];
+            }
+        }
+    }
+
+    /// <summary>rollForward of a runtimeconfig, or what its older rollForwardOnNoCandidateFx stands for; null when it has neither.</summary>
+    private static string? ConfiguredRollForward(System.Text.Json.JsonElement options)
+    {
+        if (options.ValueKind != System.Text.Json.JsonValueKind.Object) return null;
+        if (options.TryGetProperty("rollForward", out var roll) && roll.ValueKind == System.Text.Json.JsonValueKind.String) return roll.GetString();
+        if (options.TryGetProperty("rollForwardOnNoCandidateFx", out var old) && old.ValueKind == System.Text.Json.JsonValueKind.Number && old.TryGetInt32(out var n))
+            return n switch { 0 => "LatestPatch", 2 => "Major", _ => "Minor" };
+        return null;
+    }
+
+    /// <summary>
+    /// May the host take an installed version for the one asked for? A pre-release is taken when nothing released
+    /// fits, so any version that fits counts.
+    /// </summary>
+    private static bool Fits(string have, string need, string roll)
+    {
+        if (!TryVersion(have, out var h, out var hPre) || !TryVersion(need, out var n, out var nPre)) return false;
+        var order = h.CompareTo(n) is var c and not 0 ? c : ComparePrerelease(hPre, nPre);
+        if (order < 0) return false;
+        return roll switch
+        {
+            "disable" => order == 0,
+            "latestpatch" => h.Major == n.Major && h.Minor == n.Minor,
+            "major" or "latestmajor" => true,
+            _ => h.Major == n.Major, // Minor, which is the default, and LatestMinor
+        };
+    }
+
+    private static bool TryVersion(string text, out Version version, out string prerelease)
+    {
+        text = text.Split('+')[0];
+        var dash = text.IndexOf('-');
+        prerelease = dash < 0 ? "" : text[(dash + 1)..];
+        return System.Version.TryParse(dash < 0 ? text : text[..dash], out version!);
+    }
+
+    /// <summary>10.0.0 comes after 10.0.0-rc.2, which comes after 10.0.0-rc.1 and 10.0.0-preview.7.</summary>
+    private static int ComparePrerelease(string a, string b)
+    {
+        if (a.Length == 0 || b.Length == 0) return Math.Sign(b.Length.CompareTo(a.Length));
+        var (x, y) = (a.Split('.'), b.Split('.'));
+        for (var i = 0; i < Math.Min(x.Length, y.Length); i++)
+        {
+            var xNumber = int.TryParse(x[i], System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var p);
+            var yNumber = int.TryParse(y[i], System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var q);
+            var c = xNumber && yNumber ? p.CompareTo(q) : xNumber != yNumber ? (xNumber ? -1 : 1) : string.CompareOrdinal(x[i], y[i]);
+            if (c != 0) return Math.Sign(c);
+        }
+
+        return x.Length.CompareTo(y.Length);
+    }
+
+    /// <summary>What the host accepts for a framework it is asked for, in words.</summary>
+    private static string Wanted(string name, string version, string roll)
+    {
+        var parts = version.Split('.');
+        return roll switch
+        {
+            "disable" => $"{name} {version} exactly (rollForward Disable)",
+            "latestpatch" => $"{name} {parts[0]}.{(parts.Length > 1 ? parts[1] : "0")}.x >= {version} (rollForward LatestPatch)",
+            "major" or "latestmajor" => $"{name} {version} or any newer version (rollForward {(roll == "major" ? "Major" : "LatestMajor")})",
+            _ => $"{name} {parts[0]}.x >= {version}",
+        };
+    }
 
     /// <summary>True when the exe is a .NET app host that has <paramref name="dllName"/> written into it as the DLL to run.</summary>
     private static bool HostIsBoundTo(string exe, string dllName)

@@ -24,6 +24,7 @@ internal static partial class InspectTools
               library call, and the stack seen most. .NET Core 3 and later: sampled by the runtime itself, about every
               millisecond, .NET methods only (--native looks at the native stacks instead). No administrator rights.
               Suspends each thread for an instant, walks its stack and resumes it; the process keeps running.
+              Each call is written to the activity log on the target, with whose threads were stopped.
               Threads with the same stack are printed once. The thread that owns the windows is marked "UI thread".
               Function names come from PDB files when they sit next to the module (or _NT_SYMBOL_PATH is set on the
               target), otherwise from the nearest exported function: exact for Windows API calls, approximate inside a
@@ -98,16 +99,13 @@ internal static partial class InspectTools
                 return Task.FromResult(Sample(ctx, p, process, sample, a.Has("tid") ? a.GetInt("tid", 0) : 0, Math.Clamp(a.GetInt("top", 15), 3, 60), a.Flag("native"), wow));
             }
 
-            var modules = ProcessDetails.Modules(process).OrderBy(m => (long)m.baseAddr).ToList();
+            var loaderPaths = new Dictionary<nint, string>();
+            var modules = ProcessDetails.Modules(process, loaderPaths).OrderBy(m => (long)m.baseAddr).ToList();
             var maxFrames = Math.Clamp(a.GetInt("frames", 14), 3, 60);
             var onlyTid = a.Has("tid") ? a.GetInt("tid", 0) : 0;
             var uiThreads = UiTools.EnumerateWindows().Where(w => w.Pid == p.Pid && w.Visible).Select(w => (int)Win32.GetWindowThreadProcessId(w.Hwnd, out _)).ToHashSet();
             var threads = (p.ThreadList ?? []).Where(t => onlyTid == 0 || t.Tid == onlyTid).ToList();
             if (threads.Count == 0) return Task.FromResult(ctx.Fail($"stacks: thread {onlyTid} is not in {p.Name}."));
-
-            // Wait chains first, while the threads run: a paused thread shows its pause, not what it waits for.
-            var names = ProcessSnapshot.Take().GroupBy(x => x.Pid).ToDictionary(g => g.Key, g => g.First().Name);
-            var waits = WaitChains.Read((p.ThreadList ?? []).Where(t => t.State == 5).Select(t => t.Tid), p.Pid, pid => names.GetValueOrDefault(pid, "?"));
 
             // A .NET process is paused as a whole while its stacks are read: the runtime's view of a thread is only
             // right while the thread stands still, and every thread has to be seen at the same moment for "who holds
@@ -118,56 +116,98 @@ internal static partial class InspectTools
             var readNet = dotnet && !a.Flag("native") && !wow; // a 64-bit program cannot read the runtime of a 32-bit one
             if (dotnet && wow && !a.Flag("native")) managedProblem = "a 32-bit runtime: only a 32-bit tool can read it, such as a 32-bit dotnet-dump on a full dump";
             if (readNet) ManagedThreads.Warm(p.Pid); // loads what reading needs, before the process is paused
-            var pause = System.Diagnostics.Stopwatch.StartNew();
-            var paused = false;
-            var suspender = readNet ? Win32.OpenProcess(PROCESS_SUSPEND_RESUME, false, p.Pid) : 0;
-            if (readNet)
-            {
-                if (suspender != 0 && NtSuspendProcess(suspender) >= 0) paused = true;
-                else managedProblem = "the process could not be paused to read them";
-            }
+            ctx.Runtime.Audit.Write($"stacks of {p.Name} ({p.Pid}) read: {(readNet ? "the process paused for a moment" : "each thread stopped for an instant")}");
 
             var stacks = new List<(ThreadEntry thread, List<string> frames)>();
             var hasPdb = false;
+            var pausedFor = TimeSpan.Zero;
+            Dictionary<int, ThreadWait> waits;
+            var stoodStill = new HashSet<int>(); // threads with a wait chain that did not run while the chains were read
+            var fromSection = new HashSet<int>(); // threads whose wait was read from a critical section, during the walk
+            var suspender = readNet ? Win32.OpenProcess(PROCESS_SUSPEND_RESUME, false, p.Pid) : 0;
             try
             {
-                // The runtime first: it says which modules hold .NET code (precompiled code runs from the assembly
-                // images), where the native walk has to hand over to the runtime's own.
-                if (paused) managed = ManagedThreads.Read(p.Pid, maxFrames, TimeSpan.FromSeconds(5), out managedProblem);
+                // dbghelp's lock before anything is paused: a `stacks --sample` or a dump holds it for minutes, and the
+                // process would stand still for as long.
                 lock (DbgHelpLock)
                 {
-                    if (!OpenSymbols(process, modules, wow)) return Task.FromResult(ctx.Fail($"stacks: could not read the module list of {p.Name} (0x{Marshal.GetLastPInvokeError():X})."));
+                    // Wait chains first, while the threads run: a paused thread shows its pause, not what it waits for.
+                    var before = ProcessSnapshot.Take(true);
+                    var names = before.GroupBy(x => x.Pid).ToDictionary(g => g.Key, g => g.First().Name);
+                    var running = before.FirstOrDefault(x => x.Pid == p.Pid && x.CreateTime == p.CreateTime)?.ThreadList ?? [];
+                    waits = WaitChains.Read(running.Where(t => t.State == 5).Select(t => t.Tid), p.Pid, pid => names.GetValueOrDefault(pid, "?"));
+
+                    // Each chain is true for the moment it was read at, and they are read one after the other. One
+                    // of a thread that has run meanwhile (it waited for a moment only) may not be put together with
+                    // the others into a deadlock: its context switches are counted before and after. Looked at
+                    // before anything is paused, because a pause moves that count for some waits.
+                    if (waits.Values.Any(w => w.OwnerTid != null))
+                    {
+                        var after = ProcessSnapshot.Take(true).FirstOrDefault(x => x.Pid == p.Pid && x.CreateTime == p.CreateTime)?.ThreadList?.ToDictionary(t => t.Tid, t => t.ContextSwitches) ?? [];
+                        stoodStill = running.Where(t => after.TryGetValue(t.Tid, out var switches) && switches == t.ContextSwitches).Select(t => t.Tid).ToHashSet();
+                    }
+
+                    var pause = System.Diagnostics.Stopwatch.StartNew();
+                    var paused = false;
+                    if (readNet)
+                    {
+                        if (suspender != 0 && PauseProcess(suspender)) paused = true;
+                        else managedProblem = "the process could not be paused to read them";
+                    }
+
                     try
                     {
-                        var dbghelp = NativeLibrary.Load("dbghelp.dll");
-                        var functionTable = NativeLibrary.GetExport(dbghelp, "SymFunctionTableAccess64");
-                        var moduleBase = NativeLibrary.GetExport(dbghelp, "SymGetModuleBase64");
-                        foreach (var t in threads)
+                        // The runtime first: it says which modules hold .NET code (precompiled code runs from the assembly
+                        // images), where the native walk has to hand over to the runtime's own. It knows them by the
+                        // path the loader was given, which is not always the path of the file.
+                        if (paused) managed = ManagedThreads.Read(p.Pid, maxFrames, TimeSpan.FromSeconds(5), out managedProblem);
+                        HashSet<string>? managedModules = null;
+                        if (managed != null)
                         {
-                            var candidates = new List<(ulong value, int frame)>();
-                            var frames = WalkThread(process, t.Tid, modules, maxFrames, functionTable, moduleBase, ref hasPdb, managed?.Modules, wow ? null : candidates, ownModules, wow, windowsModules);
-                            if (frames != null) stacks.Add((t, frames));
+                            managedModules = new HashSet<string>(managed.Modules, StringComparer.OrdinalIgnoreCase);
+                            foreach (var m in modules)
+                                if (loaderPaths.TryGetValue(m.baseAddr, out var given) && managedModules.Contains(given)) managedModules.Add(m.path);
+                        }
 
-                            // Windows' wait chain says nothing about critical sections on some builds (26100: Windows 11
-                            // 24H2, Server 2025), nor about one made without debug information. The critical section
-                            // itself says who holds it; it is found among the registers its frames kept.
-                            if (frames != null && !wow && !waits.ContainsKey(t.Tid) && frames.Any(f => f.Contains("RtlEnterCriticalSection", StringComparison.Ordinal)))
-                                waits[t.Tid] = CriticalSectionWait(process, t.Tid, candidates, (p.ThreadList ?? []).Select(x => x.Tid).ToHashSet());
+                        if (!OpenSymbols(process, modules, wow)) return Task.FromResult(ctx.Fail($"stacks: could not read the module list of {p.Name} (0x{Marshal.GetLastPInvokeError():X})."));
+                        try
+                        {
+                            var dbghelp = NativeLibrary.Load("dbghelp.dll");
+                            var functionTable = NativeLibrary.GetExport(dbghelp, "SymFunctionTableAccess64");
+                            var moduleBase = NativeLibrary.GetExport(dbghelp, "SymGetModuleBase64");
+                            foreach (var t in threads)
+                            {
+                                var candidates = new List<(ulong value, int frame)>();
+                                var frames = WalkThread(process, t.Tid, modules, maxFrames, functionTable, moduleBase, ref hasPdb, managedModules, wow ? null : candidates, ownModules, wow, windowsModules);
+                                if (frames != null) stacks.Add((t, frames));
+
+                                // Windows' wait chain says nothing about critical sections on some builds (26100: Windows 11
+                                // 24H2, Server 2025), nor about one made without debug information. The critical section
+                                // itself says who holds it; it is found among the registers its frames kept.
+                                if (frames != null && !wow && !waits.ContainsKey(t.Tid) && frames.Any(f => f.Contains("RtlEnterCriticalSection", StringComparison.Ordinal)))
+                                {
+                                    waits[t.Tid] = CriticalSectionWait(process, t.Tid, candidates, (p.ThreadList ?? []).Select(x => x.Tid).ToHashSet());
+                                    fromSection.Add(t.Tid);
+                                }
+                            }
+                        }
+                        finally
+                        {
+                            SymCleanup(process);
                         }
                     }
                     finally
                     {
-                        SymCleanup(process);
+                        if (paused) ResumeProcess(suspender);
+                        pausedFor = pause.Elapsed;
                     }
                 }
             }
             finally
             {
-                if (paused) NtResumeProcess(suspender);
                 if (suspender != 0) Win32.CloseHandle(suspender);
             }
 
-            var pausedFor = pause.Elapsed;
             if (stacks.Count == 0) return Task.FromResult(ctx.Fail($"stacks: could not read any thread of {p.Name} (protected process?)."));
 
             // Each thread: its frames (native down to the first JIT frame, then the .NET ones) and what it waits for.
@@ -205,8 +245,10 @@ internal static partial class InspectTools
             if (managed != null && managedProblem != null) ctx.Out.WriteLine($"! {managedProblem}");
 
             // Who waits for whom, in one place: a cycle is a deadlock, whether the links are .NET locks or Windows objects.
+            // A wait chain counts only when its thread stood still while the chains were read; the .NET locks and the
+            // critical sections were read when their threads were stopped.
             var edges = new Dictionary<int, (int owner, string text)>();
-            foreach (var (tid, w) in (managed?.Waits ?? []).Concat(waits))
+            foreach (var (tid, w) in (managed?.Waits ?? []).Concat(waits.Where(x => stoodStill.Contains(x.Key) || fromSection.Contains(x.Key))))
                 if (w.OwnerTid != null) edges.TryAdd(tid, (w.OwnerTid.Value, w.Hop ?? w.Text)); // a .NET lock first: it says more than the event under it
             var reported = new HashSet<int>();
             foreach (var start in edges.Keys.OrderBy(k => k))
@@ -450,7 +492,7 @@ internal static partial class InspectTools
         var suspended = false;
         try
         {
-            if ((wow ? Wow64SuspendThread(thread) : SuspendThread(thread)) == uint.MaxValue) return null;
+            if (!PauseThread(thread, wow)) return null;
             suspended = true;
             new Span<byte>(context, 1232).Clear();
             if (wow) *(uint*)context = 0x10003; // WOW64_CONTEXT_CONTROL | WOW64_CONTEXT_INTEGER
@@ -552,7 +594,7 @@ internal static partial class InspectTools
         }
         finally
         {
-            if (suspended) ResumeThread(thread);
+            if (suspended) ResumePausedThread(thread);
             Win32.CloseHandle(thread);
             NativeMemory.AlignedFree(context);
         }
@@ -802,6 +844,151 @@ internal static partial class InspectTools
         if (found.Count > top) ctx.Out.WriteLine($"… {found.Count - top} more distinct texts (--top, or a narrower pattern)");
         return 0;
     }
+
+    // ------------------------------------------------------------------ what agentprobe has paused
+
+    // A thread stays suspended when the program that suspended it is gone, and no finally runs when agentprobe ends
+    // with Environment.Exit (the share window closed, `end`, an update). So whatever is paused here is written down
+    // first, and ResumeAllPaused lets all of it go on.
+    private static readonly object PausedGate = new();
+    private static readonly HashSet<nint> PausedProcesses = []; // handles with PROCESS_SUSPEND_RESUME
+    private static readonly HashSet<nint> PausedThreads = [];   // handles with THREAD_SUSPEND_RESUME
+    private static Dictionary<int, uint>? _dumpBefore;          // a dump is being written: its threads' suspend counts before dbghelp stopped them
+    private static int _dumpPid;
+    private static bool _ending, _exitHooked;
+
+    /// <summary>
+    /// Lets everything go on that agentprobe has paused in other programs (a .NET process while `stacks` reads it, a
+    /// thread whose stack is walked). For the end of a session: a command still at work then fails or reads a program
+    /// that runs. With <paramref name="ending"/>, for the end of agentprobe itself, nothing is paused from then on, and
+    /// a process whose dump is being written goes on too; without it that dump is left to finish, which ends its pause.
+    /// </summary>
+    public static void ResumeAllPaused(bool ending = false)
+    {
+        lock (PausedGate)
+        {
+            _ending |= ending;
+            foreach (var thread in PausedThreads) ResumeThread(thread);
+            foreach (var process in PausedProcesses) NtResumeProcess(process);
+            PausedThreads.Clear();
+            PausedProcesses.Clear();
+        }
+
+        if (!ending) return;
+
+        // A dump in the middle: dbghelp stopped every thread of the process and starts them when it is done. A small
+        // dump is done in a moment; one that is not gets its threads back here, each as often as dbghelp stopped it
+        // (a thread that `freeze` or the program itself suspended before stays that way).
+        for (var i = 0; i < 10 && Volatile.Read(ref _dumpBefore) != null; i++) Thread.Sleep(50);
+        Dictionary<int, uint>? before;
+        int pid;
+        lock (PausedGate) (before, pid) = (_dumpBefore, _dumpPid);
+        if (before == null) return;
+        foreach (var (tid, now) in SuspendCounts(pid))
+        {
+            var thread = OpenThread(0x0002, 0, (uint)tid); // SUSPEND_RESUME
+            if (thread == 0) continue;
+            for (var extra = (long)now - before.GetValueOrDefault(tid); extra > 0; extra--) ResumeThread(thread);
+            Win32.CloseHandle(thread);
+        }
+    }
+
+    /// <summary>Pauses a whole process (a handle with PROCESS_SUSPEND_RESUME). False when Windows refused, or agentprobe is ending.</summary>
+    internal static bool PauseProcess(nint process)
+    {
+        lock (PausedGate)
+        {
+            if (_ending || NtSuspendProcess(process) < 0) return false;
+            PausedProcesses.Add(process);
+            HookExit();
+            return true;
+        }
+    }
+
+    /// <summary>Lets a process that <see cref="PauseProcess"/> paused go on, unless <see cref="ResumeAllPaused"/> already has.</summary>
+    internal static void ResumeProcess(nint process)
+    {
+        lock (PausedGate)
+            if (PausedProcesses.Remove(process)) NtResumeProcess(process);
+    }
+
+    private static bool PauseThread(nint thread, bool wow)
+    {
+        lock (PausedGate)
+        {
+            if (_ending || (wow ? Wow64SuspendThread(thread) : SuspendThread(thread)) == uint.MaxValue) return false;
+            PausedThreads.Add(thread);
+            HookExit();
+            return true;
+        }
+    }
+
+    private static void ResumePausedThread(nint thread)
+    {
+        lock (PausedGate)
+            if (PausedThreads.Remove(thread)) ResumeThread(thread);
+    }
+
+    /// <summary>
+    /// MiniDumpWriteDump, which stops every thread of the process while it writes, with that written down for
+    /// <see cref="ResumeAllPaused"/>. False with ERROR_OPERATION_ABORTED when agentprobe is ending.
+    /// </summary>
+    internal static bool WriteDump(nint process, int pid, nint file, uint type, out int error)
+    {
+        lock (DbgHelpLock) // dbghelp is single-threaded; `stacks` uses it too
+        {
+            var before = SuspendCounts(pid);
+            lock (PausedGate)
+            {
+                if (_ending)
+                {
+                    error = 995; // ERROR_OPERATION_ABORTED
+                    return false;
+                }
+
+                (_dumpPid, _dumpBefore) = (pid, before);
+                HookExit();
+            }
+
+            try
+            {
+                var ok = Win32.MiniDumpWriteDump(process, pid, file, type, 0, 0, 0);
+                error = Marshal.GetLastPInvokeError();
+                return ok;
+            }
+            finally
+            {
+                lock (PausedGate) _dumpBefore = null;
+            }
+        }
+    }
+
+    /// <summary>How often each thread of a process is suspended now (0: it runs).</summary>
+    private static unsafe Dictionary<int, uint> SuspendCounts(int pid)
+    {
+        var counts = new Dictionary<int, uint>();
+        foreach (var t in ProcessSnapshot.Take(true).FirstOrDefault(x => x.Pid == pid)?.ThreadList ?? [])
+        {
+            var thread = OpenThread(0x0800, 0, (uint)t.Tid); // QUERY_LIMITED_INFORMATION
+            if (thread == 0) continue;
+            uint count = 0;
+            if (NtQueryInformationThread(thread, 35, &count, 4, out _) >= 0) counts[t.Tid] = count; // ThreadSuspendCount
+            Win32.CloseHandle(thread);
+        }
+
+        return counts;
+    }
+
+    /// <summary>Environment.Exit runs this where it runs no finally.</summary>
+    private static void HookExit()
+    {
+        if (_exitHooked) return;
+        _exitHooked = true;
+        AppDomain.CurrentDomain.ProcessExit += (_, _) => ResumeAllPaused(ending: true);
+    }
+
+    [LibraryImport("ntdll.dll")]
+    private static unsafe partial int NtQueryInformationThread(nint thread, int infoClass, void* buffer, uint length, out uint returnLength);
 
     private const uint PROCESS_SUSPEND_RESUME = 0x0800;
 

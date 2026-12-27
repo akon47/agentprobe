@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using System.Text;
 using AgentProbe.Native;
 using AgentProbe.Util;
@@ -9,7 +10,7 @@ namespace AgentProbe.Tools;
 /// It listens on the documented DBWIN_BUFFER shared section; lines are kept in a ring buffer on the target and
 /// only the new or matching ones are sent, so chatty apps do not flood the agent.
 /// </summary>
-internal sealed unsafe class DebugCapture : IDisposable
+internal sealed unsafe partial class DebugCapture : IDisposable
 {
     private const int MaxLines = 20000;
     private readonly List<(long seq, DateTime time, int pid, string text)> _lines = [];
@@ -29,31 +30,42 @@ internal sealed unsafe class DebugCapture : IDisposable
     public void Start(bool global)
     {
         StartListener("");
-        if (global)
-        {
-            if (Win32.EnablePrivilege("SeCreateGlobalPrivilege") || Environment.IsPrivilegedProcess)
-            {
-                StartListener("Global\\");
-                Global = true;
-            }
-            else
-            {
-                Warning = "--global (services / other sessions) needs agentprobe elevated on the target; capturing this session only.";
-            }
-        }
+        if (global) AddGlobal();
     }
 
-    private void StartListener(string prefix)
+    /// <summary>
+    /// Listens to services and other sessions too; also on a capture that already runs. False, with
+    /// <see cref="Warning"/> saying why, when that could not be done.
+    /// </summary>
+    public bool AddGlobal()
     {
-        var bufferReady = Win32.CreateEvent(0, false, false, prefix + "DBWIN_BUFFER_READY");
-        var dataReady = Win32.CreateEvent(0, false, false, prefix + "DBWIN_DATA_READY");
-        var mapping = Win32.CreateFileMapping(-1, 0, 4, 0, 4096, prefix + "DBWIN_BUFFER");
-        var existed = System.Runtime.InteropServices.Marshal.GetLastPInvokeError() == 183;
+        if (Global) return true;
+        if (Win32.EnablePrivilege("SeCreateGlobalPrivilege") || Environment.IsPrivilegedProcess) Global = StartListener("Global\\");
+        else Warning = "--global (services / other sessions) needs agentprobe elevated on the target; capturing this session only.";
+        return Global;
+    }
+
+    private bool StartListener(string prefix)
+    {
+        // With the security a new object gets by default, the three made by an elevated agentprobe let only
+        // administrators and SYSTEM write: OutputDebugString in an ordinary program then finds them, may not signal
+        // the event or write the buffer, and drops its text without a word. So they are made for every signed-in
+        // program to write to. Their owner keeps every right (OW), or another capture of the same user could not even
+        // open them to say that it is not the only one. Where that descriptor cannot be made: as before.
+        var attributes = stackalloc nint[3]; // SECURITY_ATTRIBUTES: length, descriptor, inherit
+        nint descriptor = 0;
+        var security = ConvertStringSecurityDescriptorToSecurityDescriptorW("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;GRGWGX;;;AU)", 1, out descriptor, 0) ? (nint)attributes : 0;
+        (attributes[0], attributes[1], attributes[2]) = (3 * sizeof(nint), descriptor, 0);
+        var bufferReady = Win32.CreateEvent(security, false, false, prefix + "DBWIN_BUFFER_READY");
+        var dataReady = Win32.CreateEvent(security, false, false, prefix + "DBWIN_DATA_READY");
+        var mapping = Win32.CreateFileMapping(-1, security, 4, 0, 4096, prefix + "DBWIN_BUFFER");
+        var existed = Marshal.GetLastPInvokeError() == 183;
+        if (descriptor != 0) Win32.LocalFree(descriptor);
         var view = mapping != 0 ? Win32.MapViewOfFile(mapping, 4, 0, 0, 0) : 0;
         if (bufferReady == 0 || dataReady == 0 || view == 0)
         {
             Warning = $"could not open the {(prefix.Length > 0 ? "global " : "")}debug output channel.";
-            return;
+            return false;
         }
 
         if (existed && prefix.Length == 0)
@@ -96,7 +108,12 @@ internal sealed unsafe class DebugCapture : IDisposable
         };
         thread.Start();
         _threads.Add(thread);
+        return true;
     }
+
+    [LibraryImport("advapi32.dll", StringMarshalling = StringMarshalling.Utf16)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool ConvertStringSecurityDescriptorToSecurityDescriptorW(string sddl, uint revision, out nint descriptor, nint size);
 
     public (List<(long seq, DateTime time, int pid, string text)> lines, long lastSeq, long dropped) Read(long after)
     {
@@ -142,6 +159,8 @@ internal static class DebugOutputTools
             dbg [--grep REGEX] [--name PROCESS | --pid N] [--tail N] [--all] [--no-fold]
             dbg start [--global]      begin capturing now (plain `dbg` also starts it on first use)
             dbg stop
+              --global: also services and other sessions (needs agentprobe elevated on the target; the answer
+              says when it could not be had). Given to a capture that already runs, it is added to it.
               Each call returns only lines captured since the previous call, so call it after each test step.
               --all returns everything still buffered (20,000 lines). Start the capture BEFORE reproducing.
               Four or more lines in a row that differ only in their numbers are printed as the first one and
@@ -155,6 +174,23 @@ internal static class DebugOutputTools
         var a = ArgParser.Parse(args, "all", "global", "no-fold");
         var sub = a.Positionals.Count > 0 ? a.Positionals[0].ToLowerInvariant() : "";
         var capture = ctx.Runtime.DebugCapture;
+        if (sub is not ("" or "start" or "stop")) return Task.FromResult(ctx.Fail($"dbg: unknown subcommand '{sub}'. Use start, stop, or nothing for the new lines. Nothing was read."));
+
+        // The options first: a call that is refused must not have taken the new lines, which the next call would no longer get.
+        int? onlyPid = a.Has("pid") ? a.GetInt("pid", 0) : null;
+        int? tail = a.Has("tail") ? a.GetInt("tail", 50) : null;
+        System.Text.RegularExpressions.Regex? re = null;
+        if (a.Get("grep") is { } grep)
+        {
+            try
+            {
+                re = new System.Text.RegularExpressions.Regex(grep, System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+            }
+            catch (ArgumentException ex)
+            {
+                return Task.FromResult(ctx.Fail("dbg: bad --grep pattern: " + ex.Message));
+            }
+        }
 
         if (sub == "stop")
         {
@@ -175,34 +211,39 @@ internal static class DebugOutputTools
             return Task.FromResult(0);
         }
 
+        // --global on a capture that runs without it is added to it, not passed over.
+        var widened = "";
+        if (a.Flag("global") && !capture.Global)
+        {
+            if (capture.AddGlobal())
+            {
+                ctx.Runtime.Audit.Write("debug output capture: services and other sessions too (--global)");
+                widened = "from now on the output of services and other sessions is recorded too (--global)";
+            }
+            else
+            {
+                widened = "! " + capture.Warning;
+            }
+        }
+
         if (sub == "start")
         {
-            ctx.Out.WriteLine($"debug capture already running for {Format.Duration(DateTime.UtcNow - capture.StartedUtc)}");
+            ctx.Out.WriteLine($"debug capture already running for {Format.Duration(DateTime.UtcNow - capture.StartedUtc)}{(widened.Length > 0 ? "; " + widened.TrimStart('!', ' ') : "")}");
             return Task.FromResult(0);
         }
 
+        if (widened.Length > 0) ctx.Out.WriteLine(widened);
         var (lines, last, dropped) = capture.Read(a.Flag("all") ? 0 : capture.ReadCursor);
         if (!a.Flag("all")) capture.ReadCursor = last;
 
         IEnumerable<(long seq, DateTime time, int pid, string text)> filtered = lines;
-        if (a.Get("pid") is { } pidText && int.TryParse(pidText, out var pid)) filtered = filtered.Where(l => l.pid == pid);
+        if (onlyPid is { } pid) filtered = filtered.Where(l => l.pid == pid);
         if (a.Get("name") is { } name) filtered = filtered.Where(l => DebugCapture.NameOf(l.text).Contains(name.Replace(".exe", ""), StringComparison.OrdinalIgnoreCase));
-        if (a.Get("grep") is { } grep)
-        {
-            try
-            {
-                var re = new System.Text.RegularExpressions.Regex(grep, System.Text.RegularExpressions.RegexOptions.IgnoreCase);
-                filtered = filtered.Where(l => re.IsMatch(DebugCapture.TextOf(l.text)));
-            }
-            catch (ArgumentException ex)
-            {
-                return Task.FromResult(ctx.Fail("dbg: bad --grep pattern: " + ex.Message));
-            }
-        }
+        if (re != null) filtered = filtered.Where(l => re.IsMatch(DebugCapture.TextOf(l.text)));
 
         var result = filtered.ToList();
         var total = result.Count;
-        if (a.Has("tail")) result = result.TakeLast(a.GetInt("tail", 50)).ToList();
+        if (tail is { } most) result = result.TakeLast(most).ToList();
         var sb = new StringBuilder();
         var printed = result.Select(l => ($"{l.time.ToLocalTime():HH:mm:ss.fff} {DebugCapture.NameOf(l.text)}({l.pid}) {DebugCapture.TextOf(l.text)}", DebugCapture.NameOf(l.text) + " " + DebugCapture.TextOf(l.text))).ToList();
         foreach (var line in a.Flag("no-fold") ? printed.Select(l => l.Item1) : LineFold.Similar(printed)) sb.Append(line).Append('\n');
@@ -210,7 +251,7 @@ internal static class DebugOutputTools
         if (dropped > 0 && !a.Flag("all")) ctx.Out.WriteLine($"[{dropped} older lines were dropped from the buffer before being read]");
         if (total == 0) ctx.Out.WriteLine(lines.Count == 0 ? "[no new debug output]" : $"[{lines.Count} new lines, none match the filter]");
         else if (total > result.Count) ctx.Out.WriteLine($"[{total} lines matched; showing the last {result.Count}]");
-        if (capture.Warning != null && total == 0) ctx.Out.WriteLine("! " + capture.Warning);
+        if (capture.Warning != null && total == 0 && widened.Length == 0) ctx.Out.WriteLine("! " + capture.Warning);
         return Task.FromResult(0);
     }
 }

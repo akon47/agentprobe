@@ -31,6 +31,22 @@ internal static unsafe partial class DumpAnalysis
         public ulong[] ExceptionParameters = [];
         public (uint size, uint rva) ExceptionContext;
         public bool FullMemory;
+        public int Processor = -1;                  // PROCESSOR_ARCHITECTURE_* of the system info stream; -1: the dump has none
+
+        /// <summary>
+        /// Null for a dump of x64 code, which is all this tool reads further (its stack walk reads x64 registers and
+        /// unwind data, and a 64-bit program cannot load the .NET debugging DLL of another architecture); else what
+        /// it is a dump of. A 32-bit program's crash dump is one of 32-bit code: Windows writes it with a 32-bit WerFault.
+        /// </summary>
+        public string? NotX64 => Processor switch
+        {
+            9 => null,
+            0 => "32-bit (x86)",
+            5 => "32-bit ARM",
+            12 => "ARM64",
+            -1 => HasException && ExceptionContext.size < 1232 ? "other than x64" : null, // told by the size of the registers it kept
+            _ => $"processor type {Processor}",
+        };
     }
 
     [ThreadStatic]
@@ -81,7 +97,11 @@ internal static unsafe partial class DumpAnalysis
         }
 
         // The crashed thread's stack, walked from the registers the dump kept, with names from the binaries on this PC.
-        if (dump.HasException && dump.ExceptionContext.size >= 1232)
+        if (dump.HasException && dump.NotX64 is { } other)
+        {
+            o.WriteLine($"stack      not walked: this is a dump of {other} code, and agentprobe walks x64 stacks only. The exception above is all it reads from it; `pull` the file and open it in WinDbg or Visual Studio for the stack.");
+        }
+        else if (dump.HasException && dump.ExceptionContext.size >= 1232)
         {
             var frames = NativeStack(dump, out var note, out var onStack);
             if (frames.Count > 0)
@@ -157,6 +177,13 @@ internal static unsafe partial class DumpAnalysis
     {
         var o = ctx.Out;
         if (!dump.Modules.Any(m => Path.GetFileName(m.Path) is var n && (n.Equals("coreclr.dll", StringComparison.OrdinalIgnoreCase) || n.Equals("clr.dll", StringComparison.OrdinalIgnoreCase)))) return;
+        if (dump.NotX64 is { } other)
+        {
+            // No hint at a full dump here: that would be read no better.
+            o.WriteLine($".NET       not read: the .NET runtime in a dump of {other} code can only be read by a tool of that kind (dotnet-dump or WinDbg of the same architecture, on the developer PC)");
+            return;
+        }
+
         try
         {
             using var target = DataTarget.LoadDump(path);
@@ -303,6 +330,12 @@ internal static unsafe partial class DumpAnalysis
                         }
 
                         dump.FullMemory = true;
+                        break;
+                    }
+
+                    case 7: // SystemInfoStream: begins with the processor architecture
+                    {
+                        if (size >= 2) dump.Processor = BitConverter.ToUInt16(At(rva, 2), 0);
                         break;
                     }
 

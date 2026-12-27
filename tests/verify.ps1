@@ -432,6 +432,13 @@ Set-Content "$Dir\crash-tid.txt" ([ApCrash]::Tid)
         Check 'dump --analyze: the DLLs on the crashed stack with the path and version that was loaded' ($r.Out -match '(?m)^modules on that stack' -and $r.Out -match "(?mi)^\s+KERNELBASE\s+C:\\Windows\\System32\\KERNELBASE\.dll\s+$([regex]::Escape($kbVersion))\b") "KernelBase $kbVersion`n$($r.Out)"
         $r = AP -t local dump --analyze "$work\native.dmp"
         Check 'dump --analyze: a native exception by its code and its name, in the thread that raised it' ($r.Code -eq 0 -and $r.Out -match '0xC0000094 integer divide by zero' -and $r.Out -match "in thread $crashTid\b" -and $r.Out.Contains('KERNELBASE!RaiseException')) $r.Out
+        # The same dump with the processor type of a 32-bit program written into it: what is not read is said, and no
+        # fuller dump is recommended, which would be read no better.
+        $x86dump = [IO.File]::ReadAllBytes("$work\native.dmp"); $dir = [BitConverter]::ToInt32($x86dump, 12)
+        for ($k = 0; $k -lt [BitConverter]::ToInt32($x86dump, 8); $k++) { if ([BitConverter]::ToInt32($x86dump, $dir + 12 * $k) -eq 7) { $at = [BitConverter]::ToInt32($x86dump, $dir + 12 * $k + 8); $x86dump[$at] = 0; $x86dump[$at + 1] = 0 } }
+        [IO.File]::WriteAllBytes("$work\x86.dmp", $x86dump)
+        $r = AP -t local dump --analyze "$work\x86.dmp"
+        Check 'dump --analyze: a dump of a 32-bit program: the exception, that its stack is not walked and why, no hint at a full dump' ($r.Code -eq 0 -and $r.Out.Contains('0xC0000094') -and $r.Out -match '(?m)^stack\s+not walked: this is a dump of 32-bit \(x86\) code' -and $r.Out -notmatch 'crashdumps on --full') $r.Out
         $r = AP -t local dump --analyze "$work\managed-small.dmp"
         Check 'dump --analyze: a small dump gives the exception object or says the heap is not in it' ($r.Code -eq 0 -and $r.Out.Contains('0xE0434352') -and ($r.Out.Contains('System.InvalidOperationException') -or $r.Out.Contains('a small dump leaves the heap out'))) $r.Out
         Set-Content "$work\not-a-dump.dmp" 'this is a text file, not a crash dump' -Encoding ASCII
@@ -1395,6 +1402,63 @@ while ($true) {
         Stop-Process -Id $ping32.Id -Force -ErrorAction SilentlyContinue
     }
 
+    # A 32-bit process on 64-bit Windows: its loader calls the DLLs C:\Windows\System32\..., the files are the ones in
+    # SysWOW64; and its environment is a copy of its own, with other folders in it. The helper writes down what it sees.
+    if (Test-Path $ps32) {
+        $wowScript = Join-Path $work 'wow.ps1'
+        @'
+$env:APV_OWN = 'set by its own code'
+Get-ChildItem Env: | ForEach-Object { "$($_.Name)=$($_.Value)" } | Set-Content '__WORK__\env32.tmp' -Encoding UTF8
+Rename-Item '__WORK__\env32.tmp' 'env32.txt'
+Start-Sleep 7200
+'@.Replace('__WORK__', $work) | Set-Content $wowScript -Encoding UTF8
+        $wow = Start-Process $ps32 -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Quote $wowScript) -WindowStyle Hidden -PassThru; $script:extra += $wow
+        Wait-Until { Test-Path "$work\env32.txt" }
+        $r = AP -t local modules $wow.Id --grep 'kernel32'
+        Check 'modules of a 32-bit process: the file that is mapped (SysWOW64), not the path its loader says' ($r.Code -eq 0 -and $r.Out -match "(?mi)\s$([regex]::Escape("$env:WINDIR\SysWOW64\kernel32.dll"))\s*$" -and $r.Out -notmatch '(?i)\\System32\\kernel32\.dll') $r.Out
+        $r = AP -t local proc $wow.Id --env
+        $own = @(Get-Content "$work\env32.txt" -Encoding UTF8 -ErrorAction SilentlyContinue | Where-Object { $_ -match '^(ProgramFiles|CommonProgramFiles|PROCESSOR_ARCHITECTURE|PROCESSOR_ARCHITEW6432|APV_OWN)=' })
+        $shown = @($r.Out -split "`n")
+        $near = @($shown | Where-Object { $_ -match '^(ProgramFiles|CommonProgramFiles|PROCESSOR_ARCH|APV_OWN)' })
+        $differ = @($own | Where-Object { $shown -cnotcontains $_ })
+        Check 'proc --env of a 32-bit process: the variables its own code sees, also one it set itself' ($r.Code -eq 0 -and $own.Count -eq 5 -and $differ.Count -eq 0) "it sees: $($own -join '; '); shown: $($near -join '; ')"
+        Stop-Process -Id $wow.Id -Force -ErrorAction SilentlyContinue
+    }
+
+    # More modules than fit into the first buffer (1024): 1,100 copies of a small DLL, each under a name of its own.
+    $manyDir = Join-Path $work 'many'; New-Item -ItemType Directory $manyDir | Out-Null
+    $manyScript = Join-Path $work 'many.ps1'
+    @'
+Add-Type -Namespace ApVerify -Name Many -MemberDefinition '[DllImport("kernel32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr LoadLibraryExW(string path, IntPtr file, uint flags);'
+$loaded = 0
+1..1100 | ForEach-Object { $f = "__WORK__\many\apvmany-$_.dll"; [IO.File]::Copy("$env:WINDIR\System32\version.dll", $f); if ([ApVerify.Many]::LoadLibraryExW($f, [IntPtr]::Zero, 1) -ne [IntPtr]::Zero) { $loaded++ } }
+Set-Content '__WORK__\many.tmp' $loaded; Rename-Item '__WORK__\many.tmp' 'many.txt'
+Start-Sleep 7200
+'@.Replace('__WORK__', $work) | Set-Content $manyScript -Encoding UTF8
+    $many = Start-Process powershell -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Quote $manyScript) -WindowStyle Hidden -PassThru; $script:extra += $many
+    Wait-Until { Test-Path "$work\many.txt" } 180
+    $r = AP -t local modules $many.Id --grep 'apvmany-'
+    $listed = @($r.Out -split "`n" | Where-Object { $_ -match '^apvmany-\d+\.dll\s' }).Count
+    Check 'modules: a process with more than 1024 of them is listed whole' ($r.Code -eq 0 -and "$(Get-Content "$work\many.txt" -ErrorAction SilentlyContinue)" -eq '1100' -and $listed -eq 1100) "loaded $(Get-Content "$work\many.txt" -ErrorAction SilentlyContinue), listed $listed; $(($r.Out -split "`n" | Select-Object -Last 2) -join ' ')"
+    Stop-Process -Id $many.Id -Force -ErrorAction SilentlyContinue
+
+    # What a tool counts, and what it refuses instead of leaving it out.
+    $plain = AP -t local handles $helper.Id --names --grep '.'
+    $timed = AP -t local handles $helper.Id --names --grep '.' --interval 500ms
+    $a1 = if ($plain.Out -match '; (\d+) have a name matching --grep') { [int]$Matches[1] } else { -1 }
+    $a2 = if ($timed.Out -match '; (\d+) have a name matching --grep') { [int]$Matches[1] } else { -2 }
+    Check 'handles --interval --grep: counts all the names that match, not only those that changed' ($a1 -gt 10 -and (Near $a2 $a1 0.2 5)) "without --interval $a1, with it $a2`n$($timed.Out)"
+    $r = AP -t local handles $helper.Id --top 2
+    Check 'handles --top N: the N largest types, and how many more there are' ($r.Code -eq 0 -and @($r.Out -split "`n" | Where-Object { $_ -match '^\w+\s+\d+\s*$' }).Count -eq 2 -and $r.Out -match '\d+ more types, \d+ handles') $r.Out
+    $r = AP -t local ps --sort bogus --top 2
+    Check 'ps --sort with a column there is not: refused, nothing is listed' ($r.Code -eq 2 -and $r.Out -match "'bogus' is not one" -and $r.Out -notmatch '(?m)^\s*PID') "$($r.Code) $($r.Out)"
+    $r = AP -t local ps --tree --top 3
+    Check 'ps --tree --top N: N lines, and how many more there are' ($r.Code -eq 0 -and @($r.Out -split "`n" | Where-Object { $_ -match '^\s*\d+\s+\d+\s' }).Count -eq 3 -and $r.Out -match '\d+ more, further down the tree') $r.Out
+    $r = AP -t local wait --port abc --no-window 'NoSuchWindowForVerifyZz' --timeout 2s
+    Check 'wait --port with something that is no port: refused, not left out of what is waited for' ($r.Code -eq 2 -and $r.Out -notmatch '(?m)^ok') "$($r.Code) $($r.Out)"
+    $r = AP -t local wait --port 70000 --no-window 'NoSuchWindowForVerifyZz' --timeout 2s
+    Check 'wait --port 70000: refused' ($r.Code -eq 2 -and $r.Out -match 'from 1 to 65535') "$($r.Code) $($r.Out)"
+
     # A click must not land outside the desktop, and the coordinates `ui` prints can be passed as they are.
     $r = AP -t local click 999999 999999 --screen
     Check 'click: a point outside the desktop is refused, not clicked' ($r.Code -ne 0 -and $r.Out -match 'is outside the desktop' -and $r.Out -match 'nothing was done') "$($r.Code) $($r.Out)"
@@ -1492,6 +1556,22 @@ public static void Once(int port, string[] replies) {
     $r = AP -t local deps (Join-Path $fake 'App.exe')
     Check 'deps: a .NET app host whose runtime is missing is reported' ($r.Code -eq 1 -and $r.Out -match 'NO RUNTIME\s+Microsoft\.NETCore\.App 99') $r.Out
 
+    # Where the .NET host looks: the folder DOTNET_ROOT names, and how far rollForward lets it go. Here that is set for
+    # agentprobe alone, as a shell does it: a program it starts would find the runtime, one from the Start menu would not.
+    $fakeNet = Join-Path $work 'fakenet'; New-Item -ItemType Directory "$fakeNet\shared\Microsoft.NETCore.App\99.0.5" | Out-Null
+    $env:DOTNET_ROOT_X64 = $fakeNet
+    try {
+        $r = AP -t local deps (Join-Path $fake 'App.exe')
+        Check 'deps: NO RUNTIME names the folder looked in, and a runtime that agentprobe''s own DOTNET_ROOT leads to' ($r.Code -eq 1 -and $r.Out -match 'NO RUNTIME .* was not found in \S.*\\shared\\Microsoft\.NETCore\.App' -and $r.Out -match "a program that agentprobe starts .* finds 99\.0\.5 in $([regex]::Escape($fakeNet)) \(DOTNET_ROOT_X64 in agentprobe's own environment\)") $r.Out
+        '{"runtimeOptions":{"framework":{"name":"Microsoft.NETCore.App","version":"98.0.0"}}}' | Set-Content (Join-Path $fake 'App.runtimeconfig.json')
+        $r = AP -t local deps (Join-Path $fake 'App.exe')
+        Check 'deps: without rollForward another major version is not taken for the one asked for' ($r.Code -eq 1 -and $r.Out -match "nor in $([regex]::Escape($fakeNet)),") $r.Out
+        '{"runtimeOptions":{"rollForward":"Major","framework":{"name":"Microsoft.NETCore.App","version":"98.0.0"}}}' | Set-Content (Join-Path $fake 'App.runtimeconfig.json')
+        $r = AP -t local deps (Join-Path $fake 'App.exe')
+        Check 'deps: rollForward Major of the runtimeconfig is followed' ($r.Out -match 'rollForward Major' -and $r.Out -match 'a program that agentprobe starts .* finds 99\.0\.5 in ') $r.Out
+    }
+    finally { Remove-Item Env:DOTNET_ROOT_X64 }
+
     # A folder that looks like a self-contained .NET app (its own host and runtime, a runtimeconfig without a
     # framework) but has no App.deps.json: the .NET host does not start that from its own folder.
     $sc8 = Join-Path $work 'selfcontained'; New-Item -ItemType Directory $sc8 | Out-Null
@@ -1534,6 +1614,20 @@ public static void Once(int port, string[] replies) {
         $r = AP -t local deps (Join-Path $broken 'tool.exe')
         Check 'deps: reports the missing DLL, exit 1' ($r.Code -eq 1 -and $r.Out -match 'MISSING\s+NOSUCH99\.dll') $r.Out
     } else { Check 'deps: could not prepare the broken exe' $false '' }
+
+    # The Visual C++ 2008 runtime is in no folder the loader searches: it comes from WinSxS or a Microsoft.VC90.CRT folder,
+    # through a manifest. (where.exe with one import renamed to it, and such a folder next to it.)
+    $sxs = Join-Path $work 'sidebyside'; New-Item -ItemType Directory "$sxs\Microsoft.VC90.CRT" | Out-Null
+    $bytes = [IO.File]::ReadAllBytes("$env:WINDIR\System32\where.exe"); $i = [Text.Encoding]::ASCII.GetString($bytes).IndexOf('KERNEL32.dll', [StringComparison]::OrdinalIgnoreCase)
+    if ($i -gt 0) {
+        [Text.Encoding]::ASCII.GetBytes("msvcr90.dll`0").CopyTo($bytes, $i); [IO.File]::WriteAllBytes("$sxs\tool.exe", $bytes)
+        Copy-Item "$env:WINDIR\System32\version.dll" "$sxs\Microsoft.VC90.CRT\msvcr90.dll"
+        $r = AP -t local deps "$sxs\tool.exe"
+        Check 'deps: msvcr90.dll without a manifest that names its assembly is missing, and the answer says why the copy there does not count' ($r.Code -eq 1 -and $r.Out -match 'MISSING\s+msvcr90\.dll' -and $r.Out -match 'only through a manifest that names Microsoft\.VC90\.CRT') $r.Out
+        '<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0"><dependency><dependentAssembly><assemblyIdentity type="win32" name="Microsoft.VC90.CRT" version="9.0.21022.8" processorArchitecture="amd64" publicKeyToken="1fc8b3b9a1e18e3b"/></dependentAssembly></dependency></assembly>' | Set-Content "$sxs\tool.exe.manifest" -Encoding ASCII
+        $r = AP -t local deps "$sxs\tool.exe"
+        Check 'deps: msvcr90.dll that a manifest names is a note, not a problem' ($r.Code -eq 0 -and $r.Out -match '(?m)^side by side: msvcr90\.dll is in ' -and $r.Out -notmatch 'MISSING') "$($r.Code) $($r.Out)"
+    }
 
     # ------------------------------------------------------------------ exec (needs a session) is below; local helpers here
     Write-Host "`nmonitoring with a deliberate leak"
@@ -3150,6 +3244,11 @@ public static class ApHang {
                         $r = AP -t verify ps $helper.Id
                         Check 'it is told once, not with every answer' ($r.Out -notmatch 'ApVerify Hang') $r.Out
                     }
+                    if ($windowsSaysHung) {
+                        [void](AP -t verify watch start $hang.Id --interval 500ms)
+                        $script:seen = ''; Wait-Until { $script:seen += (AP -t verify watch).Out + "`n"; $script:seen -match 'hung\s.*ApVerify Hang' }
+                        $watchesHang = $script:seen -match 'hung\s.*ApVerify Hang'
+                    }
                     # The same hang, caught by itself while nobody asked: the program's method it is stuck in, and a dump.
                     $list = ''; 1..120 | ForEach-Object { if ($list -notmatch '(?m)^\s+(no )?dump') { Start-Sleep -Milliseconds 500; $list = (AP -t verify hangs).Out } }
                     $dumpFile = [regex]::Match($list, '(?m)^\s+dump (.+\.dmp)\s*$').Groups[1].Value
@@ -3157,10 +3256,59 @@ public static class ApHang {
                     $shown = (AP -t verify hangs show 1).Out
                     Check 'hangs show: every thread, and that the window thread was in the same place a moment later' ($shown -match 'UI thread' -and $shown -match 'RtlEnterCriticalSection' -and $shown -match '1\.5s later \(the same place: stuck there\)') $shown
                     Stop-Process -Id $hang.Id -Force -ErrorAction SilentlyContinue; Start-Sleep 2
+                    if ($windowsSaysHung) {
+                        Wait-Until { $script:seen += (AP -t verify watch).Out + "`n"; $script:seen -match '(?m)(gone|alive)\s.*window 0x' }
+                        [void](AP -t verify watch stop)
+                        Check 'watch: a hung window whose program ended is gone, it did not respond again' ($watchesHang -and $script:seen -match "gone\s+powershell\.exe\($($hang.Id)\) window 0x$([regex]::Escape($hangHandle.TrimStart('0'))) is gone after .* without responding again" -and $script:seen -notmatch 'responds again after') $script:seen
+                    }
                     $off = (AP -t verify hangs off).Out
                     Check 'hangs: how the hang ended' ($off -match '(?m)^#1 .*: ended \S+ later, still hanging' -and $off -match 'no longer catching hangs') $off
                 }
                 Stop-Process -Id $hang.Id -Force -ErrorAction SilentlyContinue
+
+                # ------------------------------------------------------------------ stacks: what is paused, and for how long
+                # dbghelp serves one command at a time. A .NET process whose stacks are asked for meanwhile is paused when
+                # its turn comes, not while it waits for that. Both commands are in the activity log.
+                $log = Join-Path (Split-Path $Exe) 'agentprobe-activity.log'
+                $logged = { param($text) @(Get-Content $log -Tail 60 -Encoding UTF8 -ErrorAction SilentlyContinue | Where-Object { $_.Contains($text) }).Count -gt 0 }
+                $spin2 = Start-Process powershell -ArgumentList '-NoProfile', '-Command', 'while ($true) { }' -WindowStyle Hidden -PassThru; $script:extra += $spin2
+                $still = Start-Process powershell -ArgumentList '-NoProfile', '-Command', 'Start-Sleep 7200' -WindowStyle Hidden -PassThru; $script:extra += $still
+                Wait-Settled $still.Id
+                $sampling = Start-Process $Exe -ArgumentList '-t', 'verify', 'stacks', $spin2.Id, '--sample', '15s', '--native' -WindowStyle Hidden -PassThru; $script:extra += $sampling; [void]$sampling.Handle
+                Wait-Until { & $logged "stacks of powershell.exe ($($spin2.Id)) sampled for" }
+                Start-Sleep 1
+                $reading = Start-Process $Exe -ArgumentList '-t', 'verify', 'stacks', $still.Id -WindowStyle Hidden -PassThru; $script:extra += $reading; [void]$reading.Handle
+                Wait-Until { & $logged "stacks of powershell.exe ($($still.Id)) read:" }
+                $looks = 0; $pausedLooks = 0
+                while ($looks -lt 15 -and -not $sampling.HasExited -and -not $reading.HasExited) {
+                    $threads = @((Get-Process -Id $still.Id).Threads); $looks++
+                    if (@($threads | Where-Object { "$($_.ThreadState)" -ne 'Wait' -or "$($_.WaitReason)" -ne 'Suspended' }).Count -eq 0) { $pausedLooks++ }
+                    Start-Sleep -Milliseconds 200
+                }
+                Check 'stacks: a .NET process is not paused while the command waits for another one to finish' ($looks -ge 5 -and $pausedLooks -lt $looks / 2) "paused at $pausedLooks of $looks looks"
+                [void]$reading.WaitForExit(60000); [void]$sampling.WaitForExit(60000)
+                Check 'stacks and stacks --sample are in the activity log, with whose threads were stopped' ($reading.ExitCode -eq 0 -and $sampling.ExitCode -eq 0 -and (& $logged "stacks of powershell.exe ($($still.Id)) read: the process paused for a moment") -and (& $logged "stacks of powershell.exe ($($spin2.Id)) sampled for 15")) ((Get-Content $log -Tail 8 -Encoding UTF8) -join "`n")
+                Stop-Process -Id $spin2.Id, $still.Id -Force -ErrorAction SilentlyContinue
+
+                # --global on a capture that runs without it is added, or the answer says why not (agentprobe not elevated).
+                [void](AP -t verify dbg start)
+                $r = AP -t verify dbg start --global
+                Check 'dbg start --global on a running capture: added, or said why not' ($r.Code -eq 0 -and $r.Out -match 'already running' -and $r.Out -match 'services and other sessions is recorded too|needs agentprobe elevated') $r.Out
+                $r = AP -t verify dbg --pid abc
+                Check 'dbg --pid with something that is no number: refused, not every process shown' ($r.Code -eq 2 -and $r.Out -match "'abc' is not one") "$($r.Code) $($r.Out)"
+                # What a program writes with OutputDebugString arrives, and the channel stays open to another capture of the
+                # same user (DebugView, say), which asks for every right to it.
+                $odsScript = Join-Path $work 'ods.ps1'
+                @'
+Add-Type -Namespace ApVerify -Name Ods -MemberDefinition '[DllImport("kernel32.dll", CharSet = CharSet.Unicode)] public static extern void OutputDebugStringW(string text); [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr OpenEventW(uint access, bool inherit, string name);'
+$other = [ApVerify.Ods]::OpenEventW(0x1F0003, $false, 'DBWIN_BUFFER_READY') -ne [IntPtr]::Zero
+while ($true) { [ApVerify.Ods]::OutputDebugStringW("apverify-ods other=$other"); Start-Sleep -Milliseconds 500 }
+'@ | Set-Content $odsScript -Encoding UTF8
+                $ods = Start-Process powershell -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Quote $odsScript) -WindowStyle Hidden -PassThru; $script:extra += $ods
+                $script:said = ''; Wait-Until { $script:said = (AP -t verify dbg --pid $ods.Id --tail 1).Out; $script:said -match 'apverify-ods' }
+                Check 'dbg: what a program writes with OutputDebugString arrives, and another capture could open the channel too' ($script:said -match 'apverify-ods other=True') $script:said
+                Stop-Process -Id $ods.Id -Force -ErrorAction SilentlyContinue
+                [void](AP -t verify dbg stop)
 
                 # ------------------------------------------------------------------ blackbox: the minutes before
                 # A program that ran for a while ends with an access violation's code: the stretch before is kept, with

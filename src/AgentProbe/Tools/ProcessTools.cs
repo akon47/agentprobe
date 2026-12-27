@@ -13,9 +13,11 @@ internal static partial class ProcessTools
     [
         new("ps", "Processes", "Process list: memory, handles, threads, CPU time",
             """
-            ps [name-or-pid] [--sort mem|ws|cpu|handles|threads|start|name] [--top 25] [--all] [--tree] [--cmd] [--user]
+            ps [name-or-pid] [--sort mem|ws|cpu|handles|threads|start|name|pid] [--top 25] [--all] [--tree] [--cmd] [--user]
               name filters by substring of the image name. Memory is private bytes (what leaks show up in).
-              --tree shows parent/child nesting; --cmd adds the command line; --user adds the account.
+              The 25 largest; all of them with a name, --all or --tree, unless --top says how many lines.
+              --tree shows parent/child nesting, in the order they started (--sort does not go with it);
+              --cmd adds the command line; --user adds the account.
             """, PsAsync) { Quiet = true },
         new("top", "Processes", "Who is using CPU and GPU right now (sampled) and whose memory is moving",
             """
@@ -31,7 +33,8 @@ internal static partial class ProcessTools
               redirected to the VirtualStore), bitness, version, memory + peaks, GPU memory, handles, GDI/USER
               objects, windows (whether they are hung) and DPI awareness, children. Flags append the matching
               detail section. --env: the process's environment variables as it has them NOW (not as a new process
-              would get them: an app started by a service, a launcher or a script can see another PATH).
+              would get them: an app started by a service, a launcher or a script can see another PATH). For a
+              32-bit process they are the ones its own code sees (ProgramFiles is the x86 folder).
             """, ProcAsync) { Quiet = true },
         new("threads", "Processes", "Threads of a process with CPU use, state and start module (find the busy or stuck thread)",
             """
@@ -59,9 +62,11 @@ internal static partial class ProcessTools
             """, ModulesAsync) { Quiet = true },
         new("handles", "Processes", "Open handles of a process by type, and what they refer to (which kind is leaking, and which file/key/object)",
             """
-            handles <pid|name> [--interval 10s] [--names] [--type File,Key] [--grep REGEX] [--top 30]
+            handles <pid|name> [--interval 10s] [--top N]
+            handles <pid|name> --names [--interval 10s] [--type File,Key] [--grep REGEX] [--top 30]
             handles <pid|name> --gdi [--interval 10s]
-              Counts per object type. With --interval, samples twice and shows what grew.
+              Counts per object type (all types, or the --top N largest). With --interval, samples twice and
+              shows what grew.
               --names: what the handles refer to, grouped by name with a count: file paths, registry keys, named
               events/mutexes/sections (Local\X, Global\X), pipes (\\.\pipe\X), sockets, and the process or thread
               a Process/Thread handle points at ("MyChild.exe, ended  x400" is a leak of handles to child processes
@@ -122,6 +127,14 @@ internal static partial class ProcessTools
     private static Task<int> PsAsync(ToolContext ctx, string[] args)
     {
         var a = ArgParser.Parse(args, "all", "tree", "cmd", "user");
+        var tree = a.Flag("tree");
+        var sort = (a.Get("sort") ?? "mem").ToLowerInvariant();
+        if (sort is not ("mem" or "priv" or "ws" or "cpu" or "handles" or "hnd" or "threads" or "thr" or "start" or "age" or "name" or "pid"))
+            return Task.FromResult(ctx.Fail($"ps: --sort wants mem, ws, cpu, handles, threads, start, name or pid; '{a.Get("sort")}' is not one. Nothing was listed."));
+        if (tree && a.Has("sort")) return Task.FromResult(ctx.Fail("ps: --sort does not go with --tree, which lists each process under its parent in the order they started. Nothing was listed."));
+
+        // --top when it is given, with a name and with --tree too; without it 25, and all of them for a name, --all or --tree.
+        var top = a.Has("top") ? Top(a, 25) : a.Flag("all") || tree || a.Positionals.Count > 0 ? int.MaxValue : 25;
         var all = ProcessSnapshot.Take();
         var list = a.Positionals.Count > 0 ? Find(all, a.Positionals[0]) : all;
         if (a.Get("name") is { } n) list = Find(list, n);
@@ -151,7 +164,8 @@ internal static partial class ProcessTools
             t.Add([.. cells]);
         }
 
-        if (a.Flag("tree"))
+        var rows = new List<(ProcessEntry p, string indent)>();
+        if (tree)
         {
             var byParent = list.ToLookup(p => p.ParentPid);
             var pids = list.Select(p => p.Pid).ToHashSet();
@@ -159,7 +173,7 @@ internal static partial class ProcessTools
             void Walk(ProcessEntry p, int depth)
             {
                 if (!printed.Add(p.Pid) || depth > 12) return;
-                AddRow(p, new string(' ', depth * 2));
+                rows.Add((p, new string(' ', depth * 2)));
                 foreach (var c in byParent[p.Pid].Where(c => c.Pid != p.Pid && c.CreateTime >= p.CreateTime).OrderBy(c => c.CreateTime)) Walk(c, depth + 1);
             }
 
@@ -169,7 +183,7 @@ internal static partial class ProcessTools
         }
         else
         {
-            IEnumerable<ProcessEntry> sorted = (a.Get("sort") ?? "mem").ToLowerInvariant() switch
+            IEnumerable<ProcessEntry> sorted = sort switch
             {
                 "ws" => list.OrderByDescending(p => p.WorkingSet),
                 "cpu" => list.OrderByDescending(p => p.CpuTime),
@@ -180,15 +194,21 @@ internal static partial class ProcessTools
                 "pid" => list.OrderBy(p => p.Pid),
                 _ => list.OrderByDescending(p => p.PrivateBytes),
             };
-            var top = a.Flag("all") || a.Positionals.Count > 0 ? int.MaxValue : a.GetInt("top", 25);
-            foreach (var p in sorted.Take(top)) AddRow(p, "");
-            ctx.Out.Write(t.ToString());
-            if (list.Count > top) ctx.Out.WriteLine($"… {list.Count - top} more (--all, or filter by name)");
-            return Task.FromResult(0);
+            rows.AddRange(sorted.Select(p => (p, "")));
         }
 
+        foreach (var (p, indent) in rows.Take(top)) AddRow(p, indent);
         ctx.Out.Write(t.ToString());
+        if (rows.Count > top)
+            ctx.Out.WriteLine($"… {rows.Count - top} more{(tree ? ", further down the tree" : "")} ({(a.Has("top") ? "raise --top" : "--all") + ", or filter by name"})");
         return Task.FromResult(0);
+    }
+
+    /// <summary>--top as a number of lines: one below 1 is refused, not taken for "none" or "all".</summary>
+    private static int Top(ArgParser a, int fallback)
+    {
+        var top = a.GetInt("top", fallback);
+        return top >= 1 ? top : throw new UsageException($"--top wants a number from 1; '{a.Get("top")}' is not one. Nothing was done.");
     }
 
     // ------------------------------------------------------------------ top
@@ -381,22 +401,23 @@ internal static partial class ProcessTools
         var h = ProcessDetails.Open(p.Pid, vmRead: true);
         if (h == 0) return ctx.Fail(WhyNotOpen("proc --env", p.Name, p.Pid));
         List<string>? env;
-        string? arch;
+        bool nativeSide;
         try
         {
-            arch = ProcessDetails.Architecture(h);
-            env = ProcessDetails.EnvironmentOf(h);
+            env = ProcessDetails.EnvironmentOf(h, out nativeSide);
         }
         finally
         {
             Win32.CloseHandle(h);
         }
 
-        if (env == null) return ctx.Fail($"proc --env: the environment of {p.Name} ({p.Pid}) could not be read{(arch is "x86" ? " (a 32-bit process: agentprobe reads the 64-bit view, which it does not use)" : "")}.");
+        if (env == null) return ctx.Fail($"proc --env: the environment of {p.Name} ({p.Pid}) could not be read.");
         var shown = env.Where(e => !e.StartsWith('=')) // "=C:=C:\dir": the current folder per drive, not a variable
             .Where(e => grep == null || grep.IsMatch(e)).OrderBy(e => e, StringComparer.OrdinalIgnoreCase).ToList();
+
+        // A 32-bit process is read from its own 32-bit side. Where that failed, what is shown is not what its code sees.
         ctx.Out.WriteLine($"{p.Name} ({p.Pid}): {env.Count(e => !e.StartsWith('='))} environment variables as the process has them now" + (grep != null ? $", {shown.Count} match" : "") +
-                          (arch is "x86" ? " (a 32-bit process: read from its 64-bit side, which may not show what its own code changed since it started)" : ""));
+                          (nativeSide ? " (! a 32-bit process whose own environment could not be read: this is its 64-bit side, as it was started. Its own code sees the 32-bit folders in ProgramFiles and CommonProgramFiles, x86 in PROCESSOR_ARCHITECTURE, also PROCESSOR_ARCHITEW6432, and whatever it has changed since)" : ""));
         foreach (var e in shown) ctx.Out.WriteLine(e.Length > 2000 ? e[..2000] + $"… ({e.Length} characters; `--grep` it more narrowly)" : e);
         return 0;
     }
@@ -796,10 +817,13 @@ internal static partial class ProcessTools
     private static async Task<int> HandlesAsync(ToolContext ctx, string[] args)
     {
         var a = ArgParser.Parse(args, "names", "gdi");
+        if (a.Flag("gdi") && new[] { "names", "type", "grep", "top" }.FirstOrDefault(a.Has) is { } stray)
+            return ctx.Fail($"handles: --{stray} does not go with --gdi, which lists the GDI objects by kind (a dozen lines). Nothing was read.");
+        var top = a.Has("top") ? Top(a, 30) : (int?)null; // refused before anything is waited for
         var p = Single(ctx, "handles", [.. a.Positionals]);
         if (p == null) return 2;
         if (a.Flag("gdi")) return await GdiAsync(ctx, a, p);
-        if (a.Flag("names") || a.Has("type") || a.Has("grep")) return await HandleNamesAsync(ctx, a, p);
+        if (a.Flag("names") || a.Has("type") || a.Has("grep")) return await HandleNamesAsync(ctx, a, p, top ?? 30);
         Dictionary<string, int>? before = null;
         if (a.GetDuration("interval") is { } interval)
         {
@@ -808,7 +832,7 @@ internal static partial class ProcessTools
             if (!ProcessSnapshot.Take().Any(x => x.Pid == p.Pid && x.CreateTime == p.CreateTime)) return ctx.Fail($"handles: {p.Name} ({p.Pid}) exited during the interval.");
         }
 
-        return WriteHandles(ctx, p.Pid, before);
+        return WriteHandles(ctx, p.Pid, before, top ?? int.MaxValue); // every type, unless --top says how many
     }
 
     private static async Task<int> GdiAsync(ToolContext ctx, ArgParser a, ProcessEntry p)
@@ -856,7 +880,7 @@ internal static partial class ProcessTools
         return 0;
     }
 
-    private static async Task<int> HandleNamesAsync(ToolContext ctx, ArgParser a, ProcessEntry p)
+    private static async Task<int> HandleNamesAsync(ToolContext ctx, ArgParser a, ProcessEntry p, int top)
     {
         System.Text.RegularExpressions.Regex? grep = null;
         try
@@ -889,13 +913,13 @@ internal static partial class ProcessTools
             .Where(r => grep == null || grep.IsMatch(r.name))
             .OrderByDescending(r => before != null ? r.change : r.count).ThenByDescending(r => r.count).ThenBy(r => r.type, StringComparer.Ordinal).ThenBy(r => r.name, StringComparer.OrdinalIgnoreCase)
             .ToList();
+        var matching = rows.Sum(r => r.count); // all that match, before the rows are cut to those that changed
         if (before != null) rows = rows.Where(r => r.change != 0).ToList();
 
         var named = now.Total - now.NotRead.Values.Sum() - now.Blocked;
         ctx.Out.WriteLine($"{p.Name} ({p.Pid}): {now.Total} handles{(types != null ? " of type " + string.Join(",", types) : "")}" +
                           (before != null ? $" ({now.Total - before.Total:+0;-0;+0} over {Format.Duration(interval!.Value)})" : "") +
-                          $", {named} of them looked at" + (grep != null ? $"; {rows.Sum(r => r.count)} have a name matching --grep" : ""));
-        var top = a.GetInt("top", 30);
+                          $", {named} of them looked at" + (grep != null ? $"; {matching} have a name matching --grep" : ""));
         if (rows.Count == 0)
         {
             ctx.Out.WriteLine(before != null ? "[no name changed its count during the interval]" : grep != null ? "[no handle name matches]" : "[no handles]");
@@ -918,7 +942,7 @@ internal static partial class ProcessTools
         return 0;
     }
 
-    private static int WriteHandles(ToolContext ctx, int pid, Dictionary<string, int>? before)
+    private static int WriteHandles(ToolContext ctx, int pid, Dictionary<string, int>? before, int top = int.MaxValue)
     {
         Dictionary<string, int> now;
         try
@@ -934,7 +958,8 @@ internal static partial class ProcessTools
         if (before != null) sb.Append($" ({now.Values.Sum() - before.Values.Sum():+0;-0;+0} during the interval)");
         ctx.Out.WriteLine(sb.ToString());
         var t = before != null ? new Table("TYPE", ">COUNT", ">CHANGE") : new Table("TYPE", ">COUNT");
-        foreach (var (type, count) in now.OrderByDescending(kv => kv.Value))
+        var rows = now.OrderByDescending(kv => kv.Value).ToList();
+        foreach (var (type, count) in rows.Take(top))
         {
             if (before != null)
             {
@@ -948,6 +973,7 @@ internal static partial class ProcessTools
         }
 
         ctx.Out.Write(t.ToString());
+        if (rows.Count > top) ctx.Out.WriteLine($"… {rows.Count - top} more types, {rows.Skip(top).Sum(kv => kv.Value)} handles (--top)");
         return 0;
     }
 

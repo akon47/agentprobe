@@ -19,7 +19,8 @@ internal static class DumpTool
               from the binaries on that PC, and for a .NET process the exception with its message, its own stack
               and what caused it. `crashes --why [app]` does this for the newest dump Windows kept. A .NET
               exception needs a dump with the heap (`crashdumps on --full`); a small one still gives the code,
-              the place and the native stack.
+              the place and the native stack. The stack and the .NET side are read from dumps of x64 code only:
+              the crash dump of a 32-bit or ARM64 program gives the exception and its place, and says so.
               Default is a small dump (stacks, modules, handles, data segments): enough for "where is it stuck".
               --full includes all memory (heap contents, needed for leak analysis and .NET objects); it can be large.
               Open it with WinDbg / Visual Studio / dotnet-dump on the developer PC. The process keeps running.
@@ -45,13 +46,7 @@ internal static class DumpTool
             bool ok;
             int error;
             using (var fs = new FileStream(file, FileMode.Create, FileAccess.ReadWrite, FileShare.None))
-            {
-                lock (InspectTools.DbgHelpLock) // dbghelp is single-threaded; `stacks` uses it too
-                {
-                    ok = Win32.MiniDumpWriteDump(h, pid, fs.SafeFileHandle.DangerousGetHandle(), full ? FullDump : SmallDump, 0, 0, 0);
-                    error = System.Runtime.InteropServices.Marshal.GetLastPInvokeError();
-                }
-            }
+                ok = InspectTools.WriteDump(h, pid, fs.SafeFileHandle.DangerousGetHandle(), full ? FullDump : SmallDump, out error);
 
             if (ok) return true;
             File.Delete(file);
@@ -100,11 +95,7 @@ internal static class DumpTool
             try
             {
                 await using var fs = new FileStream(file, FileMode.Create, FileAccess.ReadWrite, FileShare.None);
-                lock (InspectTools.DbgHelpLock) // dbghelp is single-threaded; `stacks` uses it too
-                {
-                    ok = Win32.MiniDumpWriteDump(h, p.Pid, fs.SafeFileHandle.DangerousGetHandle(), type, 0, 0, 0);
-                    error = System.Runtime.InteropServices.Marshal.GetLastPInvokeError();
-                }
+                ok = InspectTools.WriteDump(h, p.Pid, fs.SafeFileHandle.DangerousGetHandle(), type, out error);
             }
             catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
             {
@@ -365,7 +356,13 @@ internal static class WaitTool
         }
 
         if (a.Get("no-window") is { } nowin) checks.Add(($"window \"{nowin}\" to close", () => !UiTools.EnumerateWindows().Any(w => w.Visible && (w.Minimized || !UiTools.Cloaked(w.Hwnd)) && w.Title.Contains(nowin, StringComparison.OrdinalIgnoreCase))));
-        if (a.Get("port") is { } portText && int.TryParse(portText, out var port)) checks.Add(($"port {port}", () => NetTools.IsListening(port)));
+        if (a.Has("port"))
+        {
+            // A port that is not one is refused: left out, the other conditions alone would answer "ok".
+            var port = a.GetInt("port", 0);
+            if (port is < 1 or > 65535) return ctx.Fail($"{tool}: --port wants a TCP port from 1 to 65535; '{a.Get("port")}' is not one. Nothing was waited for.");
+            checks.Add(($"port {port}", () => NetTools.IsListening(port)));
+        }
         if ((a.Has("status") || a.Has("says")) && !a.Has("http")) return ctx.Fail($"{tool}: --status and --says go with --http <url>.");
         if (a.Get("http") is { } address)
         {

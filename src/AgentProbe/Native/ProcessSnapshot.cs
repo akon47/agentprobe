@@ -307,10 +307,30 @@ internal static unsafe partial class ProcessDetails
 
     /// <summary>
     /// The environment block the process has now (its PEB's process parameters), as NAME=value strings. Null when
-    /// it cannot be read (another user's or a protected process, or a 32-bit one whose own view is not this).
+    /// it cannot be read (another user's or a protected process). A 32-bit process on 64-bit Windows has two: the
+    /// one its own code reads and changes hangs on its 32-bit PEB, and that is the one read. Only when that fails
+    /// is the 64-bit one given, with <paramref name="nativeSide"/> set: it is what the process was started with,
+    /// before WOW64 gave it a ProgramFiles, CommonProgramFiles and PROCESSOR_ARCHITECTURE of its own.
     /// </summary>
-    public static List<string>? EnvironmentOf(nint h)
+    public static List<string>? EnvironmentOf(nint h, out bool nativeSide)
     {
+        nativeSide = false;
+        nint peb32 = 0;
+        const int ProcessWow64Information = 26; // the address of the 32-bit PEB; 0 for a 64-bit process
+        if (Win32.NtQueryInformationProcess(h, ProcessWow64Information, &peb32, (uint)sizeof(nint), out _) >= 0 && peb32 != 0)
+        {
+            // The 32-bit structures: PEB.ProcessParameters at 0x10; in those, Environment at 0x48 and EnvironmentSize at 0x290.
+            uint parameters32 = 0, block32 = 0, size32 = 0;
+            if (ReadProcessMemory(h, peb32 + 0x10, &parameters32, 4, out _) && parameters32 != 0 &&
+                ReadProcessMemory(h, (nint)parameters32 + 0x48, &block32, 4, out _) && block32 != 0)
+            {
+                ReadProcessMemory(h, (nint)parameters32 + 0x290, &size32, 4, out _);
+                if (ReadBlock(h, (nint)block32, size32) is { } own) return own;
+            }
+
+            nativeSide = true;
+        }
+
         var info = stackalloc nint[6]; // PROCESS_BASIC_INFORMATION
         if (Win32.NtQueryInformationProcess(h, 0, info, (uint)(6 * sizeof(nint)), out _) < 0 || info[1] == 0) return null;
         nint parameters = 0, block = 0;
@@ -318,6 +338,11 @@ internal static unsafe partial class ProcessDetails
         if (!ReadProcessMemory(h, info[1] + 0x20, &parameters, (nuint)sizeof(nint), out _) || parameters == 0) return null; // PEB.ProcessParameters
         if (!ReadProcessMemory(h, parameters + 0x80, &block, (nuint)sizeof(nint), out _) || block == 0) return null;      // .Environment
         ReadProcessMemory(h, parameters + 0x3F0, &size, (nuint)sizeof(nuint), out _);                                    // .EnvironmentSize
+        return ReadBlock(h, block, size);
+    }
+
+    private static List<string>? ReadBlock(nint h, nint block, nuint size)
+    {
         if (size == 0 || size > 1 << 22) size = 1 << 16;
         var buffer = (char*)NativeMemory.Alloc(size + 4);
         try
@@ -358,25 +383,64 @@ internal static unsafe partial class ProcessDetails
     [LibraryImport("user32.dll")]
     private static partial uint GetSystemDpiForProcess(nint process);
 
-    public static List<(nint baseAddr, uint size, string path)> Modules(nint h)
+    /// <summary>
+    /// The modules of a process, each with the file it is: the file Windows has mapped at that address, not the path
+    /// the loader was given. For a 32-bit process the loader says C:\Windows\System32 where the file is the one in
+    /// SysWOW64, and a version or a PDB read from that path would be the 64-bit DLL's. Where Windows names no mapped
+    /// file, or it is on no drive letter (a network share), the loader's path stays.
+    /// </summary>
+    /// <param name="loaderPaths">Gets the loader's path of each module whose file has another path: what the program itself calls it.</param>
+    public static List<(nint baseAddr, uint size, string path)> Modules(nint h, Dictionary<nint, string>? loaderPaths = null)
     {
         var result = new List<(nint, uint, string)>();
         var mods = new nint[1024];
-        fixed (nint* pm = mods)
+        var count = 0;
+        for (var attempt = 0; attempt < 4; attempt++)
         {
-            if (!Win32.EnumProcessModulesEx(h, pm, (uint)(mods.Length * sizeof(nint)), out var needed, 3)) return result; // LIST_MODULES_ALL
-            var count = Math.Min((int)(needed / sizeof(nint)), mods.Length);
-            var name = stackalloc char[1024];
-            for (var i = 0; i < count; i++)
+            fixed (nint* pm = mods)
             {
-                var len = Win32.GetModuleFileNameEx(h, pm[i], name, 1024);
-                Win32.GetModuleInformation(h, pm[i], out var info, (uint)sizeof(MODULEINFO));
-                result.Add((pm[i], info.SizeOfImage, len > 0 ? new string(name, 0, (int)len) : "?"));
+                if (!Win32.EnumProcessModulesEx(h, pm, (uint)(mods.Length * sizeof(nint)), out var needed, 3)) return result; // LIST_MODULES_ALL
+                count = (int)(needed / sizeof(nint));
             }
+
+            if (count <= mods.Length) break;
+            mods = new nint[count + 64]; // more than fit: again, with room for what is loaded meanwhile
+        }
+
+        count = Math.Min(count, mods.Length);
+        var devices = Tools.AccessTracer.DeviceMap();
+        var name = stackalloc char[1024];
+        for (var i = 0; i < count; i++)
+        {
+            var len = Win32.GetModuleFileNameEx(h, mods[i], name, 1024);
+            var path = len > 0 ? new string(name, 0, (int)len) : "?";
+            len = GetMappedFileName(h, mods[i], name, 1024);
+            if (len > 0 && DrivePath(new string(name, 0, (int)len), devices) is { } mapped && !mapped.Equals(path, StringComparison.OrdinalIgnoreCase))
+            {
+                if (path != "?") loaderPaths?.TryAdd(mods[i], path);
+                path = mapped;
+            }
+
+            Win32.GetModuleInformation(h, mods[i], out var info, (uint)sizeof(MODULEINFO));
+            result.Add((mods[i], info.SizeOfImage, path));
         }
 
         return result;
     }
+
+    /// <summary>\Device\HarddiskVolume3\Windows\x.dll as C:\Windows\x.dll; null when no drive letter stands for that device.</summary>
+    private static string? DrivePath(string devicePath, Dictionary<string, string> devices)
+    {
+        foreach (var (device, drive) in devices)
+        {
+            if (devicePath.Length > device.Length && devicePath[device.Length] == '\\' && devicePath.StartsWith(device, StringComparison.OrdinalIgnoreCase)) return drive + devicePath[device.Length..];
+        }
+
+        return null;
+    }
+
+    [LibraryImport("kernel32.dll", EntryPoint = "K32GetMappedFileNameW")]
+    private static partial uint GetMappedFileName(nint process, nint address, char* name, uint size);
 
     public static string ExitCodeName(uint code) => code switch
     {

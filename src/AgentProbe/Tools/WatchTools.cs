@@ -119,7 +119,7 @@ internal sealed class Watcher : IDisposable
     /// </summary>
     /// <remarks>noCode: an exit whose exit code could not be read, so nobody can say whether it was a crash.</remarks>
     private readonly List<(DateTime time, string text, bool own, bool noCode)> _events = [];
-    private readonly Dictionary<nint, DateTime> _hung = [];
+    private readonly Dictionary<nint, (DateTime since, int pid, string name)> _hung = [];
     private readonly Series _cpu = new(), _ram = new(), _commit = new();
     private readonly CancellationTokenSource _stop = new();
     private readonly List<string> _focus;
@@ -278,7 +278,7 @@ internal sealed class Watcher : IDisposable
                 }
             }
 
-            foreach (var tr in _procs.Values.Where(x => x.Exited == null && !seen.Contains((x.Pid, x.CreateTime))))
+            foreach (var tr in _procs.Values.Where(x => x.Exited == null && !seen.Contains((x.Pid, x.CreateTime))).ToList())
             {
                 tr.Exited = DateTime.UtcNow;
                 var code = "";
@@ -298,20 +298,32 @@ internal sealed class Watcher : IDisposable
 
                 var lived = tr.CreateTime > 0 ? " after " + Format.Duration(DateTime.UtcNow - DateTime.FromFileTimeUtc(tr.CreateTime)) : "";
                 _events.Add((DateTime.UtcNow, $"exit  {tr.Name}({tr.Pid}){code}{lived}", tr.Related || crashed, code.Length == 0));
+
+                // Its exit is told; only a watched one is read after that (the report lists it as exited). The others
+                // go, or a long watch would keep, and look through, every process the PC ever ran.
+                if (!tr.Focus) _procs.Remove((tr.Pid, tr.CreateTime));
             }
 
             // Windows that stop / resume responding.
             var names = snapshot.ToDictionary(p => p.Pid, p => p.Name);
-            var hungNow = windows.Where(w => w.Visible && w.Hung && w.Title.Length > 0).ToDictionary(w => w.Hwnd);
+            // Not the picture of a hung window that Windows puts over it (class Ghost, a window of dwm.exe with the same title): it
+            // goes away when the program answers again, which would read as a window that never did.
+            var hungNow = windows.Where(w => w.Visible && w.Hung && w.Title.Length > 0 && w.Class != "Ghost").ToDictionary(w => w.Hwnd);
             foreach (var (hwnd, w) in hungNow)
             {
-                if (_hung.TryAdd(hwnd, DateTime.UtcNow))
+                if (_hung.TryAdd(hwnd, (DateTime.UtcNow, w.Pid, names.GetValueOrDefault(w.Pid, "?"))))
                     _events.Add((DateTime.UtcNow, $"hung  {names.GetValueOrDefault(w.Pid, "?")}({w.Pid}) \"{Format.Clip(w.Title, 50)}\" stopped responding", true, false));
             }
 
-            foreach (var hwnd in _hung.Keys.Where(h => !hungNow.ContainsKey(h)).ToList())
+            foreach (var (hwnd, was) in _hung.Where(h => !hungNow.ContainsKey(h.Key)).ToList())
             {
-                _events.Add((DateTime.UtcNow, $"alive window 0x{(long)hwnd:X} responds again after {Format.Duration(DateTime.UtcNow - _hung[hwnd])}", true, false));
+                // A window that is gone has not answered: it was closed, or its program ended, still hanging.
+                var after = Format.Duration(DateTime.UtcNow - was.since);
+                var window = windows.FirstOrDefault(w => w.Hwnd == hwnd);
+                if (window is { Hung: true }) continue; // hidden or without a title now, and no more responsive for that
+                _events.Add((DateTime.UtcNow, window != null
+                    ? $"alive window 0x{(long)hwnd:X} responds again after {after}"
+                    : $"gone  {was.name}({was.pid}) window 0x{(long)hwnd:X} is gone after {after} without responding again ({(snapshot.Any(p => p.Pid == was.pid) ? "closed, or its process is ending" : "its process has ended")})", true, false));
                 _hung.Remove(hwnd);
             }
 
@@ -520,7 +532,8 @@ internal static class WatchTools
               with start->end and growth per minute. Steady growth that continues for 2+ minutes is flagged LIKELY LEAK;
               before that it says "too early to call it a leak", because start-up growth looks the same.
               Events: starts and exits (exit codes decoded, e.g. 0xC0000005 access violation) and windows that
-              stop responding. With named processes the report lists the events of those processes and of what
+              stop responding (then "responds again", or "is gone ... without responding again" when the window
+              was closed or its process ended). With named processes the report lists the events of those processes and of what
               they started, plus any other process that ended with a crash code (an exception or fail-fast exit
               code) and any window that stopped responding; the starts and exits of unrelated processes are
               counted, not listed (--all-events lists them too, including those left out of earlier reports).
