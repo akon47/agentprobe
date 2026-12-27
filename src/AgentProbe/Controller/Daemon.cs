@@ -461,8 +461,12 @@ internal sealed partial class Daemon
         _targets.Values.FirstOrDefault(r => r.Key != key && r.Online && r.Machine.Equals(name, StringComparison.OrdinalIgnoreCase));
 
     /// <summary>Gives a PC a name. Returns what is wrong with the name, for a person (in Korean when <paramref name="ko"/>), or "".</summary>
-    public string SetLabel(string key, string? label, bool ko = false)
+    public string SetLabel(string key, string? label, bool ko = false) => SetLabel(key, label, ko, out _);
+
+    /// <param name="note">What the caller should be told although the name was given, or "".</param>
+    private string SetLabel(string key, string? label, bool ko, out string note)
     {
+        note = "";
         var machineId = key;
         lock (_targets)
         {
@@ -484,9 +488,17 @@ internal sealed partial class Daemon
                 _targets.TryRemove(holder.Key, out _);
             }
 
-
             if (label != null)
             {
+                // Known by its kept name alone since this process started: a person may give that name away, but not without being told.
+                if (_labels.Concat(_names).Any(l => l.Key != key && l.Key.Split(':')[0] != record.MachineId && _knownKeys.ContainsKey(l.Key) && l.Value.Equals(label, StringComparison.OrdinalIgnoreCase)))
+                {
+                    note = ko
+                        ? $"[{label}은(는) 지금 연결되어 있지 않은 다른 PC의 이름이었습니다. 그 PC는 다시 연결되면 다른 이름을 받습니다]"
+                        : $"[{label} was the name of another PC, which is not connected now: it gets another name when it connects again]";
+                    Log($"{label}: the name was taken from a PC that is not connected");
+                }
+
                 foreach (var other in _labels.Where(l => l.Key != key && l.Value.Equals(label, StringComparison.OrdinalIgnoreCase)).Select(l => l.Key).ToList()) _labels.Remove(other);
                 foreach (var other in _names.Where(l => l.Key != key && l.Value.Equals(label, StringComparison.OrdinalIgnoreCase)).Select(l => l.Key).ToList()) _names.Remove(other);
             }
@@ -595,7 +607,20 @@ internal sealed partial class Daemon
             else
             {
                 match = online.Where(r => r.Name.Equals(part, StringComparison.OrdinalIgnoreCase)).ToList();
-                if (match.Count == 0 && !_targets.Values.Any(r => !r.Online && r.Name.Equals(part, StringComparison.OrdinalIgnoreCase))) match = online.Where(r => r.Machine.Equals(part, StringComparison.OrdinalIgnoreCase) || r.Address == part).ToList();
+                if (match.Count == 0 && !_targets.Values.Any(r => !r.Online && r.Name.Equals(part, StringComparison.OrdinalIgnoreCase)))
+                {
+                    // Also after a restart of this process, which knows such a PC by its kept name alone.
+                    bool away;
+                    lock (_targets) away = NamedElsewhere(part, "");
+                    if (away)
+                    {
+                        error = L($"{part} is not connected (it is the name of a PC known here). Nothing was run. Connected: ", $"{part}은(는) 연결되어 있지 않습니다 (여기서 아는 PC의 이름입니다). 아무것도 실행하지 않았습니다. 연결된 PC: ") + string.Join(", ", online.Select(r => r.Name));
+                        return [];
+                    }
+
+                    match = online.Where(r => r.Machine.Equals(part, StringComparison.OrdinalIgnoreCase) || r.Address == part).ToList();
+                }
+
                 if (match.Count > 1)
                 {
                     // One word means one PC. (all, a * and a comma list are how several are asked for.)
@@ -805,14 +830,14 @@ internal sealed partial class Daemon
                     return targets.Count == 0 ? 3 : 2; // 3: no such PC is connected, as for every command
                 }
 
-                var problem = SetLabel(targets[0].RecordKey, req.Text, ko);
+                var problem = SetLabel(targets[0].RecordKey, req.Text, ko, out var note);
                 if (problem.Length > 0)
                 {
                     await Err("name: " + problem);
                     return 2;
                 }
 
-                await Out(L($"{targets[0].Machine} is now called {targets[0].DisplayName}\n", $"{targets[0].Machine}의 이름을 {targets[0].DisplayName}(으)로 바꿨습니다\n"));
+                await Out(L($"{targets[0].Machine} is now called {targets[0].DisplayName}\n", $"{targets[0].Machine}의 이름을 {targets[0].DisplayName}(으)로 바꿨습니다\n") + (note.Length > 0 ? note + "\n" : ""));
                 return 0;
             }
 

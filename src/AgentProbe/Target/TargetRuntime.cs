@@ -199,6 +199,12 @@ internal sealed class TargetRuntime
 
     public bool RebootPending { get; set; }
 
+    /// <summary>The person here is being asked for administrator rights, or has just allowed them (`elevate`).</summary>
+    public bool Elevating { get; set; }
+
+    /// <summary>Held where a reboot or `elevate` begins: both write what the session resumes from, so only one may be under way.</summary>
+    public object RestartGate { get; } = new();
+
     /// <summary>
     /// The person shared this PC with <c>share --read-only</c>: commands that look are run, commands that change
     /// anything (start, stop, write, send input) are refused. See <see cref="Tools.ToolPolicy"/>.

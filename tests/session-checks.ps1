@@ -13,7 +13,7 @@ function Start-MoreShare([string]$instance, [string[]]$arguments) {
     return $p
 }
 function MoreLine([string]$pattern) { @((AP list).Out -split "`n" | Where-Object { $_ -match $pattern }) | Select-Object -First 1 }
-# The background process answers `stop` and leaves a moment later: until then a command could still reach it.
+# `stop` answers when the background process has gone; the wait is for one that did not answer it.
 function Stop-MoreDaemon { [void](AP stop); Wait-Until { @(Get-NetTCPConnection -LocalPort ([int]$env:AGENTPROBE_PORT) -State Listen -ErrorAction SilentlyContinue).Count -eq 0 } }
 # The banner of a sharing agentprobe, and messages for it as Windows or another program would send them.
 Add-Type -Namespace ApVerify -Name Banner -MemberDefinition @'
@@ -306,6 +306,15 @@ while ($true) {
         if (-not $ended) { Stop-Process -Id $asking.Id -Force -ErrorAction SilentlyContinue }
         Check 'share that cannot ask for approval (no console, no --yes, no --trust) ends with exit 2' ($ended -and $asking.ExitCode -eq 2 -and $said.Result -match 'Cannot ask for approval') "ended: $ended, exit $(if ($ended) { $asking.ExitCode })`n$($said.Result)"
 
+        # A switch with a value, or a switch taken for the name: read otherwise than meant, this would share with full control.
+        $loose = @('--read-only=True', '--dry-run=on', '--name -read-only' | Where-Object {
+            $env:AGENTPROBE_INSTANCE = 'verifymoreb'; $psi.Arguments = "share 127.0.0.1 --lang en --yes $_"
+            try { $asking = [System.Diagnostics.Process]::Start($psi) } finally { $env:AGENTPROBE_INSTANCE = 'verifymore' }
+            $said = $asking.StandardOutput.ReadToEndAsync(); $ended = $asking.WaitForExit(20000)
+            if (-not $ended) { Stop-Process -Id $asking.Id -Force -ErrorAction SilentlyContinue }
+            -not $ended -or $asking.ExitCode -ne 2 })
+        Check 'share refuses --read-only=True, --dry-run=on and --name -read-only instead of sharing with full control' ($loose.Count -eq 0) "accepted: $loose"
+
         # --yes does not take the place of --trust: the developer PC that answers here has another key.
         $env:AGENTPROBE_INSTANCE = 'verifymoreb'
         $psi.Arguments = 'share 127.0.0.1 --lang en --yes --trust 0000-0000-0000-0001'
@@ -354,7 +363,11 @@ while ($true) {
         Wait-Until { MoreLine '^evil\s' } 40
         Check 'a name a PC gives itself holds nothing a file name or -t could not' ([bool](MoreLine '^evil\s')) (AP list).Out
         if (MoreLine '^evil\s') {
-            [void](AP stop)   # the names are kept across a restart of the background process
+            # The names are kept across a restart of the background process. (Looked at by its process: asking Windows for
+            # the port takes longer than the old one took to leave.)
+            $daemon = Get-Process -Id (Get-NetTCPConnection -LocalPort ([int]$env:AGENTPROBE_PORT) -State Listen | Select-Object -First 1).OwningProcess; [void]$daemon.Handle
+            $r = AP stop; $gone = $daemon.WaitForExit(50)   # its mutex goes a moment before the process itself
+            Check 'stop answers when the background process has gone, so that the next command cannot reach the old one' ($r.Code -eq 0 -and $r.Out -match 'daemon stopped' -and $gone) "$($r.Code) $($r.Out) gone: $gone"
             Wait-Until { MoreLine '^evil\s' } 60
             Check 'a PC has the same name after the background process was restarted' ([bool](MoreLine '^evil\s')) (AP list).Out
             $r = AP -t evil name 'a\b'
@@ -382,6 +395,16 @@ while ($true) {
         $moreStates += "$env:LOCALAPPDATA\agentprobe-verifymored"
         $third = Start-MoreShare 'verifymored' @(); Wait-Until { MoreLine "^$pc-\d+\s.*\s(idle|busy)\s" } 40
         Check 'a new PC does not get the machine name that leads to a PC with a name of its own' ([bool](MoreLine "^$pc-\d+\s.*\s(idle|busy)\s") -and -not (MoreLine "^$pc\s.*\s(idle|busy)\s")) (AP list).Out
+        # The background process starts anew and knows a PC that is away by its kept name alone: here the machine name,
+        # which is also that of the PC that is connected. Commands for the one must not run on the other.
+        Stop-Process -Id $third.Id -Force; [void](AP -t back name keeper)
+        $third = Start-MoreShare 'verifymorec' @(); Wait-Until { @((AP list).Out -split "`n" | Where-Object { $_ -match '\s(idle|busy)\s' }).Count -ge 2 } 40
+        [void](AP -t front name $env:COMPUTERNAME); $before = (AP list).Out
+        Stop-Process -Id $third.Id -Force
+        Stop-MoreDaemon; Wait-Until { MoreLine '^keeper\s.*\s(idle|busy)\s' } 60
+        $r = AP -t $env:COMPUTERNAME exec 'Write-Output reached'
+        Check 'after a restart of the background process, too, the name of a PC that is away leads to nobody else' ($before -match "(?m)^$pc\s" -and $r.Code -eq 3 -and $r.Out -match 'is not connected' -and $r.Out -notmatch '(?m)^reached') "$($r.Code) $($r.Out)`n$before"
+
         [void](AP -t all end); [void]$third.WaitForExit(8000); [void]$other.WaitForExit(8000)
     }
 }

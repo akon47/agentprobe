@@ -117,6 +117,15 @@ internal sealed partial class ShareHost
                 $"share: {bare} 뒤에 값이 필요합니다. 공유하지 않았습니다.");
         }
 
+        if (SwitchWithValue(argv) is { } valued)
+        {
+            // `share --yes --read-only=True` must not become a share with full control because "True" was not read as yes.
+            var name = valued[..valued.IndexOf('=')];
+            return Lang.T(
+                $"share: {name} takes no value: give it as {name}, or leave it out. Nothing was shared.",
+                $"share: {name}에는 값을 주지 않습니다. {name}만 적거나 빼세요. 공유하지 않았습니다.");
+        }
+
         var args = ArgParser.Parse(argv, Switches);
         if (UnknownOption(argv) is { } unknown)
         {
@@ -175,12 +184,19 @@ internal sealed partial class ShareHost
         for (var i = 0; i < argv.Length && argv[i] != "--"; i++)
         {
             if (!argv[i].StartsWith('-') || !Valued.Contains(argv[i].TrimStart('-'), StringComparer.OrdinalIgnoreCase)) continue;
-            if (i + 1 == argv.Length || argv[i + 1].StartsWith("--", StringComparison.Ordinal)) return argv[i];
+            if (i + 1 == argv.Length || argv[i + 1].StartsWith("--", StringComparison.Ordinal) || IsOwnOption(argv[i + 1])) return argv[i];
             i++;
         }
 
         return null;
     }
+
+    /// <summary>One of share's options, also with a single dash (which is read as one, and is no name for a PC).</summary>
+    private static bool IsOwnOption(string word) => word.StartsWith('-') && Switches.Concat(Valued).Contains(word.TrimStart('-').Split('=')[0], StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>The first option that is on or off and was given a value; null when there is none.</summary>
+    private static string? SwitchWithValue(string[] argv) =>
+        argv.TakeWhile(a => a != "--").FirstOrDefault(a => a.StartsWith('-') && a.Contains('=') && Switches.Contains(a.TrimStart('-').Split('=')[0], StringComparer.OrdinalIgnoreCase));
 
     /// <summary>The first option that `share` does not have, read the way <see cref="ArgParser"/> reads the line (which keeps no list of what it was given); null when there is none.</summary>
     private static string? UnknownOption(string[] argv)
@@ -889,6 +905,7 @@ internal sealed partial class ShareHost
     {
         // The reboot has written down how the session goes on after it; a handover would overwrite that.
         if (_runtime.RebootPending) throw new InvalidOperationException("a reboot of this PC is scheduled. Nothing was changed: update after it.");
+        if (_runtime.Elevating) throw new InvalidOperationException("the person at this PC is being asked for administrator rights right now (`elevate`). Nothing was changed: update when that is answered.");
         var state = ResumeStateFor("update", TimeSpan.FromMinutes(5));
         Controller.Updater.Replace(newExe, AppInfo.ExePath);
         try
@@ -932,7 +949,28 @@ internal sealed partial class ShareHost
     /// </summary>
     private (int code, string text) Elevate(TimeSpan wait, string? why)
     {
-        if (_runtime.RebootPending) return (1, "a reboot of this PC is scheduled. Nobody was asked and nothing was changed: ask again after it.");
+        // The question can stay open for minutes: a reboot asked for meanwhile would lose its resume step to this one.
+        lock (_runtime.RestartGate)
+        {
+            if (_runtime.RebootPending) return (1, "a reboot of this PC is scheduled. Nobody was asked and nothing was changed: ask again after it.");
+            if (_runtime.Elevating) return (1, "the person at the target is being asked already. Nothing was changed.");
+            _runtime.Elevating = true;
+        }
+
+        var code = -1;
+        try
+        {
+            (code, var text) = ElevateNow(wait, why);
+            return (code, text);
+        }
+        finally
+        {
+            if (code != 0) _runtime.Elevating = false; // allowed: this process is about to end
+        }
+    }
+
+    private (int code, string text) ElevateNow(TimeSpan wait, string? why)
+    {
         _runtime.Audit.Write($"{_controllerName} asks for administrator rights{(why != null ? $": {Format.Clip(why, 120)}" : "")}");
         var title = Lang.T("agentprobe: administrator rights?", "agentprobe: 관리자 권한으로 계속할까요?");
         var reason = why != null ? Lang.T($"\n\nReason given: {Format.Clip(why, 300)}", $"\n\n이유: {Format.Clip(why, 300)}") : "";

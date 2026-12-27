@@ -476,10 +476,10 @@ internal static partial class Cli
             }
             case "stop":
             {
-                if (await TryConnectAsync() is { } p) return await RequestAsync(p, new PipeMsg { Op = args.Contains("--if-idle") ? "stop-idle" : "stop" }, "stop", true);
+                if (await TryConnectAsync() is { } p) return await StopAsync(p, args.Contains("--if-idle"));
                 if (!Mutex.TryOpenExisting($"Local\\{AppInfo.PipeName}-daemon", out var there) && !_otherRights) return Say(Util.Lang.P("daemon is not running", "백그라운드 프로세스가 실행 중이 아닙니다"));
                 there?.Dispose();
-                if (!_otherRights && await TryConnectAsync(3000) is { } slow) return await RequestAsync(slow, new PipeMsg { Op = args.Contains("--if-idle") ? "stop-idle" : "stop" }, "stop", true);
+                if (!_otherRights && await TryConnectAsync(3000) is { } slow) return await StopAsync(slow, args.Contains("--if-idle"));
                 return Fail(_otherRights
                     ? Util.Lang.P(
                         "NOT stopped: agentprobe's background process is running with different rights (started from an administrator terminal, or the other way round). Run `agentprobe stop` from that kind of terminal.",
@@ -1065,6 +1065,38 @@ internal static partial class Cli
     }
 
     // ---------------------------------------------------------------- daemon plumbing
+
+    /// <summary>
+    /// `stop`: answers when the background process has gone, not when it says that it is going. The next command would
+    /// otherwise still reach the old one and be cut off, and the exe would still be locked.
+    /// </summary>
+    private static async Task<int> StopAsync(NamedPipeClientStream pipe, bool ifIdle)
+    {
+        var said = new StringWriter();
+        var code = await RequestAsync(pipe, new PipeMsg { Op = ifIdle ? "stop-idle" : "stop" }, "stop", true, said);
+        var text = said.ToString();
+        var kept = ifIdle && (text.Contains("kept running", StringComparison.Ordinal) || text.Contains("그대로 둡니다", StringComparison.Ordinal));
+        if (code == 0 && !kept && !await BackgroundProcessGoneAsync(TimeSpan.FromSeconds(5)))
+        {
+            return Fail(Util.Lang.P(
+                "agentprobe's background process was told to stop but is still running after 5 s.",
+                "agentprobe의 백그라운드 프로세스에 종료를 요청했지만 5초가 지나도 실행 중입니다."));
+        }
+
+        Console.Write(text);
+        return code;
+    }
+
+    /// <summary>Has the background process ended? It answers "stopped" a moment before it is gone.</summary>
+    internal static async Task<bool> BackgroundProcessGoneAsync(TimeSpan within)
+    {
+        for (var until = DateTime.UtcNow + within; ; await Task.Delay(50))
+        {
+            if (!Mutex.TryOpenExisting($"Local\\{AppInfo.PipeName}-daemon", out var running)) return true;
+            running.Dispose();
+            if (DateTime.UtcNow >= until) return false;
+        }
+    }
 
     /// <summary>
     /// Ends the background process unless it is serving a connected PC or an open dashboard (`stop --if-idle`).
