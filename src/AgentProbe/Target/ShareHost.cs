@@ -348,7 +348,7 @@ internal sealed partial class ShareHost
         {
             var who = (Environment.IsPrivilegedProcess ? "관리자 권한" : "일반 사용자 권한") + ReadOnlyNote;
             Console.WriteLine($"agentprobe {AppInfo.Version}  -  이 PC 공유 중: {name}, 사용자 {Environment.UserName} ({who})");
-            Console.WriteLine($"  원격에서 하는 모든 일이 아래에 나오고 여기에 남습니다: {log}");
+            Console.WriteLine($"  원격에서 바꾸거나, 파일을 읽거나, 화면을 본 일이 아래에 나오고 여기에 남습니다: {log}");
             Console.WriteLine("  멈추려면 이 창을 닫으세요. 설치되는 것은 없습니다.");
             Console.WriteLine("  잠깐만 멈추려면 이 창에서 스페이스바를 누르세요: Enter를 누를 때까지 원격 명령을 받지 않습니다.");
         }

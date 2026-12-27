@@ -195,7 +195,7 @@ internal static partial class TargetScreen
             _header.Add(new Row("\u0001" + Home.Clip(tag, cells), 0, -1, 0, ""));
         }
 
-        foreach (var part in Wrap(Lang.T($"Everything done from the other PC is listed below and saved to {_logPath}", $"다른 PC에서 하는 모든 일이 아래에 나오고 다음 파일에 남습니다: {_logPath}"), cells))
+        foreach (var part in Wrap(Lang.T($"What the other PC changes, reads from files or sees of the screen is listed below and saved to {_logPath}", $"다른 PC에서 바꾸거나, 파일을 읽거나, 화면을 본 일이 아래에 나오고 다음 파일에 남습니다: {_logPath}"), cells))
             _header.Add(new Row(part, 0, -1, 0, "90"));
         _header.Add(state.Paused
             ? new Row(Lang.T(" [Enter] Resume ", " [Enter] 다시 받기 "), 0, -1, ButtonResume, "")
