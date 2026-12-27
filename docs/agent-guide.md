@@ -1,7 +1,8 @@
 # agentprobe: guide for AI agents
 
 You are on the developer PC. `agentprobe` lets you run commands and diagnostics on another Windows PC (the *target*)
-that a person has shared with this PC. Everything you do is shown on the target's screen and written to a log there.
+that a person has shared with this PC. The person there sees what you run; what changes something, reads a file, takes
+a picture or sends input is also written to a log there.
 
 If `agentprobe` is not found, it is not on PATH yet: call the exe by its full path, or ask the user to run
 `agentprobe.exe setup` once and open a new terminal.
@@ -118,8 +119,8 @@ agentprobe kill app            # by force
   quotes. When it holds double quotes too, pipe it in as a script: `@'<newline>...<newline>'@ | agentprobe exec -f -`
   (`start -f -` for a job). Windows PowerShell 5.1 drops double quotes inside a single-quoted argument; agentprobe
   sees that and refuses the command (exit 2) instead of running it without them.
-- An option a command does not take is refused (exit 2), never ignored, and so is a value that is not a number or a
-  length of time where one is wanted: `agentprobe help <command>` lists the options.
+- An option a command does not take is refused (exit 2) with the ones it takes, never ignored, and so is a value that is
+  missing, or not a number or a length of time where one is wanted: `agentprobe help <command>` explains the options.
 - Notes agentprobe adds to an answer (a crash, a followed log, a window that hangs, a system dialog) come on stdout,
   in [brackets] after the output; stderr carries errors and warnings. Windows PowerShell 5.1 turns each stderr line into an error record
   (`agentprobe.exe : ...`, `NativeCommandError`): the text after `agentprobe.exe :` is the message.

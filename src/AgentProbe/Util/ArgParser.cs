@@ -9,6 +9,21 @@ internal sealed class ArgParser
     private readonly Dictionary<string, string> _options = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _flags = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, List<string>> _all = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _valueless = new(StringComparer.OrdinalIgnoreCase); // came last, with nothing after them
+
+    /// <summary>
+    /// Options that may come without a value (<c>crashes --why</c>, <c>logs --tail</c>), and ones whose tool says
+    /// itself what is missing (<c>limit --cores</c>). Every other option that is read as a value and came last
+    /// without one is refused: <c>events --since</c> would otherwise answer for the default time as if it had been
+    /// asked for. A new option whose value may be left out is added here (or declared as a flag where it is parsed).
+    /// </summary>
+    private static readonly HashSet<string> ValueOptional = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "analyze", "around", "around-file", "at", "auto", "below", "between", "body", "class", "control", "cores", "cpus", "diff",
+        "display", "exe", "file", "for", "grep", "has", "head", "http", "hwnd", "hz", "idle", "in", "json", "last", "lnk", "memory",
+        "name", "no-ui", "nth", "object", "pid", "port", "priority", "region", "replace", "replace-wait", "resolution", "save",
+        "says", "scale", "show", "status", "strings", "tail", "thumb", "tid", "type", "ui", "upload", "why", "window",
+    };
 
     public List<string> Positionals { get; } = [];
 
@@ -48,6 +63,7 @@ internal sealed class ArgParser
                     else
                     {
                         p._flags.Add(name);
+                        p._valueless.Add(name);
                         continue;
                     }
                 }
@@ -85,13 +101,15 @@ internal sealed class ArgParser
 
     public string? Get(string name, string? alt = null)
     {
+        if (_valueless.Contains(name) && !ValueOptional.Contains(name)) throw new UsageException($"--{name} needs a value after it. Nothing was done.");
         if (_options.TryGetValue(name, out var v)) return v;
         if (alt != null && _options.TryGetValue(alt, out v)) return v;
         return null;
     }
 
     /// <summary>Every value of an option that may be given more than once (<c>--env A=1 --env B=2</c>), in order.</summary>
-    public IReadOnlyList<string> GetAll(string name) => _all.TryGetValue(name, out var v) ? v : [];
+    public IReadOnlyList<string> GetAll(string name) =>
+        _valueless.Contains(name) ? throw new UsageException($"--{name} needs a value after it. Nothing was done.") : _all.TryGetValue(name, out var v) ? v : [];
 
     /// <summary>A decimal number option; a value that is not one (0,5 for 0.5) is refused rather than replaced by the default.</summary>
     public double GetDouble(string name, double fallback)

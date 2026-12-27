@@ -12,7 +12,7 @@
 credentials, and remember to undo all of it afterwards. **agentprobe** replaces that with one step:
 
 1. Copy `agentprobe.exe` to the PC with the problem, double-click it and choose **Share this PC**.
-2. It finds your developer PC on the network by itself. The person at that PC presses **Enter** to allow it.
+2. It finds your developer PC on the network by itself. The person at that PC clicks its name to allow it.
 3. Your agent (Claude Code, or you in a terminal) runs `agentprobe ...` commands on your PC. They execute over there.
 
 Close the window on the tested PC and it is over. Nothing was installed.
@@ -45,13 +45,9 @@ This adds that folder to your user `PATH`, so you and your agent can type just `
 opens TCP/UDP 48650 in Windows Firewall so tested PCs can find this one (it asks for administrator rights once).
 `agentprobe setup --remove` undoes both.
 
-**On the PC to test:** copy `agentprobe.exe` there and run it. It lists the developer PCs it found:
-
-```
-  [1] DEV-PC  (user alex)  192.168.0.20  key 3F9A-21C4-88D0-B7E1
-
-Let DEV-PC run commands on this PC with the rights of tester? [Y/n]
-```
+**On the PC to test:** copy `agentprobe.exe` there, run it and choose **Share this PC**. It asks about the developer
+PC it found, by name and key (compare the key with the one on the developer PC's start screen), and says whose rights
+that PC gets. A click on **Allow DEV-PC**, or its number key, starts the session; **Allow none** or Esc refuses.
 
 **Back on your developer PC:**
 
@@ -155,7 +151,7 @@ behind a router or on a larger VPN is not found that way; start it with the addr
 | Desktop | `ui` (a window's controls as text with their state: selected, checked, expanded, scroll position, slider value; click, tap, read and fill them by name, scrolling a control into view first when the mouse has to reach it, and each action says what changed on the screen; `--diff` for what changed since the last look, `--pos` for coordinates; `ui --at @x,y` for what is at a point; a control without a name by kind and number, `Edit:1`, or by position), `windows` (also windows without a title, such as a WPF dialog or login screen, by their class; `--grep` and `--pid` to filter; flags a Windows prompt waiting for the person: firewall, UAC, credentials; open menus; full-screen windows; the display scale, and windows that Windows enlarges for it), `fps` (how many pictures a second a window really shows, and each time it stood still), `audio` (which program plays a sound, how loud, and every break in it), `display` (`display set` changes resolution or scale for a test and puts it back; each display's monitor by its EDID name and connection, refresh rate, HDR; a PC without a monitor; whether screen capture gets frames; what the full-screen window in front does), `screenshot` (screen, display, or one window drawn by itself so that nothing in front hides it, scaled; one control or a region; only what changed; or numbers instead of a picture), `click` (names the window that got the click, and refuses when another window is in front of the one you name), `touch` (tap, double tap, press and hold, drag as a finger does, also with a rest before it moves, as touch apps want for picking an item up; also on a PC without a touch screen), `drag`, `scroll`, `type`, `key`, `focus`, `clip` (read and set the clipboard), `expect --looks-like` (the picture against a baseline, one line: same or how much differs), `record` (a timeline of what changed on the screen, with pictures of the changes only), `screenshot --text` (text read by Windows' text recognition, where UI Automation sees none), `fps --presents` (how many pictures a program itself draws and how evenly, next to what reaches the screen; needs an administrator or a member of "Performance Log Users") |
 | Session | `list` (what each PC is doing, since when it is connected, whether the person there has paused it), `dashboard`, `name`, `history` (with how much each command wrote; `--as-steps` turns what was done into a file `run` repeats), `learn` (a person does it once at the PC, and their clicks and entries come back as steps for `run`; no passwords, only that program), `elevate` (asks the person at the tested PC to let the session go on with administrator rights), `bundle` (specs, crashes, errors, logs, dumps, stacks and screens in one zip), `report` (the session as one HTML page for a person: what was run, what passed and failed), `result`, `reboot --wait`, `end` |
 
-`agentprobe help` lists everything; `agentprobe help <command>` shows the options.
+`agentprobe help` lists the commands; `agentprobe help <command>` shows the options of each.
 
 ### A leak hunt, start to finish
 
@@ -209,8 +205,8 @@ the start screen. Enter takes what the PC was last time (a PC that has been a de
 is shared). `agentprobe share` and `agentprobe home` go there without the question.
 
 The start screen is a short list of lines to click. Three of them copy what an agent needs: the prompt to paste
-into a chat, and the `claude mcp add` / `codex mcp add` commands, with this exe's path already filled in. The others open the dashboard, list the connected PCs, share this PC, run the one-time
-setup and, when there is one, install an update. Click a line or press its number (lines highlight under the mouse);
+into a chat, and the `claude mcp add` / `codex mcp add` commands, with this exe's path already filled in. The others open the dashboard, list the connected PCs, share this PC, run what is left of the one-time setup (gone
+once PATH and the firewall port are done) and, when there is one, install an update on this PC or on connected PCs. Click a line or press its number (lines highlight under the mouse);
 the PCs that are connected are listed live. A command line stays at the bottom of the window: type `list`, `help` or `-t <name> triage` there instead
 of opening another terminal. It adapts to the window size and works in Windows Terminal and in the classic console,
 from cmd and from PowerShell. Piped (an agent calling `agentprobe home`), the same information comes as plain text.
@@ -287,8 +283,10 @@ agentprobe gives a remote machine command execution on a PC, so the design assum
 - **Looking without touching.** `agentprobe share --read-only` shares a PC for diagnosis only: processes, logs, the
   screen and dumps can be read; running, clicking, sending files and every other change is refused and logged as
   refused. The window and the approval prompt say so, and only the person at that PC can lift it.
-- **There is a record.** Every command, file transfer, screenshot and input action is appended to
-  `agentprobe-activity.log` next to the exe. There is no remote command to edit or delete that file; `end --remove-exe`
+- **There is a record.** Every command that changes something, every file read or transferred, screenshot, clipboard
+  read and input action is appended to `agentprobe-activity.log` next to the exe (in `%LOCALAPPDATA%\agentprobe\logs`
+  when that folder cannot be written). Commands that only look (`ps`, `ls`, `reg`, `events`, ...) show in the window
+  there while they run and are not written to the file. There is no remote command to edit or delete that file; `end --remove-exe`
   leaves it behind on purpose.
 - **Keys, not passwords.** Each developer PC has a signing key (like an SSH host key). The tested PC pins the key it
   approved; another machine cannot take over the session or pose as that developer PC later. Traffic is encrypted

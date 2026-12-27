@@ -43,31 +43,308 @@ internal static partial class Cli
         ["devices"] = ["max"],
         ["drivers"] = ["third-party"],
         ["reboot"] = ["force"],
+        ["display"] = ["display"],       // not taken: the tool says where the display's number goes instead
         ["selfupdate"] = ["force"],
     };
+
+    /// <summary>
+    /// The options a tool takes, as they are written (--since, -r): the ones in its usage text, and with
+    /// <paramref name="unlisted"/> the ones that are not in it.
+    /// </summary>
+    internal static HashSet<string> OptionsOf(Tool tool, bool unlisted = true)
+    {
+        var known = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        // expect takes the conditions of wait, and for --looks-like what screenshot takes.
+        foreach (var t in tool.Name == "expect" ? new[] { tool, ToolRegistry.Find("wait"), ToolRegistry.Find("screenshot") } : [tool])
+        {
+            if (t == null) continue;
+
+            // What a usage text says about another command (`crashes --system` in the text of boots) is no option
+            // of this one: boots --system would be taken, do nothing, and answer as if it had been asked that.
+            var own = QuotedCommand().Replace(t.Usage, m => IsOtherCommand(m.Groups[1].Value, t) ? " " : m.Value);
+            foreach (System.Text.RegularExpressions.Match m in OptionWord().Matches(own)) known.Add(m.Value);
+        }
+
+        if (!unlisted) return known;
+        known.Add("--help");
+        known.Add("-h");
+        if (UnlistedOptions.TryGetValue(tool.Name, out var more)) known.UnionWith(more.Select(o => "--" + o));
+        return known;
+    }
+
+    [System.Text.RegularExpressions.GeneratedRegex("`([^`]+)`")]
+    private static partial System.Text.RegularExpressions.Regex QuotedCommand();
+
+    [System.Text.RegularExpressions.GeneratedRegex(@"(?<![\w-])(--[a-z][a-z0-9-]*|-[a-zA-Z])(?![\w-])")]
+    private static partial System.Text.RegularExpressions.Regex OptionWord();
+
+    /// <summary>Is the text in backquotes a command line of another command than <paramref name="tool"/>?</summary>
+    private static bool IsOtherCommand(string quoted, Tool tool)
+    {
+        var words = quoted.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+        var i = words.Length > 0 && words[0] == AppInfo.Name ? 1 : 0;
+        while (i + 1 < words.Length && words[i] is "-t" or "--target") i += 2;
+        if (i >= words.Length) return false;
+        return ToolRegistry.Find(words[i]) is { } other ? other != tool : SessionCommands.ContainsKey(words[i]);
+    }
 
     /// <summary>The first option the tool does not take, or null. Not for exec and start, whose command may hold any word, nor type, which types every word.</summary>
     internal static string? UnknownOption(Tool tool, IReadOnlyList<string> args)
     {
         if (ExecLikeTools.Contains(tool.Name) || tool.Name == "type") return null;
-
-        // expect takes the conditions of wait, and for --looks-like what screenshot takes.
-        var usage = tool.Usage + (tool.Name == "expect" ? ToolRegistry.Find("wait")?.Usage + ToolRegistry.Find("screenshot")?.Usage : "");
-        var known = new HashSet<string>(System.Text.RegularExpressions.Regex.Matches(usage, "--([a-z][a-z0-9-]*)").Select(m => m.Groups[1].Value), StringComparer.OrdinalIgnoreCase) { "help" };
-        if (UnlistedOptions.TryGetValue(tool.Name, out var more)) known.UnionWith(more);
+        var known = OptionsOf(tool);
         var afterOption = false; // the word before was an option without =value: this word may be its value
         foreach (var a in args)
         {
             // A lone -- ends the options, unless it is the value of the option before it (--grep --), as the parser reads it.
             if (a == "--" && !afterOption) break;
-            var isOption = a.Length >= 3 && a.StartsWith("--", StringComparison.Ordinal) && char.IsAsciiLetter(a[2]);
+
+            // -x too: the parser reads every word that begins with a dash and is not a number as an option, so a
+            // word like that which the tool does not know would be dropped, and the word after it with it.
+            var isOption = (a.Length >= 3 && a.StartsWith("--", StringComparison.Ordinal) && char.IsAsciiLetter(a[2])) || (a.Length >= 2 && a[0] == '-' && char.IsAsciiLetter(a[1]));
             afterOption = isOption && !a.Contains('=');
-            if (!isOption) continue;
-            var name = a[2..].Split('=', 2)[0];
-            if (!known.Contains(name)) return a;
+            if (isOption && !known.Contains(a.Split('=', 2)[0])) return a;
         }
 
         return null;
+    }
+
+    /// <summary>What is said when a tool is given an option it does not take: with the ones it does take, which saves the look into its help.</summary>
+    internal static string UnknownOptionText(Tool tool, string option)
+    {
+        var takes = OptionsOf(tool, unlisted: false).Order(StringComparer.Ordinal).ToList();
+        return $"{tool.Name}: unknown option '{option}'. Nothing was run. " +
+               (takes.Count == 0 ? "It takes no options." : $"It takes: {string.Join(' ', takes)}.") +
+               $" `agentprobe help {tool.Name}` explains them. (A value that itself starts with a dash is given as --option=value; a text that does goes after a lone --.)";
+    }
+
+    /// <summary>A command that is not a tool on a target: the options it takes (null: it reads them itself), whether words without a dash go with it, and its help.</summary>
+    private sealed record SessionCommand(string[]? Options, bool Words, Func<string> Usage);
+
+    /// <summary>
+    /// For `help &lt;command&gt;`, `&lt;command&gt; --help`, and to refuse what a command does not take: `stop --if-idel`
+    /// would otherwise stop without the condition, and `list --help` would list.
+    /// </summary>
+    private static readonly Dictionary<string, SessionCommand> SessionCommands = MakeSessionCommands();
+
+    private static Dictionary<string, SessionCommand> MakeSessionCommands()
+    {
+        static Func<string> T(string english, string korean) => () => Util.Lang.P(english, korean).Replace("\r\n", "\n");
+        var list = new SessionCommand(["--all"], false, T(
+            """
+            list [--all]
+              The PCs that are connected to this developer PC: the name -t takes, and what each is doing.
+              --all   also the PCs that were connected and are not now, with when each was last seen and its last command
+            """,
+            """
+            list [--all]
+              이 개발 PC에 연결된 PC들: -t에 쓰는 이름과 각 PC가 지금 하는 일.
+              --all   지금은 연결이 끊긴 PC도, 마지막으로 본 때와 마지막 명령과 함께 보여 줍니다
+            """));
+        return new Dictionary<string, SessionCommand>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["list"] = list,
+            ["targets"] = list,
+            ["share"] = new(null, true, T(
+                """
+                share [address ...] [--name NAME] [--yes | --trust KEY] [--read-only] [--minimized] [--lang en|ko] [--dry-run]
+                  On the PC to test: offers this PC to a developer PC and asks once whether that PC may control it. It
+                  stays shared until the window is closed; what the session changed is undone then. The developer PC is
+                  found on the network by itself; an address is where to look when it is not.
+                  --name NAME   the name the developer PC lists this PC under (default: the computer name)
+                  --trust KEY   accept exactly the developer PC with this key, without asking (the 16 characters its
+                                start screen shows, as 3F9A-21C4-88D0-B7E1)
+                  --yes         accept the first developer PC that answers, without asking: only on an isolated network
+                  --read-only   it may look, not run or change anything
+                  --minimized   the window starts minimized
+                  --dry-run     only shows where it looks and which developer PCs answer; nothing is shared
+                """,
+                """
+                share [주소 ...] [--name 이름] [--yes | --trust 키] [--read-only] [--minimized] [--lang en|ko] [--dry-run]
+                  테스트할 PC에서: 이 PC를 개발 PC에 내어 주고, 그 PC가 제어해도 되는지 한 번 묻습니다. 창을 닫을 때까지
+                  공유되며, 세션이 바꾼 것은 그때 되돌립니다. 개발 PC는 네트워크에서 스스로 찾고, 찾지 못할 때는
+                  주소를 적어 줍니다.
+                  --name 이름   개발 PC의 목록에 나올 이 PC의 이름 (기본값: 컴퓨터 이름)
+                  --trust 키    이 키의 개발 PC만 묻지 않고 승인합니다 (개발 PC 시작 화면에 나오는 16자,
+                                예: 3F9A-21C4-88D0-B7E1)
+                  --yes         처음 응답하는 개발 PC를 묻지 않고 승인합니다: 격리된 네트워크에서만 쓰세요
+                  --read-only   볼 수만 있고 실행하거나 바꿀 수 없습니다
+                  --minimized   창을 최소화한 채 시작합니다
+                  --dry-run     어디를 찾는지, 어떤 개발 PC가 응답하는지만 보여 줍니다. 공유하지 않습니다
+                """)),
+            ["dashboard"] = new([], false, T(
+                """
+                dashboard
+                  Opens the dashboard in the browser: the connected PCs with their screens, live, for a person. Prints
+                  its address and what to give an AI agent (an instructions line, the MCP command).
+                """,
+                """
+                dashboard
+                  브라우저에서 대시보드를 엽니다: 연결된 PC와 그 화면을 실시간으로 봅니다. 대시보드 주소와 AI 에이전트에게
+                  줄 문구(안내 한 줄, MCP 명령)도 출력합니다.
+                """)),
+            ["home"] = new(["--own-window"], false, T(
+                """
+                home
+                  The start screen: the texts to give an AI agent with keys and clicks to copy them, the connected PCs,
+                  and a line to type commands in. Also what agentprobe shows when a developer PC starts it without
+                  arguments.
+                """,
+                """
+                home
+                  시작 화면: AI 에이전트에게 줄 문구(숫자 키나 클릭으로 복사), 연결된 PC, 명령을 입력하는 줄.
+                  개발 PC에서 인수 없이 agentprobe를 실행했을 때 나오는 화면이기도 합니다.
+                """)),
+            ["name"] = new([], true, T(
+                """
+                name [-t target] <new-name>
+                  Gives a connected PC a name of your own: -t takes it from then on, and that PC keeps it. "" as the
+                  name takes it away again. A name has no spaces, commas or \ / : * ? " < > | and is not what -t reads
+                  as something else (all, local, an address).
+                """,
+                """
+                name [-t 대상] <새 이름>
+                  연결된 PC에 이름을 붙입니다. 그 뒤로 -t에 그 이름을 쓰고, 그 PC는 이 이름을 계속 가집니다. 이름으로 ""를
+                  주면 붙인 이름을 지웁니다. 이름에는 공백, 쉼표, \ / : * ? " < > | 를 쓸 수 없고, -t가 다르게 읽는 것
+                  (all, local, 주소)도 이름이 될 수 없습니다.
+                """)),
+            ["push"] = new([], true, T(
+                """
+                push [-t target] <local-path> [remote-path]
+                  Sends a file or a folder of this PC to the target. Without a remote path it goes into the session's
+                  workspace under its own name; a push into a folder that exists merges. The answer says where it went.
+                """,
+                """
+                push [-t 대상] <로컬 경로> [원격 경로]
+                  이 PC의 파일이나 폴더를 대상 PC로 보냅니다. 원격 경로가 없으면 세션 작업 폴더에 같은 이름으로 들어가고,
+                  이미 있는 폴더로 보내면 합쳐집니다. 어디에 들어갔는지 답에 나옵니다.
+                """)),
+            ["setup"] = new(["--remove", "--no-path", "--path-only", "--firewall-only"], false, T(
+                $"""
+                setup [--remove] [--no-path | --path-only]
+                  One-time setup of the developer PC: adds this exe's folder to your PATH, and opens TCP and UDP port
+                  {AppInfo.Port} in the firewall for the PCs that connect (asks for administrator rights once).
+                  --remove      takes both away again
+                  --no-path     the firewall rule only
+                  --path-only   the PATH only
+                """,
+                $"""
+                setup [--remove] [--no-path | --path-only]
+                  개발 PC 설정(한 번): 이 exe의 폴더를 PATH에 추가하고, 연결해 오는 PC를 위해 방화벽에서 TCP/UDP
+                  {AppInfo.Port} 포트를 엽니다 (관리자 권한을 한 번 묻습니다).
+                  --remove      둘 다 되돌립니다
+                  --no-path     방화벽 규칙만
+                  --path-only   PATH만
+                """)),
+            ["guide"] = new([], true, T(
+                """
+                guide [topic | all]
+                  How an AI agent uses agentprobe (in English): the short core, and the list of topics to read when
+                  they are needed (guide ui, guide exec, ...). guide all is everything.
+                """,
+                """
+                guide [주제 | all]
+                  AI 에이전트용 사용 안내 (영어): 짧은 핵심과, 필요할 때 읽는 주제 목록 (guide ui, guide exec, ...).
+                  guide all은 전부입니다.
+                """)),
+            ["mcp"] = new([], false, T(
+                """
+                mcp
+                  Runs as an MCP server on stdin and stdout, for agents that are set up through MCP:
+                      claude mcp add agentprobe -- "<path>\agentprobe.exe" mcp
+                  Its `run` tool takes the same command lines as this command line.
+                """,
+                """
+                mcp
+                  표준 입출력으로 MCP 서버로 실행합니다. MCP로 연결하는 에이전트용입니다:
+                      claude mcp add agentprobe -- "<경로>\agentprobe.exe" mcp
+                  그 `run` 도구는 이 명령줄과 같은 명령을 받습니다.
+                """)),
+            ["stop"] = new(["--if-idle"], false, T(
+                """
+                stop [--if-idle]
+                  Ends agentprobe's background process on this PC. The next command starts it again.
+                  --if-idle   only when nothing needs it: no PC is connected, no other agentprobe command is in
+                              progress, and the dashboard was not used in a browser in the last 90 seconds. Closing
+                              the start screen's own window does the same.
+                """,
+                """
+                stop [--if-idle]
+                  이 PC의 agentprobe 백그라운드 프로세스를 끝냅니다. 다음 명령이 다시 시작합니다.
+                  --if-idle   필요한 곳이 없을 때만: 연결된 PC가 없고, 실행 중인 다른 agentprobe 명령이 없고, 최근 90초
+                              안에 브라우저에서 대시보드를 쓰지 않았을 때. 시작 화면의 창을 닫아도 같습니다.
+                """)),
+            ["update"] = new(["--check", "--force"], false, T(
+                """
+                update [--check] [--force]
+                  Replaces this PC's agentprobe with the newest release, after verifying its signature, and restarts
+                  the background process.
+                  --check   only says whether there is a newer version
+                  --force   also while commands are running
+                update -t <name | all> [--check] [--force]
+                  Brings connected PCs to this PC's version. Their session, approval and workspace carry over.
+                """,
+                """
+                update [--check] [--force]
+                  이 PC의 agentprobe를 최신 릴리스로 바꾸고(서명을 먼저 확인합니다) 백그라운드 프로세스를 다시 시작합니다.
+                  --check   새 버전이 있는지만 알려 줍니다
+                  --force   명령이 실행 중이어도 진행합니다
+                update -t <이름 | all> [--check] [--force]
+                  연결된 PC를 이 PC와 같은 버전으로 올립니다. 세션, 승인, 작업 폴더는 그대로 이어집니다.
+                """)),
+            ["compare"] = new(["--dir", "--reg", "--grep"], true, () => Compare.Usage.Replace("\r\n", "\n")),
+            ["run"] = new(null, true, () => Steps.Usage.Replace("\r\n", "\n")),
+            ["version"] = new([], false, T("version\n  Prints the version of this agentprobe.", "version\n  이 agentprobe의 버전을 출력합니다.")),
+            ["daemon"] = new(null, true, T(
+                """
+                daemon
+                  The background process of a developer PC: it holds the connections to the shared PCs and serves the
+                  commands and the dashboard. Every command starts it when it is not running; run it by hand only to
+                  see why it does not start.
+                """,
+                """
+                daemon
+                  개발 PC의 백그라운드 프로세스: 공유된 PC와의 연결을 유지하고 명령과 대시보드를 처리합니다. 실행 중이
+                  아니면 어떤 명령이든 자동으로 시작합니다. 시작되지 않는 이유를 볼 때만 직접 실행하세요.
+                """)),
+        };
+    }
+
+    /// <summary>What `help &lt;name&gt;` prints, or null when there is no such command.</summary>
+    internal static string? HelpFor(string name) =>
+        SessionCommands.TryGetValue(name, out var session) ? session.Usage().TrimEnd() // first: `push` is both, and what is typed here is this one
+        : ToolRegistry.Find(name) is { } t ? $"{t.Name} - {t.Summary}\n\n{t.Usage.TrimEnd()}"
+        : null;
+
+    /// <summary>"Unknown command", with the commands whose names are close to what was typed.</summary>
+    internal static string UnknownCommandText(string command)
+    {
+        static int Distance(string a, string b)
+        {
+            var d = new int[b.Length + 1];
+            for (var j = 0; j <= b.Length; j++) d[j] = j;
+            for (var i = 1; i <= a.Length; i++)
+            {
+                var diagonal = d[0];
+                d[0] = i;
+                for (var j = 1; j <= b.Length; j++)
+                {
+                    var above = d[j];
+                    d[j] = Math.Min(Math.Min(d[j] + 1, d[j - 1] + 1), diagonal + (char.ToLowerInvariant(a[i - 1]) == char.ToLowerInvariant(b[j - 1]) ? 0 : 1));
+                    diagonal = above;
+                }
+            }
+
+            return d[b.Length];
+        }
+
+        var near = ToolRegistry.All.Select(t => t.Name).Concat(SessionCommands.Keys).Append("help").Distinct(StringComparer.OrdinalIgnoreCase)
+            .Select(n => (name: n, distance: n.StartsWith(command, StringComparison.OrdinalIgnoreCase) || (n.Length >= 3 && command.StartsWith(n, StringComparison.OrdinalIgnoreCase)) ? 0 : Distance(n, command)))
+            .Where(x => command.Length >= 2 && x.distance <= (command.Length <= 4 ? 1 : 2)).OrderBy(x => x.distance).ThenBy(x => x.name, StringComparer.Ordinal).Take(5).Select(x => x.name).ToList();
+        return Util.Lang.P(
+            $"Unknown command '{command}'.{(near.Count > 0 ? $" Close to it: {string.Join(", ", near)}." : "")} `agentprobe help` lists the commands.",
+            $"'{command}' 명령은 없습니다.{(near.Count > 0 ? $" 비슷한 명령: {string.Join(", ", near)}." : "")} `agentprobe help`에 명령 목록이 있습니다.");
     }
 
     /// <summary>One command line, already split into words. Also what each step of `run` goes through.</summary>
@@ -107,7 +384,7 @@ internal static partial class Cli
         while (command is "-t" or "--target" or "--full" or "-o" or "--out")
         {
             if (command == "--full") full = true;
-            else if (rest.Length == 0) return Fail($"{command} needs a value.");
+            else if (rest.Length == 0) return Fail(Util.Lang.P($"{command} needs a value.", $"{command} 뒤에 값이 필요합니다."));
             else
             {
                 if (command is "-t" or "--target") target = rest[0];
@@ -115,7 +392,7 @@ internal static partial class Cli
                 rest = rest[1..];
             }
 
-            if (rest.Length == 0) return Fail("No command given. Run `agentprobe help`.");
+            if (rest.Length == 0) return Fail(Util.Lang.P("No command given. Run `agentprobe help`.", "명령이 없습니다. `agentprobe help`를 실행해 보세요."));
             command = rest[0].ToLowerInvariant();
             rest = rest[1..];
         }
@@ -129,6 +406,48 @@ internal static partial class Cli
         {
             target = fromEnvironment;
             targetFromEnvironment = true;
+        }
+
+        if (SessionCommands.TryGetValue(command, out var session))
+        {
+            if (session.Options != null || command == "share")
+            {
+                // Before anything is done: `list --help` is a question, not a request for the list.
+                if (args.Any(x => x is "--help" or "-h" or "/?"))
+                {
+                    Console.WriteLine(session.Usage().TrimEnd());
+                    return 0;
+                }
+            }
+
+            if (session.Options != null)
+            {
+                if (args.FirstOrDefault(x => x.Length > 1 && x[0] == '-' && !session.Options.Contains(x.Split('=', 2)[0], StringComparer.OrdinalIgnoreCase)) is { } notTaken)
+                {
+                    var takes = session.Options.Where(o => o != "--own-window" && o != "--firewall-only").ToList();
+                    return Fail(Util.Lang.P(
+                        $"{command}: unknown option '{notTaken}'. Nothing was done. " + (takes.Count == 0 ? "It takes no options." : $"It takes: {string.Join(' ', takes)}.") + $" (`agentprobe help {command}`; a value that itself starts with a dash is given as --option=value)",
+                        $"{command}: 알 수 없는 옵션 '{notTaken}'. 아무것도 하지 않았습니다. " + (takes.Count == 0 ? "이 명령은 옵션을 받지 않습니다." : $"받는 옵션: {string.Join(' ', takes)}.") + $" (`agentprobe help {command}`; -로 시작하는 값은 --옵션=값 으로 적습니다)"));
+                }
+
+                if (!session.Words && args.FirstOrDefault(x => x.Length == 0 || x[0] != '-') is { } extra)
+                {
+                    return Fail(Util.Lang.P(
+                        $"{command}: '{extra}' is a word too many: it takes no arguments. Nothing was done. (`agentprobe help {command}`)",
+                        $"{command}: '{extra}'은(는) 남는 단어입니다. 이 명령은 인수를 받지 않습니다. 아무것도 하지 않았습니다. (`agentprobe help {command}`)"));
+                }
+            }
+
+            // -o is where a file that a command sends back is saved, --full prints a long answer whole: neither means
+            // anything for these, and for `run` they belong to the step that sends the file or gives the answer.
+            if (outPath != null || (full && command == "run"))
+            {
+                var misplaced = outPath != null ? "-o" : "--full";
+                return Fail(command == "run"
+                    ? $"run: {misplaced} does not go with run itself. Nothing was run. Write it in the line of the step it is for (`show --full logs MyApp`, `screenshot -o shot.png`)."
+                    : Util.Lang.P($"{command}: -o does not go with it (it says where a file that a command sends back is saved). Nothing was done.",
+                        $"{command}: -o는 이 명령과 쓰지 않습니다 (명령이 보내온 파일을 저장할 위치입니다). 아무것도 하지 않았습니다."));
+            }
         }
 
         switch (command)
@@ -192,21 +511,32 @@ internal static partial class Cli
             case "dashboard" or "home":
                 return await Home.ShowAsync(openBrowser: command == "dashboard", interactive: command == "home", ownWindow: args.Contains("--own-window"));
             case "name":
-                if (args.Length == 0) return Fail("usage: agentprobe name [-t target] <new-name>   (use \"\" to clear)");
+                if (args.Length != 1)
+                {
+                    return Fail(Util.Lang.P(
+                        "usage: agentprobe name [-t target] <new-name>   (\"\" takes the name away again; a name is one word)",
+                        "사용법: agentprobe name [-t 대상] <새 이름>   (\"\"를 주면 이름을 지웁니다. 이름은 한 단어입니다)"));
+                }
+
                 return await DaemonAsync(new PipeMsg { Op = "name", Target = target, Text = args[0] }, "name", true);
             case "compare":
                 return await Compare.RunAsync(args);
             case "push":
             {
-                if (args.Length is < 1 or > 2) return Fail("usage: agentprobe push <local-path> [remote-path]   (remote defaults to the session workspace)");
+                if (args.Length is < 1 or > 2)
+                {
+                    return Fail(Util.Lang.P(
+                        "usage: agentprobe push <local-path> [remote-path]   (remote defaults to the session workspace)",
+                        "사용법: agentprobe push <로컬 경로> [원격 경로]   (원격 경로가 없으면 세션 작업 폴더)"));
+                }
+
                 if (FullLocalPath(args[0], out var notAPath) is not { } local) return Fail($"push: {notAPath} Nothing was sent.");
                 var remote = args.Length == 2 ? args[1] : Path.GetFileName(local.TrimEnd('\\', '/'));
                 return await DaemonAsync(new PipeMsg { Op = "push", Target = target, LocalPath = local, RemotePath = remote }, "push", full);
             }
         }
 
-        if (ToolRegistry.Find(command) is not { } tool)
-            return Fail($"Unknown command '{command}'. Run `agentprobe help`.");
+        if (ToolRegistry.Find(command) is not { } tool) return Fail(UnknownCommandText(command));
 
         if (args.Contains("--help") || args.Contains("-h"))
         {
@@ -216,8 +546,7 @@ internal static partial class Cli
 
         // An option the tool does not take would be ignored without a word, and the answer would look like one to
         // the question asked (`read --since 07:40` read the whole file). It is refused here instead.
-        if (UnknownOption(tool, args) is { } unknownOption)
-            return Fail($"{tool.Name}: unknown option '{unknownOption}'. Nothing was run. `agentprobe help {tool.Name}` lists what it takes. (A value that itself starts with -- is given as --option=value.)");
+        if (UnknownOption(tool, args) is { } unknownOption) return Fail(UnknownOptionText(tool, unknownOption));
 
         // Git Bash rewrites an argument that begins with / into a Windows path before this program sees it: /c arrives
         // as C:/, /quiet as C:/Program Files/Git/quiet. Said, not refused: such a path can be meant.
@@ -316,10 +645,14 @@ internal static partial class Cli
                 break;
             }
 
-            if (a is "-t" or "--target" && i + 1 < args.Length) target = args[++i];
+            // Without its value at the end of the line it would go to the tool as an option nobody knows, and the
+            // command would run on whatever PC it runs on without -t.
+            if (a is "-t" or "--target" or "-o" or "--out" && i + 1 >= args.Length)
+                throw new Util.UsageException(a is "-t" or "--target" ? $"{a} needs the name of a PC after it (`agentprobe list` has them). Nothing was run." : $"{a} needs a path on this PC after it. Nothing was run.");
+            if (a is "-t" or "--target") target = args[++i];
             else if (a.StartsWith("--target=", StringComparison.Ordinal)) target = a[9..];
             else if (a == "--full" && command is not ("dump" or "crashdumps")) full = true; // for those two it is the tool's own option
-            else if (a is "-o" or "--out" && i + 1 < args.Length) outPath = args[++i];
+            else if (a is "-o" or "--out") outPath = args[++i];
             else result.Add(a);
         }
 
@@ -639,6 +972,12 @@ internal static partial class Cli
     /// </summary>
     private static string? ReadStdin(string tool)
     {
+        if (StdinTaken)
+        {
+            Console.Error.WriteLine($"{tool}: '-' reads from stdin, which is not there for a command that comes through MCP. Nothing was run. Give the text in the command itself, or save it in a file ({tool} -f <file>).");
+            return null;
+        }
+
         if (!Console.IsInputRedirected)
         {
             Console.Error.WriteLine($"{tool}: '-' reads the script from stdin, and nothing is piped in. Example: @'<newline>Get-Process<newline>'@ | agentprobe {tool} -f -");
@@ -791,6 +1130,9 @@ internal static partial class Cli
     /// </summary>
     public static readonly AsyncLocal<CancellationToken> CallCancelled = new();
 
+    /// <summary>This process's stdin is the stream of something else (the MCP server's messages): no command may read a script from it.</summary>
+    public static bool StdinTaken { get; set; }
+
     /// <exception cref="OperationCanceledException"><see cref="CallCancelled"/>: the connection is closed, which makes the background process cancel the command on the target.</exception>
     public static async Task<int> DaemonAsync(PipeMsg req, string tool, bool full, TextWriter? capture = null, bool quietOk = false)
     {
@@ -798,8 +1140,12 @@ internal static partial class Cli
         if (pipe == null)
         {
             return Fail(_otherRights
-                ? "agentprobe's background process is running with different rights (started from an administrator terminal, or the other way round). Run `agentprobe stop` from that kind of terminal, then try again."
-                : "Could not start the agentprobe background process. Try `agentprobe daemon` to see why.");
+                ? Util.Lang.P(
+                    "agentprobe's background process is running with different rights (started from an administrator terminal, or the other way round). Run `agentprobe stop` from that kind of terminal, then try again.",
+                    "agentprobe의 백그라운드 프로세스가 다른 권한으로 실행 중입니다 (관리자 터미널에서 시작했거나 그 반대). 그쪽 종류의 터미널에서 `agentprobe stop`을 실행한 뒤 다시 시도하세요.")
+                : Util.Lang.P(
+                    "Could not start the agentprobe background process. Try `agentprobe daemon` to see why.",
+                    "agentprobe 백그라운드 프로세스를 시작하지 못했습니다. `agentprobe daemon`을 실행해 이유를 확인하세요."));
         }
         return await RequestAsync(pipe, req, tool, full, capture, quietOk);
     }
@@ -847,7 +1193,7 @@ internal static partial class Cli
         }
 
         limiter.Finish(gotExit ? code : 1);
-        if (!gotExit) Console.Error.WriteLine("[agentprobe daemon closed the connection]");
+        if (!gotExit) Console.Error.WriteLine(Util.Lang.P("[agentprobe's background process closed the connection]", "[agentprobe 백그라운드 프로세스가 연결을 끊었습니다]"));
         return code;
     }
 
@@ -899,21 +1245,16 @@ internal static partial class Cli
 
     private static int Help(string[] args)
     {
+
         if (args.Length > 0)
         {
-            if (ToolRegistry.Find(args[0]) is { } t)
+            if (HelpFor(args[0]) is { } text)
             {
-                Console.WriteLine($"{t.Name} - {t.Summary}\n\n{t.Usage.TrimEnd()}");
+                Console.WriteLine(text);
                 return 0;
             }
 
-            if (args[0].Equals("run", StringComparison.OrdinalIgnoreCase))
-            {
-                Console.WriteLine(Steps.Usage.TrimEnd());
-                return 0;
-            }
-
-            return Fail(Util.Lang.P($"No command '{args[0]}'.", $"'{args[0]}' 명령은 없습니다."));
+            return Fail(UnknownCommandText(args[0]));
         }
 
         if (Util.Lang.Korean && Util.Lang.Person)
@@ -933,9 +1274,12 @@ internal static partial class Cli
                                      (관리자 권한을 한 번 묻습니다)
                   guide [주제]       AI 에이전트용 사용 안내 (영어). 짧은 핵심과, 필요할 때 읽는 주제들 (guide all: 전부)
                   mcp                MCP 서버(stdio)로 실행: claude mcp add agentprobe -- "<경로>\agentprobe.exe" mcp
-                  stop [--if-idle]   이 PC의 백그라운드 프로세스 종료 (--if-idle: 연결된 PC와 열린 대시보드가 없을 때만)
-                  update [--check]   이 PC의 agentprobe를 최신 릴리스로 교체하고 백그라운드 프로세스를 다시 시작 (--check: 확인만)
+                  stop [--if-idle]   이 PC의 백그라운드 프로세스 종료 (--if-idle: 연결된 PC, 실행 중인 다른 명령,
+                                     최근 90초 안에 쓴 대시보드가 없을 때만)
+                  update [--check]   이 PC의 agentprobe를 최신 릴리스로 교체하고(서명 확인) 백그라운드 프로세스를 다시 시작
+                                     (--check: 확인만, --force: 명령이 실행 중이어도 진행)
                                      -t <이름> update: 연결된 PC를 이 PC와 같은 버전으로 (세션과 승인은 유지)
+                  share              테스트할 PC에서: 이 PC를 개발 PC에 공유 (agentprobe help share)
 
                 대상 지정:  -t <이름>  |  -t a,b  |  -t "LAB-*"  |  -t all  |  -t local (이 PC)
                             연결된 대상이 하나면 -t를 생략할 수 있습니다. 여러 대상의 같은 결과는 묶어서 보여 줍니다.
@@ -946,6 +1290,7 @@ internal static partial class Cli
                             AGENTPROBE_TARGET 환경 변수는 -t를 생략했을 때 쓸 대상 PC입니다.
 
                 아래 명령들의 설명과 출력은 에이전트가 읽는 글이라 영어입니다. 자세히: agentprobe help <명령>
+                (위의 세션 명령도: agentprobe help share, agentprobe help stop, ...)
 
                 {ToolRegistry.HelpList()}
                 """.Replace("\r\n", "\n"));
@@ -971,12 +1316,14 @@ internal static partial class Cli
                                  needed (guide ui, guide exec, ...; guide all is everything)
               mcp                run as an MCP server (stdio), for agents that are set up through MCP:
                                  claude mcp add agentprobe -- "<path>\agentprobe.exe" mcp
-              stop [--if-idle]   stop the background process on this PC (--if-idle: only when no PC is connected and
-                                 no dashboard is open; closing the start screen's own window does the same)
-              update [--check]   replace this PC's agentprobe with the newest release (checksum verified) and restart
+              stop [--if-idle]   stop the background process on this PC (--if-idle: only when no PC is connected, no
+                                 other command is in progress and the dashboard was not used in the last 90 s;
+                                 closing the start screen's own window does the same)
+              update [--check]   replace this PC's agentprobe with the newest release (signature verified) and restart
                                  its background process; --check only says whether there is one; --force also while
                                  commands are running. With -t <name>: bring a connected PC to this PC's version;
                                  its session, approval and workspace carry over.
+              share              on the PC to test: share it with a developer PC (agentprobe help share)
 
             Targets:  -t <name>  |  -t a,b  |  -t "LAB-*"  |  -t all  |  -t local (this PC)
                       With one connected target, -t can be omitted. Several targets: identical results are grouped.
@@ -987,7 +1334,7 @@ internal static partial class Cli
                       The environment variable AGENTPROBE_TARGET names the target for commands without -t.
 
             {ToolRegistry.HelpList()}
-            Details: agentprobe help <command>
+            Details: agentprobe help <command>   (the session commands above too: help share, help stop, ...)
 
             """.Replace("\r\n", "\n"));
         return 0;
@@ -1173,7 +1520,9 @@ internal static partial class Setup
         }
         else
         {
-            Console.WriteLine(remove ? "Removing the firewall rule (asking for administrator rights)..." : $"Opening TCP/UDP {AppInfo.Port} for incoming target PCs (asking for administrator rights)...");
+            Console.WriteLine(remove
+                ? Util.Lang.P("Removing the firewall rule (asking for administrator rights)...", "방화벽 규칙을 지웁니다 (관리자 권한을 묻습니다)...")
+                : Util.Lang.P($"Opening TCP/UDP {AppInfo.Port} for incoming target PCs (asking for administrator rights)...", $"연결해 오는 대상 PC를 위해 TCP/UDP {AppInfo.Port} 포트를 엽니다 (관리자 권한을 묻습니다)..."));
             try
             {
                 using var p = Process.Start(new ProcessStartInfo(AppInfo.ExePath, "setup --firewall-only" + (remove ? " --remove" : "")) { UseShellExecute = true, Verb = "runas", WindowStyle = ProcessWindowStyle.Hidden });
@@ -1188,13 +1537,39 @@ internal static partial class Setup
 
         if (code != 0)
         {
-            Console.Error.WriteLine("Firewall not changed (administrator rights were declined). Targets on the same network may not find this PC;");
-            Console.Error.WriteLine("they can still connect when started as: agentprobe share <address-of-this-pc>, if the port is reachable.");
+            Console.Error.WriteLine(Util.Lang.P(
+                "Firewall not changed (administrator rights were declined, or Windows refused the rule). Targets on the same network may not find this PC;\n" +
+                "they can still connect when started as: agentprobe share <address-of-this-pc>, if the port is reachable.",
+                "방화벽을 바꾸지 못했습니다 (관리자 권한을 거절했거나 Windows가 규칙을 받지 않았습니다). 같은 네트워크의 대상 PC가 이 PC를 찾지 못할 수 있습니다.\n" +
+                "포트에 닿을 수 있다면 대상 PC에서 agentprobe share <이 PC의 주소> 로 시작해 연결할 수 있습니다."));
             return 1;
         }
 
-        Console.WriteLine(remove ? "Firewall rule removed." : "Firewall rule added. Now run agentprobe.exe on the PC you want to test; it will find this PC by itself.");
+        Console.WriteLine(remove
+            ? Util.Lang.P("Firewall rule removed.", "방화벽 규칙을 지웠습니다.")
+            : Util.Lang.P("Firewall rule added. Now run agentprobe.exe on the PC you want to test; it will find this PC by itself.", "방화벽 규칙을 추가했습니다. 이제 테스트할 PC에서 agentprobe.exe를 실행하면 이 PC를 스스로 찾습니다."));
         return 0;
+    }
+
+    /// <summary>
+    /// Is the rule that <c>setup</c> adds there, for the port this agentprobe listens on? Read from where Windows
+    /// keeps its firewall rules, which needs no rights. True when that cannot be read: a setup that may well be
+    /// done is not offered again.
+    /// </summary>
+    public static bool FirewallOpen()
+    {
+        try
+        {
+            using var rules = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\FirewallRules");
+            if (rules == null) return true;
+            return rules.GetValueNames().Select(n => rules.GetValue(n) as string ?? "").Any(v =>
+                v.Contains($"|Name={RuleName}|", StringComparison.OrdinalIgnoreCase) && v.Contains("|Active=TRUE|", StringComparison.OrdinalIgnoreCase) &&
+                v.Contains("|Dir=In|", StringComparison.OrdinalIgnoreCase) && v.Contains($"|LPort={AppInfo.Port}|", StringComparison.OrdinalIgnoreCase));
+        }
+        catch (Exception ex) when (ex is System.Security.SecurityException or UnauthorizedAccessException or IOException)
+        {
+            return true;
+        }
     }
 
     private static int Firewall(bool remove)

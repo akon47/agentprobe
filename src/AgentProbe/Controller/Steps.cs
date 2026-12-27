@@ -65,7 +65,17 @@ internal static partial class Steps
         var a = ArgParser.Parse(args, "no-evidence", "keep-going");
         var evidence = !a.Flag("no-evidence");
         var files = args.Contains("-") ? ["-"] : a.Positionals;
-        var unknown = args.FirstOrDefault(x => x.StartsWith("--", StringComparison.Ordinal) && x.Split('=')[0] is not ("--no-evidence" or "--repeat" or "--for" or "--keep-going" or "--watch" or "--on"));
+        string? unknown = null;
+        for (var i = 0; i < args.Length && unknown == null; i++)
+        {
+            if (args[i] is "--repeat" or "--for" or "--watch" or "--on")
+            {
+                // Its value, whatever it begins with. Without one, --repeat would be "again and again without end".
+                if (++i >= args.Length) throw new UsageException($"{args[i - 1]} needs a value after it. Nothing was run.");
+            }
+            else if (args[i].Length > 1 && args[i][0] == '-' && args[i].Split('=')[0] is not ("--no-evidence" or "--repeat" or "--for" or "--keep-going" or "--watch" or "--on")) unknown = args[i];
+        }
+
         if (files.Count != 1 || unknown != null)
         {
             Console.Error.WriteLine((unknown != null ? $"run: unknown option '{unknown}'. Nothing was run. " : "") + "usage: agentprobe run <steps-file | -> [--repeat N | --for TIME]   (see `agentprobe run --help`)");
@@ -148,6 +158,12 @@ internal static partial class Steps
             var table = new Table("PC", "RESULT", ">TOOK", "SUMMARY");
             foreach (var r in runs) table.Add(r.target, r.code == 0 ? "ok" : $"FAILED ({r.code})", Format.Duration(r.took), Format.Clip(Summary(r.text, r.code), 130));
             output.Write(table.ToString());
+
+            // What agentprobe added to a step on a PC that passed (a crash that Windows logged meanwhile): a PC that
+            // failed has its whole answer below, a PC that passed only has these lines.
+            foreach (var r in runs.Where(r => r.code == 0))
+                foreach (var note in r.text.Split('\n').Where(l => NoteLine().IsMatch(l)))
+                    output.WriteLine($"[{r.target}] {note}");
             var failed = runs.Where(r => r.code != 0).ToList();
             foreach (var r in failed) output.WriteLine($"=== {r.target}\n{r.text.TrimEnd()}");
 
@@ -263,6 +279,9 @@ internal static partial class Steps
         var total = Stopwatch.StartNew();
         var times = new List<double[]>(); // per good round: seconds of each step
         var failed = new List<(int round, int step, int code, string text)>();
+        var noted = new List<(int round, int step, string note)>(); // what agentprobe added to a step that went well
+        var failedAfter = TimeSpan.Zero;
+        var lastGood = 0;
         var (done, firstFailure, last) = (0, "", "");
         var result = 0;
         var stop = false;
@@ -277,17 +296,17 @@ internal static partial class Steps
                 var text = new StringWriter { NewLine = "\n" };
                 var took = new double[steps.Count];
                 var at = 0;
-                var code = await RunStepsAsync(round, target, text, evidence && failed.Count == 0, (step, seconds) => (took[step - 1], at) = (seconds, step));
+                var code = await RunStepsAsync(round, target, text, evidence && failed.Count == 0, (step, seconds) => (took[step - 1], at) = (seconds, step), (step, note) => noted.Add((n, step, note)));
                 done = n;
                 if (code == 0)
                 {
                     times.Add(took);
-                    last = text.ToString();
+                    (last, lastGood) = (text.ToString(), n);
                     continue;
                 }
 
                 failed.Add((n, at, code, round[at - 1].Text));
-                if (failed.Count == 1) (firstFailure, result) = (text.ToString(), code);
+                if (failed.Count == 1) (firstFailure, result, failedAfter) = (text.ToString(), code, total.Elapsed);
                 if (!rounds.KeepGoing || code is 3 or 5 or 75) break; // the PC is gone, or its person said stop: not a failure of the test
             }
         }
@@ -298,7 +317,7 @@ internal static partial class Steps
 
         if (failed.Count > 0)
         {
-            output.WriteLine($"round {failed[0].round} FAILED after {Format.Duration(total.Elapsed)}:");
+            output.WriteLine($"round {failed[0].round} FAILED after {Format.Duration(failedAfter)}:");
             output.Write(firstFailure);
         }
         else
@@ -313,6 +332,18 @@ internal static partial class Steps
         if (failed.Count > 1)
             foreach (var g in failed.GroupBy(f => (f.step, f.code)).OrderByDescending(g => g.Count()).Take(6))
                 output.WriteLine($"  step {g.Key.step} (exit {g.Key.code}) x{g.Count()}, rounds {string.Join(", ", g.Take(8).Select(f => f.round))}{(g.Count() > 8 ? ", ..." : "")}: {Format.Clip(g.First().text, 80)}");
+
+        // What agentprobe added in the rounds whose output is not printed above (a crash that Windows logged in
+        // round 3 of 200 is the thing such a run is for).
+        var shownRound = failed.Count > 0 ? failed[0].round : lastGood;
+        var earlier = noted.Where(x => x.round != shownRound).GroupBy(x => x.note).ToList();
+        foreach (var g in earlier.Take(12))
+        {
+            var where = g.Select(x => x.round).Distinct().ToList();
+            output.WriteLine($"round {string.Join(", ", where.Take(8))}{(where.Count > 8 ? ", ..." : "")} step {g.First().step}: {g.Key}");
+        }
+
+        if (earlier.Count > 12) output.WriteLine($"({earlier.Count - 12} more notes of other rounds are not shown)");
         Slower(output, steps, times);
         if (rounds.Watch != null)
         {
@@ -340,7 +371,8 @@ internal static partial class Steps
         }
     }
 
-    private static async Task<int> RunStepsAsync(List<Step> steps, string? target, TextWriter output, bool evidence, Action<int, double>? took = null)
+    /// <param name="noted">Called for each note agentprobe added to a step that went well (see <see cref="NoteStart"/>).</param>
+    private static async Task<int> RunStepsAsync(List<Step> steps, string? target, TextWriter output, bool evidence, Action<int, double>? took = null, Action<int, string>? noted = null)
     {
         var total = Stopwatch.StartNew();
         var allowed = new List<string>();
@@ -351,6 +383,7 @@ internal static partial class Steps
             took?.Invoke(step.No, sw.Elapsed.TotalSeconds);
             if (code == 0)
             {
+                foreach (var note in notes) noted?.Invoke(step.No, note);
                 if (step.Show)
                 {
                     output.WriteLine($"> {step.Text}");
@@ -367,6 +400,14 @@ internal static partial class Steps
             if (step.Try)
             {
                 allowed.Add($"step {step.No} exit {code}");
+
+                // Its own output is not printed, but what the target added about something else (a crash) is said once only.
+                foreach (var note in notes.Where(l => NoteStart().IsMatch(l)))
+                {
+                    noted?.Invoke(step.No, note);
+                    output.WriteLine($"step {step.No} ({Format.Clip(step.Text, 50)}): {note}");
+                }
+
                 continue;
             }
 
@@ -394,16 +435,59 @@ internal static partial class Steps
         return 0;
     }
 
-    /// <summary>The target a step names for itself (-t before its command), or null.</summary>
+    /// <summary>
+    /// The target a step names for itself, or null: -t where the command line reads it (see Cli.ExtractGlobals), which
+    /// is before the command and after it up to a lone --, for exec and start only up to the command text.
+    /// </summary>
     private static string? TargetOf(string[] argv)
     {
-        for (var i = 0; i + 1 < argv.Length; i++)
+        string? found = null;
+        var command = -1;
+        for (var i = 0; i < argv.Length; i++)
         {
-            if (argv[i] is "-t" or "--target") return argv[i + 1];
-            if (!argv[i].StartsWith('-')) break;
+            var w = argv[i];
+            if (w.StartsWith("--target=", StringComparison.Ordinal) && command >= 0) found = w[9..];
+            else if (w is "-t" or "--target")
+            {
+                if (i + 1 < argv.Length) found = argv[++i];
+            }
+            else if (command < 0)
+            {
+                if (w is "-o" or "--out") i++;
+                else if (w != "--full") command = i;
+            }
+            else if (w == "--" || (argv[command].ToLowerInvariant() is "exec" or "start" && (!w.StartsWith('-') || w == "-")))
+            {
+                break;
+            }
         }
 
-        return null;
+        return found;
+    }
+
+    /// <summary>The first word of a command line that is not -t, -o, --full or a value of those: the command's name.</summary>
+    internal static string CommandOf(string[] argv)
+    {
+        for (var i = 0; i < argv.Length; i++)
+        {
+            if (argv[i] is "-t" or "--target" or "-o" or "--out") i++;
+            else if (argv[i] != "--full") return argv[i].ToLowerInvariant();
+        }
+
+        return "";
+    }
+
+    /// <summary>
+    /// One command line as it is typed after `agentprobe`, run as the command line runs it, with what it prints
+    /// returned. The MCP door: a command given there is read by the same code as one typed in a shell (-t after the
+    /// command, a quoted command for exec, pull's local path, compare, name), not by a second reader that knows less.
+    /// </summary>
+    public static async Task<(int code, string text, string command)> RunLineAsync(string line, string? target)
+    {
+        var (step, error) = Parse(line.Trim(), 1);
+        if (step == null) return (2, error + " Nothing was run.\n", "");
+        var (code, all, _) = await RunOneAsync(step.Argv, target);
+        return (code, all, CommandOf(step.Argv));
     }
 
     /// <summary>Runs one command as the command line would, with what it prints collected instead of shown.</summary>
@@ -418,29 +502,28 @@ internal static partial class Steps
         if (target != null && TargetOf(argv) == null) argv = ["-t", target, .. argv];
         var all = new StringBuilder();
         var errors = new StringBuilder();
-        var (oldOut, oldErr) = (Console.Out, Console.Error);
-        var outWriter = new CallbackWriter(s => all.Append(s));
+        var outWriter = new CallbackWriter(s =>
+        {
+            lock (all) all.Append(s);
+        });
         var errWriter = new CallbackWriter(s =>
         {
-            all.Append(s);
-            errors.Append(s);
+            lock (all)
+            {
+                all.Append(s);
+                errors.Append(s);
+            }
         });
-        Console.SetOut(outWriter);
-        Console.SetError(errWriter);
         int code;
         try
         {
-            code = await Cli.DispatchAsync(argv);
+            // Only what this call prints is collected: another call in this process (MCP serves several at a time) keeps its own.
+            using (ConsoleCapture.Begin(outWriter, errWriter)) code = await Cli.DispatchAsync(argv);
         }
         catch (Exception ex) when (ex is IOException or InvalidOperationException or UnauthorizedAccessException)
         {
             all.Append(ex.Message).Append('\n');
             code = 1;
-        }
-        finally
-        {
-            Console.SetOut(oldOut);
-            Console.SetError(oldErr);
         }
 
         // What agentprobe itself adds to a command's answer is in [brackets]: a crash that was logged meanwhile, a log
@@ -455,6 +538,10 @@ internal static partial class Steps
     /// <summary>The notes the target adds to any command's answer on stdout (see TargetSession: CrashNotes, SessionNotes, SystemPrompts).</summary>
     [System.Text.RegularExpressions.GeneratedRegex(@"^\[(blackbox kept |device ""|Windows logged this on the target|\S.* gained \d+ lines? since the last command|.* is NOT RESPONDING\.|a system dialog is waiting|disabled right now|the target shows its secure desktop)")]
     private static partial System.Text.RegularExpressions.Regex NoteStart();
+
+    /// <summary>A line of a run's answer that carries such a note: of a step, or of a round of --repeat.</summary>
+    [System.Text.RegularExpressions.GeneratedRegex(@"^(step \d+ \(.*\)|round [\d, .]+ step \d+): \[.*\]\s*$")]
+    private static partial System.Text.RegularExpressions.Regex NoteLine();
 
     private static (Step? step, string error) Parse(string line, int no)
     {
@@ -481,7 +568,7 @@ internal static partial class Steps
             return (new Step(no, line, ["sleep", tokens[at + 1].text], show, attempt), "");
         }
 
-        if (name is not ("push" or "compare" or "list" or "name") && ToolRegistry.Find(name) == null)
+        if (name is not ("push" or "compare" or "list" or "targets" or "name") && ToolRegistry.Find(name) == null)
             return (null, $"'{name}' is not a command that can be a step (the commands that run on a target, push, compare, list, name and sleep are).");
 
         var words = tokens.Select(t => t.text).ToList();

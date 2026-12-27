@@ -25,6 +25,13 @@ internal static partial class Home
         if (facts == null)
         {
             Console.Error.WriteLine(Lang.T("Could not reach the agentprobe background process.", "agentprobe 백그라운드 프로세스에 연결하지 못했습니다."));
+            if (ownWindow && !Console.IsInputRedirected && !Console.IsOutputRedirected)
+            {
+                // The window is this program's own and closes with it: the reason above would be gone before anyone has read it.
+                Console.Error.Write(Lang.T("Press Enter to close this window.", "Enter를 누르면 이 창이 닫힙니다."));
+                Console.ReadLine();
+            }
+
             return 1;
         }
 
@@ -143,6 +150,7 @@ internal static partial class Home
             var exe = AppInfo.ExePath;
             OnPath = UserPath.Contains(Path.GetDirectoryName(exe)!);
             var command = OnPath ? "agentprobe" : $"\"{exe}\"";
+            Addresses = facts.Addresses;
             Url = facts.Url;
             Targets = facts.Targets;
             Update = facts.Update;
@@ -173,6 +181,26 @@ internal static partial class Home
         }
 
         public bool OnPath { get; }
+
+        /// <summary>This PC's addresses, for a PC that does not find it by itself.</summary>
+        public string Addresses { get; }
+
+        /// <summary>
+        /// What `setup` has still to do, as the command that does it, or null when both are done. Looked up each time
+        /// the start screen is built: once setup has run from here, it is not offered any more.
+        /// </summary>
+        public static (string command, string label)? SetupLeft()
+        {
+            var onPath = UserPath.Contains(Path.GetDirectoryName(AppInfo.ExePath)!);
+            var open = Setup.FirewallOpen();
+            return (onPath, open) switch
+            {
+                (true, true) => null,
+                (true, false) => ("setup --no-path", Lang.T("Open the firewall port for the PCs that connect (once)", "연결해 오는 PC를 위해 방화벽 포트 열기 (처음 한 번)")),
+                (false, true) => ("setup --path-only", Lang.T("Add agentprobe to PATH (once)", "agentprobe를 PATH에 추가 (처음 한 번)")),
+                _ => ("setup", Lang.T("Set up PATH and the firewall port (once)", "PATH와 방화벽 포트 설정 (처음 한 번)")),
+            };
+        }
 
         public string Url { get; }
 
@@ -297,6 +325,9 @@ internal static partial class Home
         private List<string> _lastWords = [];
         private readonly (DateTime time, long size) _exeAtStart = ExeStamp();
         private volatile bool _layout = true;
+        private volatile bool _refreshPaused; // `stop` is running: asking the background process now would start it again
+        private Block? _dropped;              // the line that says how many lines of a long output are gone
+        private int _droppedLines;
         private string _status = "";
         private long _statusUntil;
 
@@ -351,6 +382,7 @@ internal static partial class Home
         {
             _items.Clear();
             _hasOutput = false;
+            (_dropped, _droppedLines) = (null, 0);
             var blocks = new List<Block> { new(_c.Title, 0, Sgr: "1"), new(""), new("", 2, Live: () => _c.Connected), new("") };
 
             // Every line with a number is a button: a click or the number key does it. The texts that get copied
@@ -382,7 +414,7 @@ internal static partial class Home
             });
             Item(Lang.T("List the connected PCs", "연결된 PC 목록"), () => Command("list"));
             Item(Lang.T("Share this PC for testing", "이 PC를 테스트 대상으로 공유"), () => Command("share"));
-            if (!_c.OnPath) Item(Lang.T("Set up PATH and the firewall port (once)", "PATH와 방화벽 포트 설정 (처음 한 번)"), () => Command("setup"));
+            if (Content.SetupLeft() is { } setup) Item(setup.label, () => Command(setup.command));
             if (_c.Update.Length > 0 || _c.Other.Length > 0)
             {
                 blocks.Add(new Block(""));
@@ -395,6 +427,9 @@ internal static partial class Home
 
             blocks.Add(new Block(""));
             blocks.Add(new Block(_c.TargetHow, 2, Sgr: "90"));
+
+            // While no PC is connected: where a PC that does not find this one by itself has to be pointed.
+            blocks.Add(new Block("", 2, Sgr: "90", Live: () => _c.Targets.Length == 0 ? _c.TargetManual : ""));
 
             // Not on the start screen itself: shown under a command's output, to come back here with a click.
             _back = _items.Count;
@@ -434,7 +469,7 @@ internal static partial class Home
         {
             _blocks.RemoveAll(b => b.Item == _back);
             Append(new Block("", 0, _back));
-            Append(new Block(Lang.T(" [0] Back to the start screen ", " [0] 처음 화면으로 "), 1, _back, true));
+            Append(new Block(Lang.T(" [0] Back to the start screen ", " [0] 시작 화면으로 "), 1, _back, true));
         }
 
         private void Loop(nint input)
@@ -471,8 +506,11 @@ internal static partial class Home
                     _dirty = true;
                     if (_exitWhenDone)
                     {
-                        _stopped = item.code == 0;
-                        _exit = true;
+                        // `stop --if-idle` answers with 0 too when it left the background process running (a PC is
+                        // connected): then nothing has stopped, and this screen stays and goes on showing it.
+                        _exitWhenDone = false;
+                        if (item.code == 0 && BackgroundProcessGone()) (_stopped, _exit) = (true, true);
+                        else _refreshPaused = false;
                     }
                 }
 
@@ -576,7 +614,7 @@ internal static partial class Home
 
             var status = _status.Length > 0 ? _status
                 : _process != null ? Lang.T("Running...   Esc: stop it", "실행 중...   Esc: 중단")
-                : _hasOutput ? Lang.T("Esc or [0]: back to the start screen   |   Enter: run the command", "Esc 또는 [0]: 처음 화면   |   Enter: 명령 실행")
+                : _hasOutput ? Lang.T("Esc or [0]: back to the start screen   |   Enter: run the command", "Esc 또는 [0]: 시작 화면   |   Enter: 명령 실행")
                 : Lang.T("Click a line or press its number   |   Enter: run the command   |   Esc: close", "항목을 클릭하거나 숫자 키   |   Enter: 명령 실행   |   Esc: 닫기");
             sb.Append("\u001b[0m\u001b[").Append(_height).Append(";1H")
                 .Append(_status.Length > 0 ? "\u001b[32m" : "\u001b[90m").Append(' ').Append(Clip(status, _width - 2)).Append("\u001b[0m\u001b[K");
@@ -601,10 +639,32 @@ internal static partial class Home
             return sb.Append('─', Math.Max(0, cells / _ruleCells)).ToString();
         }
 
+        /// <summary>Has the background process ended? It answers "stopped" a moment before it is gone.</summary>
+        private static bool BackgroundProcessGone()
+        {
+            for (var i = 0; i < 15; i++)
+            {
+                if (!Mutex.TryOpenExisting($"Local\\{AppInfo.PipeName}-daemon", out var running)) return true;
+                running.Dispose();
+                Thread.Sleep(100);
+            }
+
+            return false;
+        }
+
         private void Append(Block block)
         {
             _blocks.Add(block);
-            if (_blocks.Count > 4000) _blocks.RemoveRange(0, 1000);
+            if (_blocks.Count > 4000)
+            {
+                // Said where the lines were: scrolled to the top, the output would otherwise look as if it began there.
+                if (_dropped != null) _blocks.Remove(_dropped);
+                _blocks.RemoveRange(0, 1000);
+                _droppedLines += 1000;
+                _dropped = new Block(Lang.T($"(the first {_droppedLines} lines are no longer kept here: run the command with a filter, or in a terminal)", $"(앞의 {_droppedLines}줄은 여기 남아 있지 않습니다. 명령에 필터를 주거나 터미널에서 실행하세요)"), 0, Sgr: "90");
+                _blocks.Insert(0, _dropped);
+            }
+
             _follow = true;
             _layout = true;
         }
@@ -863,9 +923,9 @@ internal static partial class Home
                     Append(new Block(Lang.T("opened in the browser: ", "브라우저에서 열었습니다: ") + _c.Url));
                     OfferBack();
                     return;
-                case "share" when !words.Contains("--dry-run"):
+                case "share" when !words.Any(w => w is "--dry-run" or "--help" or "-h" or "/?"):
                     // Sharing asks for approval and shows its activity log: it gets a console window of its own.
-                    // (`share --dry-run` only prints, so it runs here like any other command.)
+                    // (`share --dry-run` and `share --help` only print, so they run here like any other command.)
                     try
                     {
                         var share = new ProcessStartInfo(AppInfo.ExePath) { UseShellExecute = true };
@@ -888,8 +948,8 @@ internal static partial class Home
                     return;
                 case "stop":
                     // Ends the background process, so this screen has nothing left to show: leave when it is done,
-                    // and make sure our own refresh does not start it again.
-                    StopRefresh();
+                    // and make sure our own refresh does not start it again meanwhile.
+                    _refreshPaused = true;
                     _exitWhenDone = true;
                     break;
             }
@@ -963,6 +1023,7 @@ internal static partial class Home
                 {
                     await Task.Delay(3000, _refreshStop.Token);
                     if (_closing) return;
+                    if (_refreshPaused) continue;
                     var facts = await FetchAsync();
                     if (facts == null || _refreshStop.IsCancellationRequested) continue;
                     if (facts.Update != _c.Update || facts.Other != _c.Other)

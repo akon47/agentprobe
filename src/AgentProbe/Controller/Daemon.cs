@@ -105,6 +105,7 @@ internal sealed partial class Daemon
         _identity = Identity.LoadOrCreate(Path.Combine(AppInfo.StateDir, "controller.key"));
         LoadLabels();
         LoadKnownKeys();
+        LoadNames();
         Updater.CleanupOld();
         TakeOverFromUpdate();
 
@@ -190,6 +191,13 @@ internal sealed partial class Daemon
                     var clean = new string(value.Where(ch => !char.IsControl(ch)).Take(120).ToArray()).Trim();
                     if (clean.Length > 0) hello[key] = clean;
                 }
+
+                // The two names are what -t takes, and a file that several PCs send back is saved as <name>-<file>:
+                // they hold only what a name given here may hold. A PC that calls itself "..\..\Startup\a" would
+                // otherwise choose where that file lands on this PC.
+                if (hello.TryGetValue("label", out var label) && (label = TargetName(label)).Length > 0) hello["label"] = label;
+                else hello.Remove("label");
+                hello["name"] = TargetName(hello.GetValueOrDefault("name", "")) is { Length: > 0 } machine ? machine : "PC";
             }
 
             await using (channel)
@@ -291,11 +299,13 @@ internal sealed partial class Daemon
             conn.Label = _labels.GetValueOrDefault(key) ?? (string.IsNullOrEmpty(targetLabel) ? null : targetLabel);
 
             // Addressable name: label, else machine name; made unique against other PCs.
-            var baseName = conn.Label ?? conn.Machine;
-            var name = baseName;
-            for (var n = 2; _targets.Values.Any(r => r.Key != key && r.Name.Equals(name, StringComparison.OrdinalIgnoreCase)) || NamedElsewhere(name, key); n++)
-                name = $"{baseName}-{n}";
+            var name = UniqueName(conn.Label ?? conn.Machine, key, _names.GetValueOrDefault(key));
             conn.DisplayName = name;
+            if (_names.GetValueOrDefault(key) != name)
+            {
+                _names[key] = name;
+                SaveNames();
+            }
             if (conn.KeyNote != null)
             {
                 var before = _labels.GetValueOrDefault(machineId) ?? _targets.GetValueOrDefault(machineId)?.Name ?? conn.Machine;
@@ -369,34 +379,110 @@ internal sealed partial class Daemon
         }
     }
 
-    /// <summary>Is the name one that was given here to another PC, which is not connected now?</summary>
-    private bool NamedElsewhere(string name, string key) =>
-        _labels.Any(l => l.Key != key && _knownKeys.ContainsKey(l.Key) && l.Value.Equals(name, StringComparison.OrdinalIgnoreCase));
+    // The name each PC had here (by record key), kept across a restart of this process. Two PCs that share a machine
+    // name are LAB-PC01 and LAB-PC01-2: after an update of this PC's agentprobe they must not swap those names by
+    // the order in which they happen to come back, or -t LAB-PC01-2 would reach the other PC.
+    private Dictionary<string, string> _names = new();
 
-    public string SetLabel(string key, string? label)
+    private static string NamesPath => Path.Combine(AppInfo.StateDir, "target-names.json");
+
+    private void LoadNames()
+    {
+        try
+        {
+            if (File.Exists(NamesPath))
+                _names = JsonSerializer.Deserialize(File.ReadAllText(NamesPath), JsonCtx.Default.DictionaryStringString) ?? new();
+        }
+        catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException)
+        {
+            _names = new();
+            Log("the target names could not be read: " + ex.Message);
+        }
+    }
+
+    private void SaveNames()
+    {
+        try
+        {
+            File.WriteAllText(NamesPath, JsonSerializer.Serialize(_names, JsonCtx.Default.DictionaryStringString));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Log("the target names could not be saved: " + ex.Message);
+        }
+    }
+
+    /// <summary>Is the name one that another PC has here (given by a person, or its own), which is not connected now?</summary>
+    private bool NamedElsewhere(string name, string key) =>
+        _labels.Concat(_names).Any(l => l.Key != key && _knownKeys.ContainsKey(l.Key) && l.Value.Equals(name, StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>
+    /// What a PC's name may hold, from what it or a person gave: nothing a file name cannot hold, no spaces or
+    /// commas, nothing -t reads as something else ("all", "local", a wildcard, an address). "" when nothing is left.
+    /// </summary>
+    internal static string TargetName(string given)
+    {
+        var invalid = Path.GetInvalidFileNameChars();
+        var name = new string(given.Where(c => !invalid.Contains(c) && !char.IsWhiteSpace(c) && c != ',').ToArray()).Trim('.').TrimStart('-');
+        if (name.Length > 60) name = name[..60];
+        return name is "" || name.Equals("all", StringComparison.OrdinalIgnoreCase) || name.Equals("local", StringComparison.OrdinalIgnoreCase)
+               || System.Text.RegularExpressions.Regex.IsMatch(name, @"^\d+\.\d+\.\d+\.\d+$") ? "" : name;
+    }
+
+    /// <summary>
+    /// The name a PC gets: <paramref name="baseName"/>, or that with -2, -3... when another PC has it. Another PC's
+    /// machine name and address count too, as -t takes those: a PC cannot call itself what another one is reached by.
+    /// </summary>
+    /// <param name="had">The name it had the last time, which it keeps when that is still its own.</param>
+    private string UniqueName(string baseName, string key, string? had = null)
+    {
+        bool Taken(string name) =>
+            _targets.Values.Any(r => r.Key != key && (r.Name.Equals(name, StringComparison.OrdinalIgnoreCase)
+                                                    || (r.Online && r.Name != r.Machine && (r.Machine.Equals(name, StringComparison.OrdinalIgnoreCase) || r.Address == name))))
+            || NamedElsewhere(name, key);
+
+        if (had != null && !Taken(had) && (had.Equals(baseName, StringComparison.OrdinalIgnoreCase)
+                                           || (had.StartsWith(baseName + "-", StringComparison.OrdinalIgnoreCase) && int.TryParse(had[(baseName.Length + 1)..], out _)))) return had;
+        var unique = baseName;
+        for (var n = 2; Taken(unique); n++) unique = $"{baseName}-{n}";
+        return unique;
+    }
+
+    /// <summary>Gives a PC a name. Returns what is wrong with the name, for a person (in Korean when <paramref name="ko"/>), or "".</summary>
+    public string SetLabel(string key, string? label, bool ko = false)
     {
         var machineId = key;
         lock (_targets)
         {
-            if (!_targets.TryGetValue(key, out var record)) return "no such target";
+            if (!_targets.TryGetValue(key, out var record)) return ko ? "그런 PC가 없습니다" : "no such target";
             label = string.IsNullOrWhiteSpace(label) ? null : label.Trim();
-            if (label != null && (label.Contains(',') || label.Contains('*') || label.Contains(' ')))
-                return "a name cannot contain spaces, commas or *";
+            if (label != null && TargetName(label) != label)
+            {
+                return ko
+                    ? "이름에는 공백, 쉼표, \\ / : * ? \" < > | 를 쓸 수 없고, all, local, 주소처럼 -t가 다르게 읽는 것도 이름이 될 수 없습니다 (60자 이내)"
+                    : "a name cannot contain spaces, commas or any of \\ / : * ? \" < > |, and cannot be what -t reads as something else: all, local, an address (60 characters at most)";
+            }
             if (label != null && _targets.Values.FirstOrDefault(r => r != record && r.Name.Equals(label, StringComparison.OrdinalIgnoreCase)) is { } holder)
             {
                 // The name of a PC with the same machine id that is not connected: "it is the same PC", said by a person.
-                if (holder.Online || holder.MachineId != record.MachineId) return $"another target is already called {label}";
+                if (holder.Online || holder.MachineId != record.MachineId) return ko ? $"{label}은(는) 이미 다른 PC의 이름입니다" : $"another target is already called {label}";
                 _targets.TryRemove(holder.Key, out _);
             }
 
             if (label != null)
+            {
                 foreach (var other in _labels.Where(l => l.Key != key && l.Value.Equals(label, StringComparison.OrdinalIgnoreCase)).Select(l => l.Key).ToList()) _labels.Remove(other);
+                foreach (var other in _names.Where(l => l.Key != key && l.Value.Equals(label, StringComparison.OrdinalIgnoreCase)).Select(l => l.Key).ToList()) _names.Remove(other);
+            }
 
             if (label == null) _labels.Remove(machineId);
             else _labels[machineId] = label;
             File.WriteAllText(LabelsPath, JsonSerializer.Serialize(_labels, JsonCtx.Default.DictionaryStringString));
 
-            record.Name = label ?? record.Machine;
+            // Without a name of its own it is called by its machine name again, which another PC may have by now.
+            record.Name = label ?? UniqueName(record.Machine, key);
+            _names[key] = record.Name;
+            SaveNames();
             if (record.Connection != null)
             {
                 record.Connection.Label = label;
@@ -432,10 +518,12 @@ internal sealed partial class Daemon
         if (online.Count == 0)
         {
             error = L(
-                "No target PC is connected. Run agentprobe.exe on the PC to test (same network or VPN) and approve this PC there.\n" +
-                "If it cannot find this PC, run `agentprobe setup` here once (opens the firewall port), or start it as: agentprobe share <this-pc-address>",
-                "연결된 대상 PC가 없습니다. 테스트할 PC(같은 네트워크 또는 VPN)에서 agentprobe.exe를 실행하고 거기서 이 PC를 승인하세요.\n" +
-                "대상이 이 PC를 찾지 못하면 여기서 `agentprobe setup`을 한 번 실행하거나(방화벽 포트), 대상에서: agentprobe share <이 PC의 주소>");
+                "No target PC is connected. Nothing was run. A person has to do this at the PC to test (an agent asks its user):\n" +
+                $"run agentprobe.exe there (same network or VPN), pick \"Share this PC\", and allow {Environment.MachineName} (key {_identity.Fingerprint}).\n" +
+                $"If it does not find this PC, start it there as: agentprobe share <one of: {string.Join(", ", LocalAddresses().Select(a => a.Split(' ')[0]))}>, or let the user run `agentprobe setup` here once (it opens the firewall port and asks for administrator rights).",
+                "연결된 대상 PC가 없습니다. 아무것도 실행하지 않았습니다. 테스트할 PC(같은 네트워크 또는 VPN)에서 agentprobe.exe를 실행하고\n" +
+                $"\"이 PC 공유\"를 고른 뒤 {Environment.MachineName} (키 {_identity.Fingerprint})을(를) 허용하세요.\n" +
+                $"그 PC가 이 PC를 찾지 못하면 거기서: agentprobe share <다음 중 하나: {string.Join(", ", LocalAddresses().Select(a => a.Split(' ')[0]))}>, 또는 여기서 `agentprobe setup`을 한 번 실행하세요 (방화벽 포트를 열며 관리자 권한을 묻습니다).");
             return [];
         }
 
@@ -692,10 +780,10 @@ internal sealed partial class Daemon
                 if (targets.Count != 1)
                 {
                     await Err(error.Length > 0 ? error : L("name: pick exactly one target with -t.", "name: -t로 대상 PC를 정확히 하나 고르세요."));
-                    return 2;
+                    return targets.Count == 0 ? 3 : 2; // 3: no such PC is connected, as for every command
                 }
 
-                var problem = SetLabel(targets[0].RecordKey, req.Text);
+                var problem = SetLabel(targets[0].RecordKey, req.Text, ko);
                 if (problem.Length > 0)
                 {
                     await Err("name: " + problem);
@@ -749,27 +837,7 @@ internal sealed partial class Daemon
                 {
                     var sink = new RunSink(Out, Err, no => emit(new PipeMsg { Ev = "started", Code = no }), path => emit(new PipeMsg { Ev = "saved", Text = path }));
                     var code = await RunOneAsync(targets[0], req, sink, ct);
-                    if (code == 0 && req.Tool == "end" && (req.Args ?? []).Any(x => x.TrimStart('-').StartsWith("remove-exe", StringComparison.OrdinalIgnoreCase)))
-                    {
-                        // Its key was deleted with the exe: the next one it comes with is expected.
-                        lock (_targets)
-                        {
-                            _knownKeys.Remove(targets[0].RecordKey);
-                            SaveKnownKeys();
-                        }
-                    }
-
-                    if (code == 0 && req.Tool == "reboot")
-                    {
-                        var ra = ArgParser.Parse(req.Args ?? [], "wait", "force");
-                        if (req.Wait || ra.Flag("wait"))
-                        {
-                            var timeout = (int)(ra.GetDuration("timeout")?.TotalSeconds ?? req.TimeoutSec);
-                            code = await WaitForRebootAsync(targets[0], timeout, Math.Clamp(ra.GetInt("delay", 5), 3, 600), Out, Err, ct);
-                        }
-                    }
-
-                    return code;
+                    return await AfterRunAsync(targets[0], req, code, Out, Err, ct);
                 }
 
                 return await RunManyAsync(targets, req, Out, ct);
@@ -779,6 +847,36 @@ internal sealed partial class Daemon
                 await Err($"unknown daemon operation '{req.Op}' (CLI and daemon versions differ? run `agentprobe stop`).");
                 return 2;
         }
+    }
+
+    /// <summary>
+    /// What this PC does once a command has ended on a target: forget the key of a PC whose key was deleted with its
+    /// exe, and wait for a PC that reboots. For each PC a command went to, also when it went to several.
+    /// </summary>
+    private async Task<int> AfterRunAsync(TargetConnection t, PipeMsg req, int code, Func<string, Task> output, Func<string, Task> err, CancellationToken ct)
+    {
+        if (code != 0) return code;
+        if (req.Tool == "end" && (req.Args ?? []).Any(x => x.TrimStart('-').StartsWith("remove-exe", StringComparison.OrdinalIgnoreCase)))
+        {
+            // Its key was deleted with the exe: the next one it comes with is expected.
+            lock (_targets)
+            {
+                _knownKeys.Remove(t.RecordKey);
+                SaveKnownKeys();
+            }
+        }
+
+        if (req.Tool == "reboot")
+        {
+            var ra = ArgParser.Parse(req.Args ?? [], "wait", "force");
+            if (req.Wait || ra.Flag("wait"))
+            {
+                var timeout = (int)(ra.GetDuration("timeout")?.TotalSeconds ?? req.TimeoutSec);
+                code = await WaitForRebootAsync(t, timeout, Math.Clamp(ra.GetInt("delay", 5), 3, 600), output, err, ct);
+            }
+        }
+
+        return code;
     }
 
     private string ListText(bool includeOffline, bool ko = false)
@@ -800,7 +898,7 @@ internal sealed partial class Daemon
             return "No target PC is connected.\n" +
                    "  1. Copy agentprobe.exe to the PC you want to test and run it (same network or VPN).\n" +
                    "  2. Approve this PC there (" + Environment.MachineName + ", key " + _identity.Fingerprint + ").\n" +
-                   "If the target cannot find this PC: run `agentprobe setup` here once (firewall), or on the target run\n" +
+                   "If the target cannot find this PC: the user runs `agentprobe setup` here once (firewall, asks for admin rights), or on the target\n" +
                    "  agentprobe share <address-of-this-pc>     (`agentprobe share --dry-run` there shows where it looks)\n" +
                    "This PC's addresses: " + string.Join(", ", LocalAddresses()) + "\n" + UpdateNotes(ko);
         }
@@ -1148,6 +1246,9 @@ internal sealed partial class Daemon
 
         public static Download Begin(string? requested, string? prefix, string? suggestedName, bool zip)
         {
+            // The prefix is a PC's name. Names are made safe where a PC connects; here once more, as this is where
+            // a name turns into a path.
+            if (prefix != null) prefix = new string(prefix.Where(c => !Path.GetInvalidFileNameChars().Contains(c) && !char.IsControl(c)).ToArray()).TrimStart('.', ' ');
             var name = (prefix ?? "") + SafeName(suggestedName);
             var where = string.IsNullOrEmpty(requested) ? Environment.CurrentDirectory : requested;
             var isFolderTarget = Directory.Exists(where) || where.EndsWith('\\') || where.EndsWith('/');
@@ -1241,6 +1342,7 @@ internal sealed partial class Daemon
 
                 var sink = new RunSink(Add, Add, _ => Task.CompletedTask, p => Add("saved: " + p + "\n"));
                 var code = await RunOneAsync(t, req, sink, ct, blobPrefix: t.DisplayName + "-");
+                code = await AfterRunAsync(t, req, code, Add, Add, ct);
                 return (t.DisplayName, code, text: sb.ToString().TrimEnd() + "\n");
             }
             finally

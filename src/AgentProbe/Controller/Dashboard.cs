@@ -22,6 +22,8 @@ namespace AgentProbe.Controller;
 internal sealed class Dashboard(Daemon daemon)
 {
     private static readonly TimeSpan ThumbCache = TimeSpan.FromSeconds(3);
+    private static readonly TimeSpan ThumbTimeout = TimeSpan.FromSeconds(20);
+    private const long MaxThumbBytes = 16 * 1024 * 1024;
     private readonly ConcurrentDictionary<string, (DateTime at, int width, byte[] png)> _thumbs = new();
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _thumbLocks = new();
     private readonly Lazy<byte[]> _page = new(() =>
@@ -163,8 +165,8 @@ internal sealed class Dashboard(Daemon daemon)
 
                 case "/api/name" when method == "POST":
                 {
-                    var problem = daemon.SetLabel(id, query.GetValueOrDefault("name"));
-                    await RespondAsync(stream, problem.Length == 0 ? 200 : 400, "text/plain", Encoding.UTF8.GetBytes(problem));
+                    var problem = daemon.SetLabel(id, query.GetValueOrDefault("name"), query.GetValueOrDefault("lang") == "ko");
+                    await RespondAsync(stream, problem.Length == 0 ? 200 : 400, "text/plain; charset=utf-8", Encoding.UTF8.GetBytes(problem));
                     break;
                 }
 
@@ -192,6 +194,20 @@ internal sealed class Dashboard(Daemon daemon)
         catch (Exception ex) when (ex is IOException or SocketException or UriFormatException or OperationCanceledException or InvalidDataException)
         {
             // browser went away, or sent something that is not HTTP
+        }
+        catch (Exception ex)
+        {
+            // Anything else is a fault here, not the browser's: it is logged, and the page gets an answer it can show
+            // instead of a connection that just ends.
+            daemon.Log($"dashboard request failed: {ex.GetType().Name}: {ex.Message}");
+            try
+            {
+                await RespondAsync(client.GetStream(), 500, "text/plain; charset=utf-8", Encoding.UTF8.GetBytes($"agentprobe: {ex.GetType().Name}: {ex.Message}"));
+            }
+            catch (Exception again) when (again is IOException or SocketException or InvalidOperationException)
+            {
+                // the browser went away as well
+            }
         }
     }
 
@@ -237,7 +253,7 @@ internal sealed class Dashboard(Daemon daemon)
             if (h.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase)) int.TryParse(h[15..].Trim(), out length);
         }
 
-        if (length > 256 * 1024) throw new InvalidDataException("body too large");
+        if (length is < 0 or > 256 * 1024) throw new InvalidDataException("body too large");
         var body = new byte[length];
         var have = Math.Min(length, used - (headerEnd + 4));
         Array.Copy(buffer, headerEnd + 4, body, 0, have);
@@ -291,7 +307,10 @@ internal sealed class Dashboard(Daemon daemon)
                 ["admin"] = r.Admin ? "1" : "0",
                 ["key"] = c?.Fingerprint ?? "",
                 ["state"] = !online ? "offline" : c!.Busy > 0 ? "busy" : "idle",
-                ["since"] = ((long)(now - (online ? c!.ConnectedUtc : r.LastSeenUtc)).TotalSeconds).ToString(),
+                // As `agentprobe list` has it: how long the command that runs has run, how long nothing has run, or
+                // how long ago an offline PC was last seen. Not the time since it connected.
+                ["since"] = ((long)(now - (!online ? r.LastSeenUtc : c!.Busy > 0 && c.BusySinceUtc is { } began ? began : c.LastActivityUtc)).TotalSeconds).ToString(),
+                ["paused"] = online && c!.Paused ? "1" : "0",
                 ["last"] = online && c!.LastCommand.Length > 0 ? c.LastCommand : r.LastCommand,
                 ["lastAge"] = online && c!.LastCommand.Length > 0 ? ((long)(now - c.LastActivityUtc).TotalSeconds).ToString() : "",
                 ["cpu"] = online ? c!.Info.GetValueOrDefault("cpu", "") : "",
@@ -311,17 +330,35 @@ internal sealed class Dashboard(Daemon daemon)
         {
             if (!fresh && _thumbs.TryGetValue(id, out cached) && cached.width >= width && DateTime.UtcNow - cached.at < ThumbCache) return cached.png;
             var file = Path.Combine(Path.GetTempPath(), $"{AppInfo.Name}-thumb-{Guid.NewGuid():N}.png");
+            // The page asks again every few seconds: a PC that does not answer must not keep a request (and one of the
+            // browser's few connections to this address) waiting for good.
+            using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            limit.CancelAfter(ThumbTimeout);
             try
             {
-                var (code, _) = await daemon.RunCapturedAsync(id, "screenshot", ["--thumb", width.ToString()], background: true, file, ct);
-                if (code != 0 || !File.Exists(file)) return null;
+                var (code, _) = await daemon.RunCapturedAsync(id, "screenshot", ["--thumb", width.ToString()], background: true, file, limit.Token);
+                // What comes back is what the target chose to send. A thumbnail is one small picture: a folder (a zip
+                // was sent) or something large is not shown, and not kept in memory either.
+                if (code != 0 || !File.Exists(file) || new FileInfo(file).Length > MaxThumbBytes) return null;
                 var png = await File.ReadAllBytesAsync(file, ct);
                 _thumbs[id] = (DateTime.UtcNow, width, png);
                 return png;
             }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+                return null; // no answer in time
+            }
             finally
             {
-                File.Delete(file);
+                try
+                {
+                    if (Directory.Exists(file)) Directory.Delete(file, recursive: true);
+                    else File.Delete(file);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    // still open somewhere: Windows' own cleanup of the temp folder takes it
+                }
             }
         }
         finally

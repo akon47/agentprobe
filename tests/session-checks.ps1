@@ -4,7 +4,7 @@ Write-Host "`nsession checks with their own targets"
 $moreInstance = $env:AGENTPROBE_INSTANCE; $morePort = $env:AGENTPROBE_PORT; $moreTemp = $env:TEMP; $moreTmp = $env:TMP
 $m = Join-Path $work 'own-targets'; $mt = Join-Path $m 'temp'
 New-Item -ItemType Directory $m, $mt | Out-Null
-$moreStates = 'verifymore', 'verifymoreb' | ForEach-Object { Join-Path $env:LOCALAPPDATA "agentprobe-$_" }
+$moreStates = 'verifymore', 'verifymoreb', 'verifymorec' | ForEach-Object { Join-Path $env:LOCALAPPDATA "agentprobe-$_" }
 $moreStates | Where-Object { Test-Path $_ } | ForEach-Object { Remove-Item $_ -Recurse -Force }   # names and keys of an earlier run
 function Start-MoreShare([string]$instance, [string[]]$arguments) {
     $env:AGENTPROBE_INSTANCE = $instance; $env:TEMP = $mt; $env:TMP = $mt
@@ -141,6 +141,10 @@ while ($true) {
         $whole = $clock.ElapsedMilliseconds
         Check 'other commands are answered while a pushed folder is unpacked' ($push.ExitCode -eq 0 -and ($slowest -lt 1000 -or $slowest -lt $whole / 3)) "slowest answer $slowest ms, whole push $whole ms, exit $($push.ExitCode)"
 
+        $r = AP -t gpu-rig exec "'x' * 5000 + 'THE-END'"
+        $saved = [regex]::Match($r.Out, 'the whole line: (.+?\.txt)\]').Groups[1].Value
+        Check 'a line that is cut is saved whole, and the cut names the file' ($r.Out.Length -lt 3000 -and $saved -and (Test-Path $saved) -and (Get-Content $saved -Raw) -match 'xTHE-END') ($r.Out.Substring([Math]::Max(0, $r.Out.Length - 300)))
+
         # ------------------------------------------------------------------ mcp: long output, cancelling, versions
         function Mcp([string[]]$lines, [scriptblock]$between = $null) {
             $psi = New-Object System.Diagnostics.ProcessStartInfo; $psi.FileName = $Exe; $psi.Arguments = 'mcp'; $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
@@ -157,6 +161,10 @@ while ($true) {
         $a = Mcp @((McpCall 5 "exec Start-Sleep 12; Set-Content '$mk' x"), '{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":5}}', '{"jsonrpc":"2.0","id":6,"method":"ping"}') { Wait-Until { (AP -t gpu-rig history --last 2).Out -match 'running\s+exec Start-Sleep 12' } 20 }
         Wait-Until { (AP -t gpu-rig history --last 6).Out -match 'exit 130\s+exec Start-Sleep 12' } 20
         Check 'mcp: a cancelled call ends on the target and gets no answer' ((AP -t gpu-rig history --last 6).Out -match 'exit 130\s+exec Start-Sleep 12' -and -not (Test-Path $mk) -and @($a | Where-Object { $_.id -eq 5 }).Count -eq 0 -and @($a | Where-Object { $_.id -eq 6 }).Count -eq 1) "$($a | ConvertTo-Json -Depth 5 -Compress)`n$((AP -t gpu-rig history --last 6).Out)"
+        # The same command means the same as in a shell. (Each is a call of its own: they are answered side by side.)
+        $a = Mcp @((McpCall 1 "exec 'Write-Output quoted-ok'"), (McpCall 2 'ps --top 1 -t local'), (McpCall 3 'ps --bogus'), (McpCall 4 'exec -'), (McpCall 5 'help stop'), (McpCall 6 'name bad/name'))
+        $t = @{}; foreach ($x in $a) { $t[[int]$x.id] = "$($x.result.content[0].text)" }
+        Check 'mcp: a quoted exec command, -t after the command, an unknown option, exec - and help of a session command are read as on the command line' ($t[1] -match '^quoted-ok' -and $t[2] -match 'processes' -and $t[3] -match "unknown option '--bogus'" -and $t[4] -match 'not there for a command that comes through MCP' -and $t[5] -match '^stop \[--if-idle\]' -and $t[6] -match 'cannot contain') "$($t | ConvertTo-Json -Compress)"
         $a = Mcp @('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"1999-01-01","capabilities":{},"clientInfo":{"name":"verify","version":"1"}}}')
         Check 'mcp: an unknown protocol version is answered with one it speaks' ($a[0].result.protocolVersion -match '^20\d\d-\d\d-\d\d$') "$($a[0].result.protocolVersion)"
 
@@ -191,11 +199,27 @@ while ($true) {
             [void](AP -t $name end)
         }
         [void]$other.WaitForExit(8000)
+
+        # ------------------------------------------------------------------ a PC does not choose a path on this PC by its name
+        $third = Start-MoreShare 'verifymorec' @('--name', '..\..\ev il,*')
+        Wait-Until { MoreLine '^evil\s' } 40
+        Check 'a name a PC gives itself holds nothing a file name or -t could not' ([bool](MoreLine '^evil\s')) (AP list).Out
+        if (MoreLine '^evil\s') {
+            [void](AP stop)   # the names are kept across a restart of the background process
+            Wait-Until { MoreLine '^evil\s' } 60
+            Check 'a PC has the same name after the background process was restarted' ([bool](MoreLine '^evil\s')) (AP list).Out
+            $r = AP -t evil name 'a\b'
+            Check 'name: a name that is no file name is refused' ($r.Code -eq 2 -and $r.Out -match 'cannot contain') "$($r.Code) $($r.Out)"
+            $r = AP -t evil name all
+            Check 'name: a name that -t reads as something else is refused' ($r.Code -eq 2) "$($r.Code) $($r.Out)"
+            [void](AP -t evil end)
+        }
+        [void]$third.WaitForExit(8000)
     }
 }
 finally {
     [void](AP stop)
-    foreach ($p in $moreShare, $other) { if ($p -and -not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } }
+    foreach ($p in $moreShare, $other, $third) { if ($p -and -not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } }
     $env:AGENTPROBE_INSTANCE = $moreInstance; $env:AGENTPROBE_PORT = $morePort; $env:TEMP = $moreTemp; $env:TMP = $moreTmp
     if ($kk -and (Test-Path $kk)) { Remove-Item $kk -Recurse -Force }
     Start-Sleep -Milliseconds 500

@@ -13,7 +13,7 @@ internal sealed class TargetConnection(SecureChannel channel, IPAddress address,
 {
     // Keys a heartbeat may set are made here, before the frame pump runs: later it only replaces values, and adding a
     // key to the dictionary while `list` reads it on another thread could break it.
-    private readonly bool _keysMade = info.TryAdd("addrs", "") | true;
+    private readonly bool _keysMade = info.TryAdd("addrs", "") | info.TryAdd("cpu", "") | info.TryAdd("mem", "") | info.TryAdd("paused", "") | true;
 
     /// <summary>A request whose client stopped reading is failed once this many replies are waiting for it.</summary>
     private const int MaxQueuedReplies = 20000;
@@ -90,6 +90,9 @@ internal sealed class TargetConnection(SecureChannel channel, IPAddress address,
             if (description.Length > 0) LastCommand = description;
         }
 
+        // The connection may have ended while this was set up: the frame reader has then completed the channels it
+        // knew of and will never see this one, and whoever reads it would wait for good.
+        if (!Alive) ch.Writer.TryComplete();
         return (id, ch.Reader);
     }
 

@@ -1097,6 +1097,32 @@ while (-not (Test-Path '__WORK__\tone-go.txt')) { Start-Sleep -Milliseconds 20 }
     Check 'a decimal number written with a comma is refused, not taken as 1' ($r.Code -eq 2 -and $r.Out -match "--scale wants a number like 0\.5; '0,5'") "$($r.Code) $($r.Out)"
     $r = AP -t local key --no-watch
     Check 'key takes --no-watch (it is not refused as an unknown option)' ($r.Code -eq 2 -and $r.Out -match 'which key\?' -and $r.Out -notmatch 'unknown option') "$($r.Code) $($r.Out)"
+    # What a command does not take is refused before anything is done; what it takes is in the answer.
+    $r = AP stop --if-idel
+    Check 'stop: an option it does not know is refused (it would stop without the condition)' ($r.Code -eq 2 -and $r.Out -match "unknown option '--if-idel'\. Nothing was done\. It takes: --if-idle") "$($r.Code) $($r.Out)"
+    $r = AP list --al
+    Check 'list: an unknown option is refused' ($r.Code -eq 2 -and $r.Out -match "unknown option '--al'") "$($r.Code) $($r.Out)"
+    foreach ($c in 'list', 'stop', 'share', 'update', 'setup', 'name', 'push', 'compare', 'mcp') {
+        $asked = AP $c --help; $help = AP help $c
+        Check "$c --help explains the command and does nothing, as help $c" ($asked.Code -eq 0 -and $help.Code -eq 0 -and $asked.Out -match "^$c\b" -and $asked.Out -eq $help.Out) "$($asked.Code) $($asked.Out)"
+    }
+    $r = AP -t local boots --system
+    Check 'an option of another command that the usage text only mentions is refused, with the ones it takes' ($r.Code -eq 2 -and $r.Out -match "boots: unknown option '--system'\. Nothing was run\. It takes: .*--since") "$($r.Code) $($r.Out)"
+    $r = AP -t local ps -x
+    Check 'an unknown option with one dash is refused, not dropped' ($r.Code -eq 2 -and $r.Out -match "ps: unknown option '-x'") "$($r.Code) $($r.Out)"
+    $r = AP -t local ls $work -r --top 3
+    Check 'a one-letter option that a command does take still works' ($r.Code -eq 0) "$($r.Code) $($r.Out)"
+    $r = AP -t local ps --sort
+    Check 'an option without its value is refused, not replaced by the default' ($r.Code -eq 2 -and $r.Out -match '--sort needs a value') "$($r.Code) $($r.Out)"
+    $r = AP ps -t
+    Check '-t without a name is refused (the command would run on whatever PC there is)' ($r.Code -eq 2 -and $r.Out -match '-t needs the name of a PC') "$($r.Code) $($r.Out)"
+    $r = AP pss
+    Check 'an unknown command names the ones close to it' ($r.Code -eq 2 -and $r.Out -match "Unknown command 'pss'\. Close to it: ps") "$($r.Code) $($r.Out)"
+    $r = AP compare all local
+    Check 'compare: several PCs on one side are refused, not laid over each other' ($r.Code -eq 2 -and $r.Out -match 'each side is one PC') "$($r.Code) $($r.Out)"
+    $r = AP -t local expect "--looks-like=$work\no-baseline.png"
+    Check 'expect --looks-like=FILE is compared like --looks-like FILE (it passed without looking)' ($r.Code -eq 2 -and $r.Out -match 'does not exist on this PC') "$($r.Code) $($r.Out)"
+
     $r = AP -t local type --no-watch
     Check 'type: --no-watch is not text (with nothing else, there is no text)' ($r.Code -eq 2 -and $r.Out -match 'no text') "$($r.Code) $($r.Out)"
     $r = AP -t local type 'probe-text' --no-watch --window 'Notepad'
@@ -1663,6 +1689,13 @@ Add-Type -ReferencedAssemblies PresentationFramework, PresentationCore, WindowsB
     Check 'run --repeat: stops at the first round that fails, with its number, its output and its exit code' ($r.Code -eq 9 -and $r.Out -match '(?m)^round 4 FAILED after ' -and $r.Out -match '(?m)^broke in round 4' -and $r.Out -match '(?m)^3 of 4 rounds passed, 1 failed') "$($r.Code) $($r.Out)"
     $r = AP -t local run $rep --repeat 6 --keep-going --no-evidence
     Check 'run --repeat --keep-going: the rounds after it run too' ($r.Code -eq 9 -and $r.Out -match '(?m)^5 of 6 rounds passed, 1 failed') "$($r.Code) $($r.Out)"
+    $r = AP run $rep --repeat
+    Check 'run --repeat without a number is refused (it would never end)' ($r.Code -eq 2 -and $r.Out -match '--repeat needs a value') "$($r.Code) $($r.Out)"
+    $r = AP run $rep --full
+    Check 'run --full: refused with where it belongs, not ignored' ($r.Code -eq 2 -and $r.Out -match 'Nothing was run') "$($r.Code) $($r.Out)"
+    $own = Join-Path $work 'own-target.txt'; Set-Content $own 'show ps --top 1 -t local' -Encoding UTF8
+    $r = AP -t no-such-pc-zz run $own
+    Check 'run: a step''s own -t wins also when it comes after the command' ($r.Code -eq 0 -and $r.Out -match 'processes') "$($r.Code) $($r.Out)"
     $r = AP -t local run $rep --keep-going
     Check 'run --keep-going without --repeat: refused, nothing run' ($r.Code -eq 2 -and $r.Out -match 'Nothing was run') "$($r.Code) $($r.Out)"
     [void](AP -t local ui set '#inputBox' 'hello ui' --window 'AP Verify Window')

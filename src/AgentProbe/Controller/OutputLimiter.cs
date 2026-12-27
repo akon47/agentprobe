@@ -112,7 +112,14 @@ internal sealed class OutputLimiter
     private void FlushHeld()
     {
         if (_held == null) return;
-        var shown = _held.Length > MaxLineChars ? _held[..MaxLineChars] + $"…[+{_held.Length - MaxLineChars} chars]" : _held;
+        var shown = _held;
+        if (_held.Length > MaxLineChars)
+        {
+            // The rest of the line is not lost: the file holds it whole, and is made now when nothing else needed one.
+            OpenFile();
+            shown = _held[..MaxLineChars] + $"…[+{_held.Length - MaxLineChars} chars of this line are not shown; the whole line: {FilePath ?? "(could not be saved)"}]";
+        }
+
         if (_heldCount >= 3) Emit($"{shown}  [x{_heldCount}: this line came {_heldCount} times in a row]", _heldErr, _heldCount);
         else for (var i = 0; i < _heldCount; i++) Emit(shown, _heldErr, 1);
         _held = null;

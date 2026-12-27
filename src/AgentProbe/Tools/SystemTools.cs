@@ -286,7 +286,7 @@ internal static partial class SystemTools
         o.WriteLine($"machine  {bios?.GetValue("SystemManufacturer")} {bios?.GetValue("SystemProductName")}  {Board(bios)}");
         o.WriteLine($"cpu      {(cpu?.GetValue("ProcessorNameString") as string)?.Trim()}  {Environment.ProcessorCount} logical");
         o.WriteLine($"ram      {Format.Bytes((long)m.ullTotalPhys)} total, {Format.Bytes((long)m.ullAvailPhys)} available ({m.dwMemoryLoad}% used)");
-        var ci = CultureInfo.CurrentCulture;
+        var ci = Lang.PcCulture;
         o.WriteLine($"locale   {ci.Name}  ui {CultureInfo.CurrentUICulture.Name}  ansi cp{Win32.GetACP()} oem cp{Win32.GetOEMCP()}  tz {TimeZoneInfo.Local.Id} ({UtcOffset()})  now {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
         foreach (var d in DriveInfo.GetDrives())
         {
@@ -945,7 +945,7 @@ internal static partial class SystemTools
         s["os/product"] = $"{product} {display}";
         s["os/build"] = build;
         s["os/arch"] = RuntimeInformation.OSArchitecture.ToString();
-        s["locale/culture"] = CultureInfo.CurrentCulture.Name;
+        s["locale/culture"] = Lang.PcCulture.Name;
         s["locale/ui"] = CultureInfo.CurrentUICulture.Name;
         s["locale/codepages"] = $"ansi {Win32.GetACP()} oem {Win32.GetOEMCP()}";
         s["locale/timezone"] = TimeZoneInfo.Local.Id;

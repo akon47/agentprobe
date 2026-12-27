@@ -48,7 +48,7 @@ internal sealed class EventRecord
         if (!Is("EventLog", 6008)) return null;
         if (Binary.Length >= 32 && SystemTime(Binary, 16) is { } utc) return utc;
         var text = string.Join(' ', Data.Take(2).Select(d => d.value).Reverse());
-        return DateTime.TryParse(text, CultureInfo.CurrentCulture, DateTimeStyles.AssumeLocal | DateTimeStyles.AdjustToUniversal, out var t) ? t : null;
+        return DateTime.TryParse(text, Lang.PcCulture, DateTimeStyles.AssumeLocal | DateTimeStyles.AdjustToUniversal, out var t) ? t : null;
     }
 
     private static DateTime? SystemTime(byte[] b, int at)

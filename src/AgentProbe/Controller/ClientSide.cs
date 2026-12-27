@@ -18,7 +18,7 @@ internal static class ClientSide
     public static async Task<(int code, string text)?> TryRunAsync(string? target, Tool tool, string[] args, string? outPath)
     {
         if (tool.Name == "report") return await ReportAsync(target, outPath);
-        if (tool.Name == "expect" && args.Contains("--looks-like")) return await LooksLikeAsync(target, args);
+        if (tool.Name == "expect" && args.Any(x => x == "--looks-like" || x.StartsWith("--looks-like=", StringComparison.Ordinal))) return await LooksLikeAsync(target, args);
         if (tool.Name == "stacks")
         {
             var folders = SymbolFolders(args, out var rest);
@@ -305,7 +305,7 @@ internal static class ClientSide
         for (var i = 0; i < args.Length; i++)
         {
             if (args[i] is "--looks-like" or "--tolerance" or "--allow") i++;
-            else if (args[i] != "--update") shotArgs.Add(args[i]);
+            else if (args[i] != "--update" && !args[i].StartsWith("--looks-like=", StringComparison.Ordinal) && !args[i].StartsWith("--tolerance=", StringComparison.Ordinal) && !args[i].StartsWith("--allow=", StringComparison.Ordinal)) shotArgs.Add(args[i]);
         }
 
         if (shotArgs.Any(x => x is "--diff" or "--stats" or "--thumb")) return (2, "expect --looks-like: --diff, --stats and --thumb do not go with it (it compares the whole picture with the baseline).\n");

@@ -11,6 +11,20 @@ internal static class Lang
 {
     public static bool Korean { get; private set; } = Detect(null);
 
+    /// <summary>The PC's own culture, for what is about the PC itself: the locale `sys` reports, a date that Windows wrote in the PC's format.</summary>
+    public static CultureInfo PcCulture { get; private set; } = CultureInfo.CurrentCulture;
+
+    /// <summary>
+    /// Numbers are written the same on every PC: 0.5, never 0,5. Output is read by agents and compared across PCs,
+    /// and what a tool prints is read back by other tools (a scale, a duration). Called once, first thing.
+    /// </summary>
+    public static void WriteNumbersTheSameEverywhere()
+    {
+        PcCulture = CultureInfo.CurrentCulture;
+        CultureInfo.DefaultThreadCurrentCulture = CultureInfo.InvariantCulture;
+        CultureInfo.CurrentCulture = CultureInfo.InvariantCulture;
+    }
+
     public static void Set(string? requested) => Korean = Detect(requested);
 
     public static string T(string english, string korean) => Korean ? korean : english;

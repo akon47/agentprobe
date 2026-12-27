@@ -16,9 +16,19 @@ internal static partial class Program
 {
     private static async Task<int> Main(string[] args)
     {
+        Util.Lang.WriteNumbersTheSameEverywhere();
+
+        // agentprobe writes UTF-8, and the console's code page is changed for that. In somebody's shell that outlives
+        // this process: programs run there afterwards would print in a code page their person never chose. It is put back.
+        var codePage = GetConsoleOutputCP();
         try
         {
             if (args.Length == 0) return await NoArgumentsAsync();
+
+            // A question about a role is answered, not taken as the wish to start it: `share --help` must not share
+            // this PC, and `mcp --help` must not sit waiting for a protocol on stdin.
+            if (args[0].ToLowerInvariant() is "share" or "daemon" or "mcp" && args.Skip(1).Any(x => x is "--help" or "-h" or "/?"))
+                return await Cli.RunAsync(["help", args[0]]);
             return args[0].ToLowerInvariant() switch
             {
                 "share" => await ShareOrHomeAsync(args[1..]),
@@ -32,7 +42,23 @@ internal static partial class Program
             Console.Error.WriteLine($"agentprobe: {ex.GetType().Name}: {ex.Message}");
             return 1;
         }
+        finally
+        {
+            if (codePage != 0 && GetConsoleOutputCP() != codePage)
+            {
+                Console.Out.Flush();
+                Console.Error.Flush();
+                SetConsoleOutputCP(codePage);
+            }
+        }
     }
+
+    [LibraryImport("kernel32.dll")]
+    private static partial uint GetConsoleOutputCP();
+
+    [LibraryImport("kernel32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool SetConsoleOutputCP(uint codePage);
 
     /// <summary>
     /// No arguments means a double-click (or someone trying it out). The same exe is both sides, and a wrong guess
@@ -114,7 +140,7 @@ internal static partial class Program
     private static async Task<int> ShareOrHomeAsync(string[] args)
     {
         var code = await ShareHost.RunAsync(args);
-        return code == ShareHost.SwitchToDeveloper ? await Home.ShowAsync(openBrowser: false, interactive: true, ownWindow: true) : code;
+        return code == ShareHost.SwitchToDeveloper ? await Home.ShowAsync(openBrowser: false, interactive: true, ownWindow: OwnsConsole()) : code;
     }
 
     /// <summary>True when this process is the only one attached to its console, i.e. it was started by a double-click.</summary>

@@ -18,8 +18,9 @@ internal static partial class ConsoleMenu
     private static partial int FlushConsoleInputBuffer(nint handle);
 
     /// <param name="selected">The option that is highlighted at first and that Enter picks, or -1 for none.</param>
+    /// <param name="escape">What Esc means here ("close" when not given): a question about trust is not "closed", it is refused.</param>
     /// <returns>The index picked, -1 for Esc, or null when this console cannot show a menu (ask in plain text then).</returns>
-    public static int? Choose(string title, string question, IReadOnlyList<MenuOption> options, int selected, CancellationToken ct = default)
+    public static int? Choose(string title, string question, IReadOnlyList<MenuOption> options, int selected, CancellationToken ct = default, string? escape = null)
     {
         if (Console.IsInputRedirected || Console.IsOutputRedirected) return null;
         var input = Home.GetStdHandle(-10);
@@ -38,7 +39,7 @@ internal static partial class ConsoleMenu
         writer.Write("\u001b[?1049h\u001b[?7l\u001b[?25l");
         try
         {
-            return new Menu(title, question, options, selected, writer).Run(input, ct);
+            return new Menu(title, question, options, selected, writer, escape ?? Lang.T("close", "닫기")).Run(input, ct);
         }
         finally
         {
@@ -49,7 +50,7 @@ internal static partial class ConsoleMenu
         }
     }
 
-    private sealed class Menu(string title, string question, IReadOnlyList<MenuOption> options, int selected, StreamWriter writer)
+    private sealed class Menu(string title, string question, IReadOnlyList<MenuOption> options, int selected, StreamWriter writer, string escape)
     {
         private int _selected = Math.Clamp(selected, -1, options.Count - 1);
         private int _pressed = -1;   // the option the left button went down on
@@ -110,8 +111,10 @@ internal static partial class ConsoleMenu
             }
 
             Line("");
-            Line(" \u001b[90m" + Home.Clip(Lang.T("Click one, or press its number   |   Esc: close", "클릭하거나 숫자 키를 누르세요   |   Esc: 닫기"), room));
-            sb.Append("\u001b[").Append(Math.Min(row, _height)).Append(";1H\u001b[0m\u001b[J");
+            Line(" \u001b[90m" + Home.Clip(Lang.T($"Click one, or press its number   |   Esc: {escape}", $"클릭하거나 숫자 키를 누르세요   |   Esc: {escape}"), room));
+
+            // What is below the menu, if anything is: in a window with no row to spare this would wipe the last line of it.
+            if (row <= _height) sb.Append("\u001b[").Append(row).Append(";1H\u001b[0m\u001b[J");
             writer.Write(sb);
             writer.Flush();
         }

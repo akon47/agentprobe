@@ -191,7 +191,7 @@ internal static class WaitTool
 
     private static Task<int> WaitAsync(ToolContext ctx, string[] args) => CheckAsync(ctx, args, "wait");
 
-    private static Task<int> ExpectAsync(ToolContext ctx, string[] args) => args.Contains("--looks-like")
+    private static Task<int> ExpectAsync(ToolContext ctx, string[] args) => args.Any(x => x == "--looks-like" || x.StartsWith("--looks-like=", StringComparison.Ordinal))
         ? Task.FromResult(ctx.Fail("expect --looks-like is compared on the developer PC, with a picture that is there; this command reached the target instead (an older agentprobe on the developer PC?). Nothing was checked."))
         : CheckAsync(ctx, args, "expect");
 

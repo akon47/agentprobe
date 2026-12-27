@@ -128,6 +128,7 @@ internal static class McpServer
     public static async Task<int> RunAsync()
     {
         _stdout = Console.OpenStandardOutput();
+        Cli.StdinTaken = true; // stdin carries the protocol: `exec -` must not read a script from it
         using var reader = new StreamReader(Console.OpenStandardInput(), new UTF8Encoding(false));
         var pending = new List<Task>();
         while (await reader.ReadLineAsync() is { } line)
@@ -238,7 +239,7 @@ internal static class McpServer
     {
         var exe = $"\"{AppInfo.ExePath}\"";
         return "agentprobe debugs and tests other Windows PCs that a person shared with this developer PC. " +
-               "Everything you run is shown on that PC's screen and logged there.\n" +
+               "The person there sees on the screen what you run; whatever changes something, reads a file, takes a picture or sends input is logged there too.\n" +
                $"If you can run shell commands, prefer the CLI over these tools: {exe} <command>. It is the same tool, " +
                "and its output can be piped, filtered and saved to files instead of filling your context.\n" +
                $"Start with `{exe} guide` (or the `guide` tool), then `list`, then `triage`. " +
@@ -353,89 +354,21 @@ internal static class McpServer
                     return;
                 }
 
-                if (first is "list" or "targets")
-                {
-                    var (_, listText) = await DaemonAsync(new PipeMsg { Op = "list", Args = command.Contains("--all", StringComparison.Ordinal) ? ["--all"] : [] });
-                    await TextAsync(id, listText, false);
-                    return;
-                }
-
                 if (first is "help")
                 {
                     var topic = command.TrimStart().Split(' ', StringSplitOptions.RemoveEmptyEntries).Skip(1).FirstOrDefault();
-                    var tool = topic != null ? ToolRegistry.Find(topic) : null;
-                    await TextAsync(id, tool != null ? $"{tool.Name} - {tool.Summary}\n\n{tool.Usage.TrimEnd()}"
-                        : topic == "run" ? Steps.Usage.TrimEnd()
-                        : ToolRegistry.HelpList() + "\nhelp <command> shows options.", false);
+                    var help = topic == null ? ToolRegistry.HelpList() + "\nhelp <command> shows options." : Cli.HelpFor(topic);
+                    await TextAsync(id, help ?? Cli.UnknownCommandText(topic!), help == null);
                     return;
                 }
 
-                var (parsed, toolArgs, error) = CommandLine.Parse(command);
-                if (parsed == null || error != null)
-                {
-                    await TextAsync(id, error ?? "unknown command", true);
-                    return;
-                }
-
-                if (parsed.Name == "push")
-                {
-                    if (toolArgs.Length is < 1 or > 2)
-                    {
-                        await TextAsync(id, "usage: push <local-path> [remote-path]", true);
-                        return;
-                    }
-
-                    if (Cli.FullLocalPath(toolArgs[0], out var notAPath) is not { } local)
-                    {
-                        await TextAsync(id, $"push: {notAPath} Nothing was sent.", true);
-                        return;
-                    }
-
-                    var (pushCode, pushText) = await DaemonAsync(new PipeMsg { Op = "push", Target = Arg(args, "target") ?? Cli.DefaultTarget(), LocalPath = local, RemotePath = toolArgs.Length == 2 ? toolArgs[1] : Path.GetFileName(local.TrimEnd('\\', '/')) });
-                    await TextAsync(id, pushText, pushCode != 0);
-                    return;
-                }
-
-                // As on the command line: an option the tool does not take is refused, not ignored.
-                if (Cli.UnknownOption(parsed, toolArgs) is { } unknown)
-                {
-                    await TextAsync(id, $"{parsed.Name}: unknown option '{unknown}'. Nothing was run. `agentprobe help {parsed.Name}` lists what it takes. (A value that itself starts with -- is given as --option=value.)", true);
-                    return;
-                }
-
-                if (await ClientSide.TryRunAsync(Arg(args, "target") ?? Cli.DefaultTarget(), parsed, toolArgs, null) is { } here)
-                {
-                    await TextAsync(id, here.code == 0 ? here.text : here.text.TrimEnd() + $"\n[exit {here.code}]", here.code is not (0 or 1));
-                    return;
-                }
-
-                // Files a command sends back (dump, pull, wpr stop) land in the agent's working folder, like the CLI does.
-                var quietOk = false;
-                var reattach = 0;
-                while (parsed.Name == "exec" && toolArgs.Length > 0 && toolArgs[0] is "--quiet-ok" or "--reattach")
-                {
-                    if (toolArgs[0] == "--quiet-ok")
-                    {
-                        quietOk = true;
-                        toolArgs = toolArgs[1..];
-                        continue;
-                    }
-
-                    if (toolArgs.Length < 2 || Util.ArgParser.ParseDuration(toolArgs[1]) is not { } wait || wait < TimeSpan.FromSeconds(1) || wait > TimeSpan.FromDays(1))
-                    {
-                        await TextAsync(id, "exec: --reattach wants a length of time like 5m or 1h (at most 1d). Nothing was run.", true);
-                        return;
-                    }
-
-                    reattach = (int)wait.TotalSeconds;
-                    toolArgs = toolArgs[2..];
-                }
-
-                var (code, text) = await DaemonAsync(new PipeMsg { Op = "run", Target = Arg(args, "target") ?? Cli.DefaultTarget(), Tool = parsed.Name, Args = toolArgs, LocalPath = Environment.CurrentDirectory, ReattachSec = reattach });
-                text = OutputLimiter.Cut(text, parsed.Name, quietOk, code);
+                // Everything else is read and run by the code that runs the command line, so that a command means
+                // the same here as in a shell: -t after the command, exec's quoted command, pull's local path,
+                // compare, name, an option that is not known, a long answer that is saved to a file.
+                var (code, text, ran) = await Steps.RunLineAsync(command, Arg(args, "target"));
                 if (code != 0) text = text.TrimEnd() + $"\n[exit {code}]";
                 // For exec/start a non-zero code is the remote program's own result, not a failure of this tool.
-                await TextAsync(id, text, code == 75 || (parsed.Name is not ("exec" or "start") && code is 2 or 3));
+                await TextAsync(id, text, code == 75 || (ran is not ("exec" or "start") && code is 2 or 3));
                 return;
             }
 
