@@ -76,37 +76,15 @@ internal sealed partial class ShareHost
     public static async Task<int> RunAsync(string[] argv)
     {
         var args = ArgParser.Parse(argv, Switches);
-        if (args.Get("lang") is { } lang) Lang.Set(lang);
-        if (OptionWithoutValue(argv) is { } bare)
-        {
-            Console.OutputEncoding = Encoding.UTF8;
-            // `share --yes --name --read-only` would be a PC called "--read-only", shared with full control.
-            Console.WriteLine(Lang.T(
-                $"share: {bare} needs a value after it. Nothing was shared.",
-                $"share: {bare} 뒤에 값이 필요합니다. 공유하지 않았습니다."));
-            return 2;
-        }
-
-        if (UnknownOption(argv) is { } unknown)
+        if (Refused(argv) is { } refused)
         {
             Console.OutputEncoding = Encoding.UTF8; // read through a pipe, Korean in the console's code page is not text
-            // Not ignored: `share --yes --readonly` would share this PC with full control, and nobody would know.
-            var meant = ClosestOption(unknown);
-            Console.WriteLine(Lang.T(
-                $"share: there is no option {unknown}{(meant != null ? $" (did you mean --{meant}?)" : "")}. Nothing was shared. The options are: --yes, --trust <key>, --name <name>, --read-only, --minimized, --lang en|ko, --dry-run; a developer PC's address is given without an option.",
-                $"share: {unknown} 옵션은 없습니다{(meant != null ? $" (--{meant} 옵션을 뜻하셨나요?)" : "")}. 공유하지 않았습니다. 옵션: --yes, --trust <키>, --name <이름>, --read-only, --minimized, --lang en|ko, --dry-run. 개발 PC의 주소는 옵션 없이 적습니다."));
+            Console.WriteLine(refused);
             return 2;
         }
 
+        if (args.Get("lang") is { } lang) Lang.Set(lang);
         if (args.Flag("dry-run")) return await new ShareHost(args).DryRunAsync();
-        if (args.Get("trust") is { } trust && trust.Replace("-", "").Length != 16)
-        {
-            // A shortened key would accept every developer PC whose key merely starts the same way.
-            Console.WriteLine(Lang.T(
-                "--trust needs the developer PC's full key, as `agentprobe list` shows it there (for example 3F9A-21C4-88D0-B7E1).",
-                "--trust에는 개발 PC의 키 전체가 필요합니다. 개발 PC에서 `agentprobe list`가 보여 주는 값입니다 (예: 3F9A-21C4-88D0-B7E1)."));
-            return 2;
-        }
 
         // Started by an instance that has just replaced the exe and is about to leave: let it go first.
         if (int.TryParse(args.Get("after"), out var previous) && previous > 0)
@@ -122,6 +100,43 @@ internal sealed partial class ShareHost
             }
         }
 
+        return await StartAsync(args);
+    }
+
+    /// <summary>Why these words after `share` do not share this PC, or null. The start screen asks before it opens a window for them.</summary>
+    internal static string? Refused(string[] argv)
+    {
+        if (OptionWithoutValue(argv) is { } bare)
+        {
+            // `share --yes --name --read-only` would be a PC called "--read-only", shared with full control.
+            return Lang.T(
+                $"share: {bare} needs a value after it. Nothing was shared.",
+                $"share: {bare} 뒤에 값이 필요합니다. 공유하지 않았습니다.");
+        }
+
+        var args = ArgParser.Parse(argv, Switches);
+        if (UnknownOption(argv) is { } unknown)
+        {
+            // Not ignored: `share --yes --readonly` would share this PC with full control, and nobody would know.
+            var meant = ClosestOption(unknown);
+            return Lang.T(
+                $"share: there is no option {unknown}{(meant != null ? $" (did you mean --{meant}?)" : "")}. Nothing was shared. The options are: --yes, --trust <key>, --name <name>, --read-only, --minimized, --lang en|ko, --dry-run; a developer PC's address is given without an option.",
+                $"share: {unknown} 옵션은 없습니다{(meant != null ? $" (--{meant} 옵션을 뜻하셨나요?)" : "")}. 공유하지 않았습니다. 옵션: --yes, --trust <키>, --name <이름>, --read-only, --minimized, --lang en|ko, --dry-run. 개발 PC의 주소는 옵션 없이 적습니다.");
+        }
+
+        if (args.Get("trust") is { } trust && trust.Replace("-", "").Length != 16)
+        {
+            // A shortened key would accept every developer PC whose key merely starts the same way.
+            return Lang.T(
+                "--trust needs the developer PC's full key, as its start screen (`agentprobe home`) shows it (for example 3F9A-21C4-88D0-B7E1).",
+                "--trust에는 개발 PC의 키 전체가 필요합니다. 개발 PC의 시작 화면(`agentprobe home`)에 나옵니다 (예: 3F9A-21C4-88D0-B7E1).");
+        }
+
+        return null;
+    }
+
+    private static async Task<int> StartAsync(ArgParser args)
+    {
         Controller.Updater.CleanupOld();
 
         // Two instances on one PC would fight over the workspace, the banner and the resume-after-reboot state.

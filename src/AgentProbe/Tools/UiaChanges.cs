@@ -26,6 +26,7 @@ internal sealed class UiWatch
     public List<WindowInfo> Windows = [];
     public List<UiEntry>? Controls; // of the window acted on; null when they were not read
     public bool ControlsCut;
+    public bool ControlsUnread; // UI Automation failed in the middle of them
     public string WhyNoControls = "";
     public string? SkipKey;
 
@@ -75,14 +76,16 @@ internal static unsafe partial class UiaTools
     }
 
     /// <summary>The controls of a window as a listing has them (on screen, layout containers folded away), within a time limit.</summary>
-    private static List<UiEntry>? Snapshot(nint automation, nint hwnd, int maxNodes, out bool cut)
+    private static List<UiEntry>? Snapshot(nint automation, nint hwnd, int maxNodes, out bool cut, out bool unread)
     {
         cut = false;
+        unread = false;
         var root = Out(automation, 6, hwnd); // ElementFromHandle
         if (root == 0) return null;
         var (withClass, withPos) = (_withClass, _withPos);
         var nodes = Walk(automation, root, 30, maxNodes, false, out var deeper, Stopwatch.GetTimestamp() + (long)(2.5 * Stopwatch.Frequency));
-        var timedOut = _walkTimedOut || _walkFailed != 0; // either way not all of it was read
+        unread = _walkFailed != 0;
+        var timedOut = _walkTimedOut || unread; // either way not all of it was read
         try
         {
             var list = new List<UiEntry>();
@@ -149,7 +152,7 @@ internal static unsafe partial class UiaTools
         else if (automation == 0) watch.WhyNoControls = "its controls were not compared: UI Automation did not answer in time";
         else
         {
-            watch.Controls = Snapshot(automation, top, WatchNodes, out watch.ControlsCut);
+            watch.Controls = Snapshot(automation, top, WatchNodes, out watch.ControlsCut, out watch.ControlsUnread);
             if (watch.Controls == null) watch.WhyNoControls = "its controls were not compared: UI Automation could not attach to the window (a window of a program with higher rights?)";
         }
 
@@ -254,7 +257,7 @@ internal static unsafe partial class UiaTools
                 var tried = automation != 0 && !w.Hung && !w.Minimized && appeared.Count < 3;
                 if (tried)
                 {
-                    early = Snapshot(automation, w.Hwnd, 150, out earlyCut);
+                    early = Snapshot(automation, w.Hwnd, 150, out earlyCut, out _);
                     read = true;
                     if (early is { Count: <= 1 } && !Win32.IsWindow(w.Hwnd)) early = null; // it closed while it was read: not "it held no text"
                 }
@@ -288,9 +291,10 @@ internal static unsafe partial class UiaTools
         var readAfter = watch.Controls != null && stillThere && automation != 0;
         List<UiEntry>? after = null;
         var cutAfter = false;
+        var unreadAfter = false;
         if (readAfter)
         {
-            after = Snapshot(automation, watch.Hwnd, WatchNodes, out cutAfter);
+            after = Snapshot(automation, watch.Hwnd, WatchNodes, out cutAfter, out unreadAfter);
             now = Noticeable();
         }
 
@@ -328,7 +332,7 @@ internal static unsafe partial class UiaTools
             if (gone || automation == 0 || w.Hung || w.Minimized || (seen.tried && sw.Elapsed > TimeSpan.FromSeconds(6))) (inside, cut) = (seen.inside, seen.cut);
             else
             {
-                inside = Snapshot(automation, w.Hwnd, 150, out cut);
+                inside = Snapshot(automation, w.Hwnd, 150, out cut, out _);
                 if (inside == null || inside.Count <= 1) (inside, cut) = (seen.inside, seen.cut); // it went in between: what it said when it was seen
             }
 
@@ -394,7 +398,8 @@ internal static unsafe partial class UiaTools
                     changes.RemoveAll(c => c.StartsWith("~ " + controls[0].Key + " ", StringComparison.Ordinal) && c.Contains("(disabled)", StringComparison.Ordinal));
                 foreach (var c in changes.Take(WatchLines)) lines.Add(c);
                 if (changes.Count > WatchLines) lines.Add($"… {changes.Count - WatchLines} more controls of that window changed (`ui{(watch.Title.Length > 0 ? " \"" + Format.Clip(watch.Title, 40) + "\"" : "")}` lists them)");
-                if (partial) note = $"the window has more controls than were compared (the first {WatchEntries}, read within 2.5s): controls that appeared or went are not reported, only ones that read differently";
+                if (partial && (watch.ControlsUnread || unreadAfter)) note = "part of the window could not be read (it was changing just then): controls that appeared or went are not reported, only ones that read differently";
+                else if (partial) note = $"the window has more controls than were compared (the first {WatchEntries}, read within 2.5s): controls that appeared or went are not reported, only ones that read differently";
             }
         }
         else if (watch.Controls != null && automation == 0)
@@ -526,7 +531,7 @@ internal static unsafe partial class UiaTools
         var (code, _) = OnComThread(automation =>
         {
             (_withClass, _withPos) = (false, false);
-            var entries = Snapshot(automation, hwnd, 200, out var cut);
+            var entries = Snapshot(automation, hwnd, 200, out var cut, out _);
             if (entries == null) return (1, "");
             var listed = entries.Skip(1).ToList(); // the first is the window itself
             result = listed.Take(lines).Select(e => e.Text).ToList();

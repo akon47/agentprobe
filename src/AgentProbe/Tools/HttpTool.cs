@@ -30,7 +30,7 @@ internal static class HttpTools
               Windows' proxy settings are used, as a browser does (not for this PC itself).
               localhost is the target. "localhost:8080/health" without http:// is taken as http.
               The command with its headers and body is in the activity log there, like every command: no real passwords.
-              Exit code 0 for 2xx and 3xx, 1 for 4xx and 5xx, 7 when there was no answer (and why), 2 when the
+              Exit code 0 for 2xx and 3xx, 1 for 4xx and 5xx, 7 when there was no answer or it broke off (and why), 2 when the
               answer came and its body could not be taken: more than 64 MB without --save, or the file of --save
               cannot be written.
               A body in a code page (charset=euc-kr, shift_jis, windows-1252) is read as that.
@@ -195,6 +195,12 @@ internal static class HttpTools
             ctx.Err.WriteLine($"http: no complete answer from {uri.Host}:{uri.Port} within {Format.Duration(timeout)} (--timeout).");
             return 7;
         }
+        catch (BodyCutOff ex)
+        {
+            ctx.Ct.ThrowIfCancellationRequested();
+            ctx.Err.WriteLine($"http: {uri.Host}:{uri.Port} answered {ex.Status}, but {ex.Message}");
+            return 7;
+        }
         catch (BodyNotTaken ex)
         {
             // Not "no answer": the service answered, and what failed is on this side.
@@ -205,6 +211,14 @@ internal static class HttpTools
             ctx.Err.WriteLine($"http: no answer from {uri.Host}:{uri.Port}: {Why(ex, certificate)}");
             return 7;
         }
+    }
+
+    private static string Broke(Exception ex) => ex is OperationCanceledException ? "the time ran out" : "the connection broke off";
+
+    /// <summary>The answer came, and its body did not come to its end.</summary>
+    private sealed class BodyCutOff(HttpResponseMessage response, string message) : IOException(message)
+    {
+        public string Status { get; } = $"{(int)response.StatusCode} {response.ReasonPhrase}".TrimEnd();
     }
 
     /// <summary>The answer came, and its body could not be taken: too long to print, or the file for it cannot be written.</summary>
@@ -234,9 +248,19 @@ internal static class HttpTools
         {
             await using var source = await response.Content.ReadAsStreamAsync(ct);
             var buffer = new byte[1 << 16];
-            int n;
-            while ((n = await source.ReadAsync(buffer, ct)) > 0)
+            while (true)
             {
+                int n;
+                try
+                {
+                    n = await source.ReadAsync(buffer, ct);
+                }
+                catch (Exception ex) when (ex is IOException or HttpRequestException or OperationCanceledException)
+                {
+                    throw new BodyCutOff(response, $"{Broke(ex)} after {Format.Bytes(target.Length)}. {save} is incomplete.");
+                }
+
+                if (n == 0) break;
                 try
                 {
                     await target.WriteAsync(buffer.AsMemory(0, n), ct);
@@ -278,9 +302,19 @@ internal static class HttpTools
         await using var source = await response.Content.ReadAsStreamAsync(ct);
         using var all = new MemoryStream();
         var buffer = new byte[1 << 16];
-        int n;
-        while ((n = await source.ReadAsync(buffer, ct)) > 0)
+        while (true)
         {
+            int n;
+            try
+            {
+                n = await source.ReadAsync(buffer, ct);
+            }
+            catch (Exception ex) when (ex is IOException or HttpRequestException or OperationCanceledException)
+            {
+                throw new BodyCutOff(response, $"{Broke(ex)} after {Format.Bytes(all.Length)} of its body, which are not shown.");
+            }
+
+            if (n == 0) break;
             all.Write(buffer, 0, n);
             if (all.Length > most) throw new BodyNotTaken(response, $"its body is more than {Format.Bytes(most)}") { TooLong = true };
         }
@@ -346,6 +380,11 @@ internal static class HttpTools
         {
             ct.ThrowIfCancellationRequested();
             return (false, "it takes longer than 5s to answer");
+        }
+        catch (BodyCutOff ex)
+        {
+            ct.ThrowIfCancellationRequested();
+            return (false, $"it answers {ex.Status}, but {ex.Message}");
         }
         catch (BodyNotTaken ex)
         {

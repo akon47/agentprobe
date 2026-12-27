@@ -289,7 +289,7 @@ internal static partial class SystemTools
         using var cpu = Registry.LocalMachine.OpenSubKey(@"HARDWARE\DESCRIPTION\System\CentralProcessor\0");
         using var bios = Registry.LocalMachine.OpenSubKey(@"HARDWARE\DESCRIPTION\System\BIOS");
         var start = BootHistory.CurrentStart();
-        o.WriteLine($"host    {Environment.MachineName}  user {Environment.UserDomainName}\\{Environment.UserName}  agentprobe runs {(Environment.IsPrivilegedProcess ? "elevated (administrator)" : "as standard user")}");
+        o.WriteLine($"host     {Environment.MachineName}  user {Environment.UserDomainName}\\{Environment.UserName}  agentprobe runs {(Environment.IsPrivilegedProcess ? "elevated (administrator)" : "as standard user")}");
         o.WriteLine($"os       {product} {display} build {build} {RuntimeInformation.OSArchitecture.ToString().ToLowerInvariant()}  {BootHistory.UptimeText(start)}{(PendingReboot() ? "  ! reboot pending" : "")}");
         var startKind = start?.kind;
         var wake = BootHistory.WakeUpType();
@@ -1160,8 +1160,10 @@ internal static partial class SystemTools
         if (missing.Count > 0)
         {
             // Before an installer ran or after an uninstaller there is no folder: right for --save and --diff, when it is said.
-            if (!a.Has("save") && !a.Has("diff")) return Task.FromResult(ctx.Fail($"envsnap: {string.Join("; ", missing)}. No snapshot was made."));
-            ctx.Out.WriteLine($"! {string.Join("; ", missing)}: it counts as empty in this snapshot");
+            // `compare` (--allow-missing) gets it as a fact: what only one of the PCs lacks is a difference like any other.
+            if (a.Flag("allow-missing")) foreach (var m in missing) snap["missing/" + m] = "yes";
+            else if (!a.Has("save") && !a.Has("diff")) return Task.FromResult(ctx.Fail($"envsnap: {string.Join("; ", missing)}. No snapshot was made."));
+            else ctx.Out.WriteLine($"! {string.Join("; ", missing)}: it counts as empty in this snapshot");
         }
 
         if (a.Get("save") is { } saveName)

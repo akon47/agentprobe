@@ -172,8 +172,8 @@ internal static partial class ProcessTools
             var printed = new HashSet<int>();
             void Walk(ProcessEntry p, int depth)
             {
-                if (!printed.Add(p.Pid) || depth > 12) return;
-                rows.Add((p, new string(' ', depth * 2)));
+                if (!printed.Add(p.Pid)) return;
+                rows.Add((p, new string(' ', Math.Min(depth, 12) * 2))); // deeper ones stay at that indent: PPID has the parent
                 foreach (var c in byParent[p.Pid].Where(c => c.Pid != p.Pid && c.CreateTime >= p.CreateTime).OrderBy(c => c.CreateTime)) Walk(c, depth + 1);
             }
 

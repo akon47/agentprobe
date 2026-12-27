@@ -352,6 +352,19 @@ while ($true) {
             [void](AP -t evil end)
         }
         [void]$third.WaitForExit(8000)
+
+        # Two PCs with one machine name (a cloned disk image), of which one is given a name of its own. When the other
+        # one connects again it was pushed off its name, onto the one that its twin had before.
+        $pc = [regex]::Escape($env:COMPUTERNAME)
+        $third = Start-MoreShare 'verifymorec' @(); Wait-Until { MoreLine "^$pc\s" } 40
+        Check 'a PC that calls itself something else than the last time is listed under the new name' ([bool](MoreLine "^$pc\s")) (AP list).Out
+        $other = Start-MoreShare 'verifymoreb' @(); Wait-Until { MoreLine "^$pc-2\s" } 40
+        $r = AP -t "$env:COMPUTERNAME-2" name back
+        Stop-Process -Id $third.Id -Force; Wait-Until { -not (MoreLine "^$pc\s.*\s(idle|busy)\s") } 40
+        $third = Start-MoreShare 'verifymorec' @(); Wait-Until { MoreLine "^$pc(-\d+)?\s.*\s(idle|busy)\s" } 40
+        $l = (AP list).Out
+        Check 'a PC that connects again keeps its name although another PC with the same machine name got one of its own' ($r.Code -eq 0 -and $l -match "(?m)^$pc\s" -and $l -match '(?m)^back\s' -and $l -notmatch "(?m)^$pc-2\s") "$($r.Out)`n$l"
+        [void](AP -t all end); [void]$third.WaitForExit(8000); [void]$other.WaitForExit(8000)
     }
 }
 finally {

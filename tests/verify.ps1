@@ -1190,6 +1190,9 @@ while (-not (Test-Path '__WORK__\tone-go.txt')) { Start-Sleep -Milliseconds 20 }
     Check 'an unknown command names the ones close to it' ($r.Code -eq 2 -and $r.Out -match "Unknown command 'pss'\. Close to it: ps") "$($r.Code) $($r.Out)"
     $r = AP compare all local
     Check 'compare: several PCs on one side are refused, not laid over each other' ($r.Code -eq 2 -and $r.Out -match 'each side is one PC') "$($r.Code) $($r.Out)"
+    $r = AP compare local --dir 'C:\No Such Folder ApVerify'
+    Check 'compare: a folder that neither PC has is said, not compared as two empty ones' ($r.Code -eq 2 -and $r.Out -match 'on both PCs: .*No Such Folder') "$($r.Code) $($r.Out)"
+
     foreach ($c in @(@('compare', 'local', '--grep', '('), @('-t', 'local', 'reg', 'HKCU\Environment', '--grep', '('))) {
         $r = AP @c
         Check "$($c -join ' '): a pattern that cannot be read is refused, not answered with nothing" ($r.Code -eq 2 -and $r.Out -match 'bad --grep pattern') "$($r.Code) $($r.Out)"
@@ -3299,6 +3302,8 @@ public static class ApHang {
                 [void](AP -t verify dbg start)
                 $r = AP -t verify dbg start --global
                 Check 'dbg start --global on a running capture: added, or said why not' ($r.Code -eq 0 -and $r.Out -match 'already running' -and $r.Out -match 'services and other sessions is recorded too|needs agentprobe elevated') $r.Out
+                $r = AP -t verify dbg --pid
+                Check 'dbg --pid without a number is refused before anything is read' ($r.Code -eq 2 -and $r.Out -match 'needs a process id') "$($r.Code) $($r.Out)"
                 $r = AP -t verify dbg --pid abc
                 Check 'dbg --pid with something that is no number: refused, not every process shown' ($r.Code -eq 2 -and $r.Out -match "'abc' is not one") "$($r.Code) $($r.Out)"
                 # What a program writes with OutputDebugString arrives, and the channel stays open to another capture of the

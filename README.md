@@ -43,11 +43,11 @@ Put `agentprobe.exe` in a folder where it can stay, open a terminal there and ru
 
 This adds that folder to your user `PATH`, so you and your agent can type just `agentprobe` from any new terminal, and
 opens TCP/UDP 48650 in Windows Firewall so tested PCs can find this one (it asks for administrator rights once).
-`agentprobe setup --remove` undoes both.
+`agentprobe setup --remove` undoes both; `--no-path` opens the firewall port only, `--path-only` changes the `PATH` only.
 
 **On the PC to test:** copy `agentprobe.exe` there, run it and choose **Share this PC**. It asks about the developer
 PC it found, by name and key (compare the key with the one on the developer PC's start screen), and says whose rights
-that PC gets. A click on **Allow DEV-PC**, or its number key, starts the session; **Allow none** or Esc refuses.
+that PC gets. A click on **Allow key 3F9A-21C4-88D0-B7E1: DEV-PC**, or its number key, starts the session; **Allow none** or Esc refuses.
 
 **Back on your developer PC:**
 
@@ -88,7 +88,7 @@ command line, where output can be piped, filtered and saved to files. Nothing is
 every command in this README.
 
 The tested PC looks for the developer PC on every network it is on: by broadcast, and by a probe to each address of
-every subnet up to /22 (1022 addresses), which is what finds it across a VPN, since VPN tunnels carry neither
+every subnet up to /22 (1022 addresses; 4096 in all: a subnet that would go beyond that gets the broadcast only), which is what finds it across a VPN, since VPN tunnels carry neither
 broadcast nor multicast. `agentprobe share --dry-run` lists where it looks and which developer PCs answer, without sharing anything. A developer PC
 behind a router or on a larger VPN is not found that way; start it with the address instead:
 `agentprobe share 192.168.0.20`.
@@ -140,7 +140,7 @@ behind a router or on a larger VPN is not found that way; start it with the addr
 
 | Area | Commands |
 |---|---|
-| Run | `exec` (PowerShell, pwsh, 32-bit PowerShell, cmd; `exec -f script.ps1 -Arg value` sends a script with its arguments, `exec -f -` reads it from stdin, so a command with quotes in it needs no file), `start` / `jobs` / `logs` / `kill` background jobs, `close` (ends an app as its X button does and waits for it: its exit code, or the question it asks with its text, or that it hid itself and runs on) (`start -f script.ps1` runs a script as a job; a job that ends at once answers with its last lines; `start --exe app.exe` tracks a GUI app itself, `start --lnk` starts what a shortcut starts, `--env NAME=VALUE` sets its environment, `--replace MyApp.exe` first closes the running one, `--unelevated` starts it with the rights of the person at the PC when agentprobe runs as administrator there; `exec --quiet-ok` prints only the last lines of a command that succeeded; `exec --reattach 5m` waits through a dropped connection and answers with the rest of the output and the exit code), `wait` for a process, window, port, file, log line, idle CPU or a control of a window (`wait --restart MyApp` for an app that restarts itself after an update; a window that is there but disabled under a dialog, and a program that does not end because it waits at one, are said with what the dialog says), `expect` (the same conditions as a one-line assertion), `run` (a file of commands as one command: quiet when all went well, the failed step with evidence when not; `--repeat 200` runs it until a round fails, `--on PC1,PC2` on several PCs at once, side by side), `freeze` (suspend a process for a test, so the other side meets a real hang; resumed after `--for`, at `--off` or at the end of the session), `limit` (one or a few CPU cores, a lower priority, a cap on the memory it may commit or on what it sends in a second; put back the same way), `fill` (makes a drive nearly full, without writing to it), `hold` (keeps a file open so that nothing else can open it: what does the app do when its file is in use?), `start --measure` (how long until the first window, until it takes input, until the CPU settles) |
+| Run | `exec` (PowerShell, pwsh, 32-bit PowerShell, cmd; `exec -f script.ps1 -Arg value` sends a script with its arguments, `exec -f -` reads it from stdin, so a command with quotes in it needs no file), `start` / `jobs` / `logs` / `kill` background jobs, `close` (ends an app as its X button does and waits for it: its exit code, or the question it asks with its text, or that it hid itself and runs on) (`start -f script.ps1` runs a script as a job; a job that ends at once answers with its last lines; `start --exe app.exe` tracks a GUI app itself, `start --lnk` starts what a shortcut starts, `--env NAME=VALUE` sets its environment, `--replace MyApp.exe` first closes the running one, `--unelevated` starts it with the rights of the person at the PC when agentprobe runs as administrator there; `exec --quiet-ok` prints only the last lines of a command that succeeded; `exec --reattach 5m` waits through a dropped connection and answers with the rest of the output and the exit code), `wait` for a process, window, port, file, log line, idle CPU or a control of a window (`wait --restart MyApp` for an app that restarts itself after an update; a window that is there but disabled under a dialog, and a program that does not end because it waits at one, are said with what the dialog says), `expect` (the same conditions, except `--restart`, as a one-line assertion), `run` (a file of commands as one command: quiet when all went well, the failed step with evidence when not; `--repeat 200` runs it until a round fails, `--on PC1,PC2` on several PCs at once, side by side), `freeze` (suspend a process for a test, so the other side meets a real hang; resumed after `--for`, at `--off` or at the end of the session), `limit` (one or a few CPU cores, a lower priority, a cap on the memory it may commit or on what it sends in a second; put back the same way), `fill` (makes a drive nearly full, without writing to it), `hold` (keeps a file open so that nothing else can open it: what does the app do when its file is in use?), `start --measure` (how long until the first window, until it takes input, until the CPU settles) |
 | Files | `push`, `pull` (files and folders; pushing a folder again sends only the files whose content differs), `changes` (which files an install, a start or a click created, changed, renamed or deleted), `ls`, `read` (tail, grep, line ranges, a time span of a log, only-new; repeated log lines folded), `stat` (version, x86/x64, .NET or native, SHA-256, blocked-download flag, what a shortcut starts; `--strings` finds the text inside a binary, a .NET build's string literals included: can this build write that log line?), `locks` (who holds a file open; `--object` who has a named mutex or event open: "it says it is already running"), `follow` (a log's new matching lines come with the answers of the commands that follow), `keep` (remembers an app's settings, files, folders and registry keys, and puts them back at the end of the session) |
 | First look | `triage`: load, hung windows, recent crashes and errors, unexpected shutdowns, low disk, pending reboot, whether the PC reaches its gateway, DNS and the internet, and what to try next; for an app, the windows it shows and what they say (a dialog that waits for an answer), the DLLs in its process that come from outside its own folder, Windows and .NET (an overlay or hook of another product), and for an app that is not running, where it is installed and how to start it |
 | Processes | `ps`, `top` (CPU and GPU now; `--gpu` adds the video memory each process holds and what each card really holds, and marks a process whose counter is above that), `proc` (also UAC virtualization, DPI awareness, video memory; `--env` the environment the process has now), `threads` (CPU per thread, wait reason, name, creation time, start module; threads per name), `stacks` (call stacks of a live process, identical ones grouped; .NET frames read from the runtime; who waits for whom, from Windows' wait chains and the .NET locks, and a DEADLOCK line when threads wait for each other; `--sample 10s`: the share of CPU time of each function), `hangs` (takes the stacks and a dump the moment a window stops responding), `blackbox` (a flight recorder: load, windows, starts, exits and errors of the last minutes, kept by itself when something crashes or hangs), `modules` (loaded DLLs, versions, paths; `--diff <other pid>`: what two processes do not have in common), `handles` (by type, and what grew; `--names` what they refer to: files, registry keys, named objects, pipes, sockets, ended child processes still held; `--gdi` GDI objects by kind), `vmmap` (which kind of memory grows: heaps, stacks, images, mapped files; `--strings` the text in a process's memory that matches a pattern), `heap` (.NET objects by type, only the reachable ones on request, the window objects that are still alive and how many of them are shown, the chain of references that keeps one alive, which types have more objects than before (`--save`, `--diff`), and the values in an object's fields; read on the tested PC from a snapshot), `dump` (small or full memory dump, fetched to your PC or kept there; `dump --analyze` reads a dump where it lies: the exception, its thread and stack, the .NET exception with its inner exceptions). `stacks --symbols <build folder>` names the app's frames with function, file and line from the PDBs on your PC, `counters` (what a .NET Core process reports about itself: heap, garbage collections, thread pool, exceptions, requests; no administrator rights), `stacks --ms-symbols` (Windows' own functions by their names, from Microsoft's PDBs, fetched by the developer PC) |
@@ -244,7 +244,8 @@ ends with exit code 4 and waits for `--force`, or a second click.
 A tested PC is updated from the developer PC, not from the internet: `agentprobe -t <name> update` sends this PC's
 exe over the existing connection, and agentprobe restarts there from it in a new window, with the session, its
 approval and its workspace carried over. Background jobs and commands that are running there are not carried over,
-so that too asks for `--force` while there are any. A tested PC that still runs 0.1 has to get the new exe by hand
+so that too asks for `--force` while there are any. Settings the session changed are put back and running captures
+(`watch`, `trace`, `blackbox`) stop; the answer names them. A tested PC that still runs 0.1 has to get the new exe by hand
 once.
 
 Every release carries `update.json` (version, size and SHA-256 of the exe) and `update.json.sig`, its signature. The
@@ -265,7 +266,8 @@ asking a second time. No service is installed: a service would run in session 0 
 invisible and the user's profile is not loaded, which is the wrong place to reproduce a user's problem. The autostart
 entry removes itself, and closing agentprobe's window before the reboot removes it too: the session then does not come back. Unattended PCs need Windows auto-logon. Background jobs do not survive the reboot; the session
 workspace, the approval (for 24 hours) and the command history do, so `agentprobe history` still shows what ran before
-the reboot and which command the reboot cut off.
+the reboot and which command the reboot cut off. Settings this session changed (`crashdumps on`, `keep`, a firewall
+rule) are put back before the reboot, and the answer names them: turn them on again afterwards if you still need them.
 
 ## Safety
 
@@ -274,8 +276,8 @@ agentprobe gives a remote machine command execution on a PC, so the design assum
 - **Consent is local and explicit.** Someone at the tested PC must start the exe and approve one specific developer PC.
   The prompt says whose rights are being handed over (and says so loudly when it is administrator rights).
 - **It is always visible.** While a developer PC is connected, a banner sits in the top-left corner of the screen:
-  *Remote control active*. It cannot be switched off, locally or remotely. It is excluded from screen capture and
-  click-through, so it does not disturb the app under test. agentprobe's window there says at its top who controls the
+  *Remote control active*. It cannot be switched off, locally or remotely. It is click-through and, from
+  Windows 10 2004 on, excluded from screen capture (older versions show it in screenshots), so it does not disturb the app under test. agentprobe's window there says at its top who controls the
   PC and lists each command as it runs; a long one is one line ending in "…" until it is clicked, then it shows in full,
   a script included.
 - **The person at the PC can say "not now".** Pressing the space bar in agentprobe's window there (or its *Pause* button)
@@ -301,7 +303,9 @@ agentprobe gives a remote machine command execution on a PC, so the design assum
   the settings agentprobe itself changed. A workspace left by a session that was cut off (a crash, a power loss) is removed by a later start
   once nobody has used it for two days (two weeks when it holds files that could not be delivered or put back). What stays is the
   activity log and one small key file (`%LOCALAPPDATA%\agentprobe\target.key`, so that the PC is known the next time);
-  `end --remove-exe` deletes the key file as well.
+  `end --remove-exe` deletes the key file as well. Windows Firewall rules that Windows made for programs run from the
+  workspace stay too; `end` names them, and `firewall cleanup` (administrator rights) removes them. `end` also names
+  anything it could not put back.
 
 What it does not protect against: the approved developer PC itself. Whoever controls that PC (and its agent) can do
 anything the approving user could do on the tested PC. Approve only machines you trust, on networks you trust.
@@ -323,15 +327,21 @@ show what a 32-bit process sees, and `dump` notes the extra step WinDbg needs fo
 - Windows 10 (1809 or later) or Windows 11, x64, on both PCs. No .NET runtime needed.
 - Both PCs on the same network for automatic discovery; otherwise give the address. There is no relay server yet,
   so the tested PC must be able to reach the developer PC directly (LAN or VPN).
-- Commands run with the rights of the user who started agentprobe on the tested PC. A few tools need it started with
-  *Run as administrator*: `wpr`, `crashdumps on` and `--no-autoreboot`, `trace` of files and registry, memory page lists, other users' processes, a few event logs.
+- Commands run with the rights of the user who started agentprobe on the tested PC. A few tools need
+  administrator rights (`elevate` asks the person there for them): `wpr`, `crashdumps on` and `--no-autoreboot`,
+  `trace` of files and registry, `firewall allow`/`block`/`cleanup`, `devices off`, `fps --presents` (or membership in
+  Performance Log Users), `dbg --global`, memory page lists, other users' processes, a few event logs.
 - The secure desktop (UAC prompts, the lock screen) cannot be captured or clicked.
 - Language: the dashboard and everything a person reads on the tested PC (approval prompt, banner) come in English
-  and Korean and follow the Windows display language; switch in the dashboard, or start with `--lang en|ko`.
+  and Korean and follow the Windows display language; switch in the dashboard, or share with
+  `agentprobe share --lang en|ko`.
   What a tool reports from the tested PC and the activity log are always English, so agents read the same text on
   every machine. What the command line says itself (`list`, `help`, guidance and errors) is Korean for a person at a
   console on a Korean Windows and English when the output is piped, as it is for an agent; an agent whose shell is
   a pseudo-terminal can set `AGENTPROBE_LANG=en`.
+- Environment variables: `AGENTPROBE_TARGET` (default target), `AGENTPROBE_SYMBOLS` (folders with PDBs for `stacks`,
+  separated by `;`), `AGENTPROBE_PORT` (instead of 48650; the same on both PCs), `AGENTPROBE_INSTANCE` (a second,
+  separate agentprobe on one PC).
 - Developed and tested on Windows 11. Version 0.x: the protocol may still change, so use the same version on both PCs
   (`agentprobe list` says when a connected PC runs another one, and `agentprobe -t <name> update` fixes that).
 

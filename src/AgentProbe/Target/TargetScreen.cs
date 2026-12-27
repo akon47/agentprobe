@@ -260,7 +260,7 @@ internal static partial class TargetScreen
         _dirty = false;
         var sb = new StringBuilder(8192);
         sb.Append("\u001b[?25l\u001b[0m");
-        if (_width < 30 || _height < _header.Count + 5)
+        if (TooSmall)
         {
             sb.Append("\u001b[2J\u001b[1;1H").Append(Home.Clip(Lang.T("Make this window larger to see what is done here.", "여기서 하는 일을 보려면 창을 크게 해 주세요."), Math.Max(1, _width - 1)));
             Write(sb);
@@ -405,8 +405,16 @@ internal static partial class TargetScreen
         }
     }
 
+    private static bool TooSmall => _width < 30 || _height < _header.Count + 5;
+
     private static void Mouse(int x, int y, uint buttons, uint what)
     {
+        if (TooSmall) // only "make this window larger" is on the screen: a click must not pause a session unseen
+        {
+            (_pressedEntry, _pressedButton, _leftDown) = (-1, 0, (buttons & 1) != 0);
+            return;
+        }
+
         if (what == 4) // wheel; the turn is in the high word
         {
             Scroll((short)(buttons >> 16) > 0 ? -3 : 3);

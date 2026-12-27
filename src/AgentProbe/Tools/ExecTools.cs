@@ -492,16 +492,24 @@ internal sealed class Job
     /// <summary>Output written since the previous call (or everything still buffered when <paramref name="all"/>).</summary>
     public string Read(bool all)
     {
+        var text = Read(all, out var lost);
+        return lost > 0 ? $"[{Lost(lost)}]\n" + text : text;
+    }
+
+    public static string Lost(long characters) => $"{characters} characters of earlier output were dropped: the job writes more than the {MaxBuffer / (1024 * 1024)} MB buffer keeps";
+
+    /// <param name="lost">How many characters scrolled out of the buffer before they were read.</param>
+    public string Read(bool all, out long lost)
+    {
         lock (_buffer)
         {
             var total = _dropped + _buffer.Length;
             var from = all ? _dropped : Math.Max(_readCursor, _dropped);
 
             // Output that scrolled out of the buffer before it was read is gone: say so instead of starting mid-stream silently.
-            var lost = all ? _dropped : Math.Max(0, _dropped - _readCursor);
+            lost = all ? _dropped : Math.Max(0, _dropped - _readCursor);
             _readCursor = total;
-            var text = _buffer.ToString((int)(from - _dropped), (int)(total - from));
-            return lost > 0 ? $"[{lost} characters of earlier output were dropped: the job writes more than the {MaxBuffer / (1024 * 1024)} MB buffer keeps]\n" + text : text;
+            return _buffer.ToString((int)(from - _dropped), (int)(total - from));
         }
     }
 
@@ -705,7 +713,8 @@ internal static class ExecTools
     [
         new("exec", "Run", "Run a command (PowerShell by default) and wait for it",
             """
-            exec [--shell powershell|pwsh|ps32|cmd] [--cwd DIR] [--timeout 60s] [--quiet-ok] [--no-fold] [--reattach 5m] <command>
+            exec [--shell powershell|pwsh|ps32|cmd] [--cwd DIR] [--timeout TIME] [--quiet-ok] [--no-fold] [--reattach 5m] <command>
+                                            Without --timeout there is no time limit.
             exec -f local-script.ps1 [args] send a local script file and run it; what follows the file name goes
                                             to the script (its param block works): exec -f t.ps1 -Port 8080 -Fast
                                             Put --shell/--cwd/--timeout before -f; write -- before script arguments
@@ -1281,7 +1290,8 @@ internal static class ExecTools
             }
         }
 
-        var text = job.Read(all);
+        var text = job.Read(all, out var lost);
+        if (lost > 0) ctx.Out.WriteLine($"[{Job.Lost(lost)}{(grep != null ? "; they were not searched" : "")}]"); // whatever --grep and --tail leave of the rest
         int lines = 0, matching = 0;
         if (grep != null)
         {

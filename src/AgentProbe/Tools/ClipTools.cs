@@ -105,8 +105,13 @@ internal static unsafe partial class ClipTools
 
         if (state.Undo == null)
         {
-            state.Undo = () => Restore(state);
-            ctx.Runtime.AddUndo("clipboard text", state.Undo);
+            state.Undo = () =>
+            {
+                state.Undo = null; // the session can go on after this (a reboot that did not happen): the next change is taken back again
+                Restore(state);
+                state.Ours = null;
+            };
+            ctx.Runtime.AddUndo("clipboard text (unless something else was copied since)", state.Undo);
         }
 
         ctx.Runtime.Audit.Write(text != null ? $"clipboard set to {text.Length} characters of text: {Format.Clip(text.ReplaceLineEndings(" "), 80)}" : "clipboard emptied");
@@ -119,14 +124,13 @@ internal static unsafe partial class ClipTools
     /// <summary>Puts back the text from before, but only while the clipboard still holds what agentprobe put there.</summary>
     private static void Restore(State state)
     {
-        if (!Open(out _)) return;
+        if (!Open(out var error)) throw new InvalidOperationException(error); // so that the end of the session does not call it put back
         try
         {
             // The person copied something since (text, or a picture or files where agentprobe left it empty): theirs stays.
             var now = ReadText();
             if ((now ?? "") != (state.Ours ?? "") || (now == null && Formats().Count > 0)) return;
-            EmptyClipboard();
-            if (state.Before != null) WriteText(state.Before);
+            if (!EmptyClipboard() || (state.Before != null && !WriteText(state.Before))) throw new InvalidOperationException($"the clipboard could not be written (0x{Marshal.GetLastPInvokeError():X})");
         }
         finally
         {

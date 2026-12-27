@@ -48,9 +48,10 @@ This is the short guide. Topics to read when you need them are listed at the end
 | What is wrong right now? | `triage [app]` (with the app: its windows and what they say; always: does the PC reach its gateway, DNS and the internet) |
 | What machine is this (OS build, runtimes, locale, GPU driver)? | `sys` |
 | Which parts: board, memory modules, disks, VRAM (a part to replace)? | `sys --hw` |
-| Why does it work on my PC but not there? | `compare <target> local` (add `--dir <app folder>`) |
+| Why does it work on my PC but not there? | `compare <target> local` (add `--dir <app folder>`, `--reg <key>`; `--grep` keeps the matching differences) |
 | Why does the app not start? | `triage <app>` (where it is installed), `start --exe <path>` or `start --lnk <shortcut>` (the exit code, named), `deps <exe>`, `deps <exe> --run` (.NET host), then `stat <exe>`, `crashes`, `events` |
 | Is it running? How big? | `ps <name>`, `proc <name>` |
+| What is in that folder, that registry key? Does the service run? | `ls <folder> --sort time`, `reg <key>` (`--view 32` for a 32-bit app), `svc <name>` |
 | Did it restart after its own update? | `wait --restart <name> --timeout 5m` (the same program only, not its setup; says when the old one ended, with its exit code, and the new pid) |
 | What is using the CPU? The GPU? Which thread? | `top` (`--gpu`), `threads <pid>` (`--grep <name>`, `--by-name`) |
 | Is it frozen? Where is it stuck? | `windows` (NOT RESPONDING), `stacks <pid>` (what each thread waits for and who holds it; `! DEADLOCK`; .NET frames), then `dump <pid>` |
@@ -156,9 +157,10 @@ with the evidence of that moment; `--keep-going` counts how often; `--watch MyAp
 
 ## Exit codes
 
-The remote command's own exit code for `exec`; `0` success; `1` a tool's "no" (`expect` failed); `2` usage;
-`3` no such target; `4` an update held back; `5` paused by the person at the target (ask the user); `6` refused: the
-PC is shared read-only; `75` connection
+The remote command's own exit code for `exec`; `0` success; `1` a tool's "no" (`expect` failed); `2` wrong
+usage, or it could not be done (no such window, no rights: the text says which); `3` no such target, or several and
+none named; `4` held back because something is running (`update`, `elevate`: `--force`); `5` paused, or `elevate`
+refused, by the person at the target (ask the user); `6` refused: the PC is shared read-only; `7` `http` got no answer; `75` connection
 lost (the command may still be running: see `history`; `exec --reattach 5m` waits for it instead); `124` timeout; `130` cancelled. Crash codes are decoded,
 e.g. `0xC0000005 access violation`, `0xC0000135 DLL not found`, `0xE0434352 .NET exception`; `0x80008081` to
 `0x800080A7` come from the .NET host (`deps <exe>` says why).
@@ -227,7 +229,7 @@ them as `click @x,y`, never as two plain numbers after a scaled screenshot (a po
 Positions and sizes from `windows` and `ui` are screen pixels too. When a display is not at 100%, `windows` says the
 scale in its first line: an app's own sizes (its code, settings or log) are then usually smaller by that scale, and a
 window marked `scaled` is one that Windows enlarges as a picture because its program does not scale itself.
-`type <text>` types literally, apart from `--no-watch` (`type -- <text>` types even that; use `key enter` /
+`type <text>` types literally, apart from `--no-watch` and agentprobe's own `-t`, `-o`, `--full` (`type -- <text>` types even that; use `key enter` /
 `key tab` for those keys). A word by which other commands pick a window (`--window`, `--pid`) is refused before
 anything is typed: `type` goes to the window in front. `key ctrl+s` presses keys (the plus key is `plus`: `key ctrl+plus`); `focus <title>` brings the
 window forward when a control has no name to act on. Prefer `windows` and `wait --window` over screenshots when you only need to know that
@@ -374,9 +376,11 @@ agentprobe wait --idle MyApp --below 25                              # "finished
   apart (`logs <job>`).
 - stdin is closed: anything that prompts fails immediately instead of hanging. Pass `-Force`/`-Confirm:$false`/`/quiet`.
 - Commands run as the logged-on user **in their desktop session**: a GUI app you start is visible there.
-- Rights are those of whoever started agentprobe on the target (`list` shows `user` or `admin`). You cannot elevate
-  remotely. If a tool says it needs an elevated target, tell the user to restart agentprobe there with
-  *Run as administrator*.
+- Rights are those of whoever started agentprobe on the target (`list` shows `user` or `admin`). If a tool needs an
+  elevated target, `elevate --why "..."` asks the person there; it works only when their account is an administrator.
+  Otherwise ask the user to restart agentprobe there with *Run as administrator*.
+- `exec` has no time limit unless you give `--timeout`; when it passes, the command and what it started are killed
+  (exit 124).
 - Output: a line that comes several times in a row is printed once with its count; `read` (log lines), `logs` and
   `dbg` print lines that differ only in their numbers as the first one plus how many followed and the last one
   (`--no-fold` prints them all). The same PowerShell error from the same place of a script (a loop in which one
@@ -447,8 +451,9 @@ agentprobe crashdumps --no-autoreboot       # (elevated target) a bugcheck stays
 - `crashes --system` ends with what the evidence is consistent with and what it cannot rule out. "No bugcheck, no
   dump although dumps are set up and could be written" points to a hard reset or a power loss, not to proof of one.
   `crashdumps --no-autoreboot` settles it: after it, a reset that leaves no blue screen on the display was not a
-  bugcheck. Windows may read that setting only when it starts; it is put back when the session ends, or, if the
-  PC resets first, when agentprobe next starts there. `crashdumps on MyApp.exe --no-autoreboot` does both.
+  bugcheck. Windows may read that setting only when it starts, and `agentprobe reboot` cannot be used for that: it
+  puts the setting back first. It is also put back when the session ends, or, if the PC resets before that, when
+  agentprobe next starts there. `crashdumps on MyApp.exe --no-autoreboot` does both.
 - `boots` knows only what the System log still holds (it says how far back that is). The SMBIOS wake-up type in
   `sys` and `boots` ("power switch", "AC power restored") is the firmware's value for the current start only, and
   some boards report the same value every time.
@@ -533,8 +538,11 @@ agentprobe reboot --wait --timeout 10m    # returns when the target has logged o
 agentprobe history                        # confirm where you were
 ```
 Unattended targets need Windows auto-logon; background jobs do not survive a reboot, the workspace does.
+Settings this session changed (`crashdumps on`, `keep`, a firewall rule) are put back before the reboot, and the
+answer names them: turn them on again afterwards if you still need them.
 History also survives a reboot of the target and an update of agentprobe there (those entries have no output any
 more). `orphaned` runs finished after the connection dropped; `agentprobe result <#>` returns their output.
+`history` keeps the last 300 commands, and `result` the last 256K of each one's output.
 
 <!-- topic: trust | how far to trust an answer: what each tool measures, estimates or cannot see -->
 ## How far to trust an answer
@@ -655,7 +663,8 @@ STATE is about commands (`busy(1) 42m` = one has been running that long, `idle 1
 
 `agentprobe list` adds a line when a newer release exists (`agentprobe update`) or when a target runs another
 version than this PC (`agentprobe -t <name> update`: sends this PC's exe; the target restarts agentprobe and its
-session, approval and workspace carry over). Tell the user instead of updating on your own: an update restarts
+session, approval and workspace carry over; settings this session changed are put back and captures stop, as with
+`elevate`). Tell the user instead of updating on your own: an update restarts
 agentprobe's background process, and a command you are waiting for ends with exit 75 (fetch it with `result <#>`).
 Both commands hold back with exit 4 and an explanation while commands are running; `--force` is the user's call.
 `update --check` (with or without `-t`) only reports. If your shell is a pseudo-terminal on a Korean Windows and

@@ -116,7 +116,12 @@ internal static class SessionNotes
             }
         }
 
-        foreach (var info in more) entry.Older[info.FullName] = info.Length;
+        // Opened for its length: the one in the folder's listing lags behind while a program holds the file open.
+        foreach (var info in more)
+        {
+            using var fs = TryOpen(info.FullName);
+            entry.Older[info.FullName] = fs?.Length ?? info.Length;
+        }
 
         lock (followed)
         {
@@ -192,7 +197,7 @@ internal static class SessionNotes
                     else if (mark.Offset == length) continue;
                     else start = mark.Offset;
                 }
-                else if (f.Older.Remove(file, out var was))
+                else if (f.Older.TryGetValue(file, out var was))
                 {
                     if (was > length) anew = true;
                     else start = was;
@@ -212,6 +217,7 @@ internal static class SessionNotes
                 }
 
                 f.Cursors[file] = FileTools.LogMark.At(fs, consumed);
+                f.Older.Remove(file);
                 f.Seen += lines;
                 if (matches.Count == 0) continue;
                 f.Reported += matches.Count;

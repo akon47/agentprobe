@@ -934,10 +934,12 @@ internal sealed unsafe partial class AccessTracer : IDisposable
         pausedMs = 0;
         nint suspender = 0;
         var held = false;
+        var locked = false;
         try
         {
             ManagedThreads.Warm(pid); // what reading needs is loaded while the process still runs
             suspender = Native.Win32.OpenProcess(0x0800, false, pid); // PROCESS_SUSPEND_RESUME
+            Monitor.Enter(InspectTools.DbgHelpLock, ref locked); // a dump that starts now would take our pause for the program's own
             var paused = System.Diagnostics.Stopwatch.StartNew();
             // Paused while it is read, by our own means: those let it go on also when agentprobe ends in the middle.
             held = suspender != 0 && InspectTools.PauseProcess(suspender);
@@ -971,6 +973,7 @@ internal sealed unsafe partial class AccessTracer : IDisposable
         finally
         {
             if (held) InspectTools.ResumeProcess(suspender);
+            if (locked) Monitor.Exit(InspectTools.DbgHelpLock);
             if (suspender != 0) Native.Win32.CloseHandle(suspender);
         }
     }

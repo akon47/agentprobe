@@ -20,7 +20,9 @@ internal static partial class Program
 
         // agentprobe writes UTF-8, and the console's code page is changed for that. In somebody's shell that outlives
         // this process: programs run there afterwards would print in a code page their person never chose. It is put back.
+        // (Also when a shared session ends the process by itself; not when Ctrl+C ends an ordinary command.)
         var codePage = GetConsoleOutputCP();
+        if (codePage != 0) AppDomain.CurrentDomain.ProcessExit += (_, _) => SetConsoleOutputCP(codePage);
         try
         {
             if (args.Length == 0) return await NoArgumentsAsync();

@@ -19,7 +19,7 @@ internal static partial class DepsTool
         new("deps", "Files", "Check an EXE/DLL's dependencies: missing DLLs, x86/x64 mismatch, missing exports, .NET runtime",
             """
             deps <file> [--tree] [--deep]
-            deps <exe> --run [--cwd DIR] [--wait 6s] [--env NAME=VALUE]... [-- arguments for the program]
+            deps <exe> --run [--cwd DIR] [--wait 6s] [--env NAME=VALUE]... [--name JOB] [-- arguments for the program]
               Prints problems only (plus a one-line summary). --tree prints the whole tree, --deep also walks into
               Windows system DLLs. Typical findings: a VC++ runtime that is not installed (0xC0000135), an x64 DLL
               next to an x86 app (0xC000007B), an API this Windows build lacks (0xC0000139), no matching .NET runtime.

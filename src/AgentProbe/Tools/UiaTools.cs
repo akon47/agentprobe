@@ -1237,6 +1237,7 @@ internal static unsafe partial class UiaTools
                 if (Covered(verb, label, x, y, hwnd, title) is { } covered) return (1, covered + triedToScroll);
                 var blocked = UiTools.DisabledWindowAt(x, y);
                 ctx.Runtime.Audit.Write($"ui {verb} {label} at {x},{y}");
+                _acted = true; // the first of two taps can close the window, and the second then fail
                 if (UiTools.TouchTaps(x, y, verb == "dtap" ? 2 : 1, ctx.Ct) is { } failure) return (1, $"ui {verb}: {label} at {x},{y}: {failure}");
                 return (0, $"{(verb == "dtap" ? "tapped twice" : "tapped")} {label} by touch at {x},{y}{seen}" + (blocked != null ? "\n" + blocked.Replace("The click did nothing there", "The touch did nothing there") : ""));
             }

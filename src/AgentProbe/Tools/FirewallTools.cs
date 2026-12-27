@@ -144,19 +144,27 @@ internal static class FirewallTools
         {
             // A second rule of the same name would be one more to take back, and the first undo deletes both by
             // their name: the second undo then fails, and the end of the session reports a rule it could not remove.
-            ctx.Out.WriteLine($"{path} is already allowed in this session (rule \"{name}\"); nothing was added");
-            return 0;
+            // (A block rule that is still on is looked at below all the same: the first try may not have got it off.)
+            ctx.Out.WriteLine($"{path} is already allowed in this session (rule \"{name}\"); no second rule was added");
         }
-
-        var (code, text) = await RunAsync(ctx, "netsh.exe", $"advfirewall firewall add rule name=\"{name}\" dir=in action=allow program=\"{path}\" enable=yes profile=any");
-        if (code != 0)
+        else
         {
-            lock (ctx.Runtime.SessionFirewallRules) ctx.Runtime.SessionFirewallRules.Remove(name); // not made: a second try is not "already allowed"
-            return ctx.Fail($"firewall allow: the rule could not be added (netsh exit {code}): {text.Trim()}");
+            var (code, text) = await RunAsync(ctx, "netsh.exe", $"advfirewall firewall add rule name=\"{name}\" dir=in action=allow program=\"{path}\" enable=yes profile=any");
+            if (code != 0)
+            {
+                lock (ctx.Runtime.SessionFirewallRules) ctx.Runtime.SessionFirewallRules.Remove(name); // not made: a second try is not "already allowed"
+                return ctx.Fail($"firewall allow: the rule could not be added (netsh exit {code}): {text.Trim()}");
+            }
+
+            var runtime = ctx.Runtime;
+            runtime.AddUndo($"firewall rule for {Path.GetFileName(path)}", () =>
+            {
+                RunBlocking("netsh.exe", $"advfirewall firewall delete rule name=\"{name}\"");
+                lock (runtime.SessionFirewallRules) runtime.SessionFirewallRules.Remove(name); // the session can go on after this (a reboot that did not happen)
+            });
+            runtime.Audit.Write($"firewall: allowed inbound connections to {path} for this session");
+            ctx.Out.WriteLine($"allowed inbound connections to {path} (rule \"{name}\"); removed again when the session ends");
         }
-        ctx.Runtime.AddUndo($"firewall rule for {Path.GetFileName(path)}", () => RunBlocking("netsh.exe", $"advfirewall firewall delete rule name=\"{name}\""));
-        ctx.Runtime.Audit.Write($"firewall: allowed inbound connections to {path} for this session");
-        ctx.Out.WriteLine($"allowed inbound connections to {path} (rule \"{name}\"); removed again when the session ends");
 
         // A block for the same program beats the new rule: switch it off for the session.
         foreach (var r in rules.Where(r => r.block && r.enabled))

@@ -41,9 +41,16 @@ internal static class Compare
         var snapArgs = new List<string>();
         if (a.Get("dir") is { } dir) snapArgs.AddRange(["--dir", dir]);
         if (a.Get("reg") is { } reg) snapArgs.AddRange(["--reg", reg]);
+        snapArgs.Add("--allow-missing"); // a folder or key that only one PC has is a difference, not the end of the comparison
 
         var results = await Task.WhenAll(SnapAsync(nameA, [.. snapArgs]), SnapAsync(nameB, [.. snapArgs]));
         if (results.Any(r => r == null)) return 3;
+        var nowhere = results[0]!.Keys.Where(k => k.StartsWith("missing/", StringComparison.Ordinal) && results[1]!.ContainsKey(k)).Select(k => k["missing/".Length..]).ToList();
+        if (nowhere.Count > 0)
+        {
+            Console.Error.WriteLine($"compare: on both PCs: {string.Join("; ", nowhere)}. Nothing was compared.");
+            return 2;
+        }
 
         var lines = SystemTools.Diff(results[0]!, results[1]!, nameA, nameB);
         if (pattern != null) lines = lines.Where(l => pattern.IsMatch(l)).ToList();

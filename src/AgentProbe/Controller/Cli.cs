@@ -39,10 +39,6 @@ internal static partial class Cli
         ["stacks"] = ["rva", "pdbs"],    // sent with --symbols and --ms-symbols
         ["ls"] = ["recursive"],          // -r
         ["ps"] = ["name"],               // the name as an option
-        ["deps"] = ["name"],             // the job name of --run
-        ["devices"] = ["max"],
-        ["drivers"] = ["third-party"],
-        ["reboot"] = ["force"],
         ["display"] = ["display"],       // not taken: the tool says where the display's number goes instead
         ["selfupdate"] = ["force"],
     };
@@ -158,6 +154,7 @@ internal static partial class Cli
                   --yes         accept the first developer PC that answers, without asking: only on an isolated network
                   --read-only   it may look, not run or change anything
                   --minimized   the window starts minimized
+                  --controller HOST[,HOST] is the same as giving the addresses
                   --dry-run     only shows where it looks and which developer PCs answer; nothing is shared
                 """,
                 """
@@ -171,6 +168,7 @@ internal static partial class Cli
                   --yes         처음 응답하는 개발 PC를 묻지 않고 승인합니다: 격리된 네트워크에서만 쓰세요
                   --read-only   볼 수만 있고 실행하거나 바꿀 수 없습니다
                   --minimized   창을 최소화한 채 시작합니다
+                  --controller 주소[,주소]는 주소를 그냥 적는 것과 같습니다
                   --dry-run     어디를 찾는지, 어떤 개발 PC가 응답하는지만 보여 줍니다. 공유하지 않습니다
                 """)),
             ["dashboard"] = new([], false, T(
@@ -1619,12 +1617,12 @@ internal static partial class UserPath
 
         if (remove)
         {
-            if (index < 0) return "PATH: this folder was not on your PATH; nothing to remove.";
+            if (index < 0) return Util.Lang.P("PATH: this folder was not on your PATH; nothing to remove.", "PATH: 이 폴더는 PATH에 없습니다. 지울 것이 없습니다.");
             entries.RemoveAt(index);
         }
         else
         {
-            if (index >= 0 || Contains(dir)) return $"PATH: {wanted} is already on your PATH.";
+            if (index >= 0 || Contains(dir)) return Util.Lang.P($"PATH: {wanted} is already on your PATH.", $"PATH: {wanted} 폴더는 이미 PATH에 있습니다.");
             if (entries.Count > 0 && entries[^1].Length == 0) entries.Insert(entries.Count - 1, wanted); // value ended with ';'
             else entries.Add(wanted);
         }
@@ -1632,9 +1630,11 @@ internal static partial class UserPath
         key.SetValue("Path", string.Join(';', entries), kind);
         Broadcast();
         return remove
-            ? $"PATH: removed {wanted} from your user PATH."
-            : $"PATH: added {wanted} to your user PATH. Open a NEW terminal (and restart your agent) so `agentprobe` is found.\n" +
-              "      Keep the exe in this folder, or run setup again after moving it.";
+            ? Util.Lang.P($"PATH: removed {wanted} from your user PATH.", $"PATH: 사용자 PATH에서 {wanted} 폴더를 뺐습니다.")
+            : Util.Lang.P($"PATH: added {wanted} to your user PATH. Open a NEW terminal (and restart your agent) so `agentprobe` is found.\n" +
+                     "      Keep the exe in this folder, or run setup again after moving it.",
+                $"PATH: 사용자 PATH에 {wanted} 폴더를 추가했습니다. `agentprobe`를 찾으려면 터미널을 새로 열고 에이전트도 다시 시작하세요.\n" +
+                "      exe는 이 폴더에 두고, 옮기면 setup을 다시 실행하세요.");
     }
 
     /// <summary>Tells running programs (Explorer, new terminals) that environment variables changed.</summary>

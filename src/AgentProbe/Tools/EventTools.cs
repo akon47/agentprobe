@@ -79,7 +79,7 @@ internal static partial class EventTools
               BugcheckCode, PowerButtonTimestamp, ...). Other logs work too: --log Microsoft-Windows-Kernel-PnP/Configuration.
               --all-logs searches every log of the PC that holds events. A provider can be given by its classic source
               name (BugCheck); when nothing is found the answer says whether each provider exists on this PC.
-            events --around TIME[,TIME...] [--before 2m] [--after 30s] [--all-logs] [--level ..] [--per-window 3]
+            events --around TIME[,TIME...] [--max 12] [--before 2m] [--after 30s] [--all-logs] [--level ..] [--per-window 3]
             events --around unexpected [--since 30d] ...      the unexpected ends `boots` lists
             events --around-file FILE ...                      times in a file on the target, one per line
               "What happened in every log around these moments?" TIME is 2026-11-24 06:35:22, 11-24 06:35:22 or
@@ -626,7 +626,7 @@ internal static partial class EventTools
 
         if (withEvents.Count > detail) o.WriteLine($"  … {withEvents.Count - detail} more windows with events not shown (--max {withEvents.Count})");
         var empty = windows.Where(w => w.Events.Count == 0).ToList();
-        if (empty.Count > 0) o.WriteLine($"{empty.Count} of {windows.Count} windows had no event {(re != null || conditions.Count > 0 ? "that matches" : "at all")}:{Format.Clip(string.Join("; ", empty.Select(w => w.Label)), 600)}");
+        if (empty.Count > 0) o.WriteLine($"{empty.Count} of {windows.Count} windows had no event {(re != null || conditions.Count > 0 ? "that matches" : "at all")}: {Format.Clip(string.Join("; ", empty.Select(w => w.Label)), 600)}");
         return failures.Count > 0 ? 1 : 0;
     }
 
@@ -921,8 +921,9 @@ internal static partial class EventTools
         if (lines.Any(l => l.Contains(" HANG ", StringComparison.Ordinal))) ctx.Out.WriteLine(HangNote);
 
         // Blue screens: the bugcheck event plus the kernel minidumps Windows kept.
-        var bugchecks = Query("System", $"*[System[Provider[@Name='Microsoft-Windows-WER-SystemErrorReporting'] and TimeCreated[timediff(@SystemTime) <= {(long)since.TotalMilliseconds}]]]", 5);
-        foreach (var b in bugchecks) ctx.Out.WriteLine($"{Format.Time(b.TimeUtc)} BSOD  {Format.Clip(b.Message, 220)}");
+        var bugchecks = Query("System", $"*[System[Provider[@Name='Microsoft-Windows-WER-SystemErrorReporting'] and TimeCreated[timediff(@SystemTime) <= {(long)since.TotalMilliseconds}]]]", 6);
+        foreach (var b in bugchecks.Take(5)) ctx.Out.WriteLine($"{Format.Time(b.TimeUtc)} BSOD  {Format.Clip(b.Message, 220)}");
+        if (bugchecks.Count > 5) ctx.Out.WriteLine($"  … only the newest 5 blue screens are shown, there are older ones in the last {Format.Duration(since)}: `crashes --system`");
         try
         {
             var kernelDumps = new DirectoryInfo(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "Minidump"));

@@ -85,11 +85,12 @@ internal static unsafe partial class DeviceTools
             """, DriversAsync) { Quiet = true },
         new("devices", "System", "Plug and Play devices: problem codes, driver, PCIe link speed, when they came and went",
             """
-            devices [--grep REGEX] [--class NAME] [--long] [--all] [--history]
+            devices [--grep REGEX] [--class NAME] [--long] [--all] [--history] [--max N]
             devices --pcie
             devices off <name|instance id> [--for 10s]      devices on <name|instance id>
               Without options: the devices that have a problem (Device Manager's yellow mark), with its code
               explained, and how many devices are present.
+              --max    lines shown (default 60; 10 with --long)
               --grep   devices whose name, instance id, hardware id, class, driver or service matches (VEN_10EE, capture)
               --long   per device also: hardware ids, location paths, parent, the PCIe link (now and the most it can
                        do), the driver's INF, when it was installed, first installed, last arrived and last removed,
@@ -318,6 +319,8 @@ internal static unsafe partial class DeviceTools
             var unexplained = $"a slot wired or shared for x{d.LinkWidth} (the board's manual says), or a link that trained narrower (reseat the card, check a riser)";
             reasons.Add(sharing.Count > 0 && d.LinkWidth == LeftBy(d.MaxLinkWidth, sharing.Select(Width))
                 ? $"its root port {PciPath(port!)} shares its controller's lanes with {others}: split between them, x{d.LinkWidth} is what is left of the x{d.MaxLinkWidth} for this device, so this is most likely normal"
+                : sharing.Count > 0 && d.MaxLinkWidth < 16 // the controller may have more lanes than this device can use, and Windows does not say how many
+                    ? $"its root port {PciPath(port!)} shares its controller's lanes with {others}: a split between them may be why, but how many lanes the controller has is not reported. Else {unexplained}"
                 : sharing.Count > 0
                     ? $"its root port {PciPath(port!)} is on the same controller as {others}, but sharing lanes with that does not account for x{d.LinkWidth}: {unexplained}"
                     : $"Windows does not say what the slot gives{(port is { PciType: 8 } ? "; no other root port shares its lanes" : "")}: {unexplained}");
@@ -531,7 +534,7 @@ internal static unsafe partial class DeviceTools
 
     private static Task<int> DriversAsync(ToolContext ctx, string[] args)
     {
-        var a = ArgParser.Parse(args, "all", "third-party");
+        var a = ArgParser.Parse(args, "all");
         var re = EventTools.Pattern(a);
         var running = SystemTools.Services(0x0B, 1); // SERVICE_DRIVER, SERVICE_ACTIVE
         if (running.Count == 0) return Task.FromResult(ctx.Fail("drivers: the service manager listed no running driver (it could not be asked)."));

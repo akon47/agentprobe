@@ -249,7 +249,8 @@ internal sealed unsafe partial class Learner : IDisposable
             // changed the field already (Enter empties many a field). Then the text of the last look is kept, and
             // marked as maybe too old unless the field still holds just that.
             var same = now != null && now.Same(field);
-            if (!input.Passed) field = same ? field with { Now = now!.Now, Unsure = false } : field;
+            if (!input.Passed && same) field = field with { Now = now!.Now, Unsure = false };
+            else if (!input.Passed) field = field with { Unsure = field.Unsure || front }; // not the same any more, as with a title that changed: only the last look is left
             else if (!same || now!.Now != field.Now) field = field with { Unsure = true };
         }
 

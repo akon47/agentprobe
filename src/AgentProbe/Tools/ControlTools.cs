@@ -287,6 +287,8 @@ internal static partial class ControlTools
         {
             // Thrown, so that the end of the session says "could not revert" and not "reverted" for a process that stays frozen.
             if (Resume(entry!, out _) is { } problem) throw new InvalidOperationException(problem);
+            entry!.Timer?.Cancel();
+            lock (controls.Gate) controls.FrozenProcesses.Remove(key); // the session can go on after this (a reboot that did not happen)
         };
         entry = new ProcessControls.Frozen { Pid = p.Pid, CreateTime = p.CreateTime, Name = p.Name, Undo = undo };
         lock (controls.Gate) controls.FrozenProcesses[key] = entry;
@@ -456,6 +458,7 @@ internal static partial class ControlTools
                     // Thrown, so that the end of the session says "could not revert" and not "reverted" for a limit that stays.
                     var text = Restore(created!, out var complete);
                     if (!complete) throw new InvalidOperationException(text);
+                    lock (controls.Gate) controls.LimitedProcesses.Remove(key); // the session can go on after this (a reboot that did not happen)
                 };
                 created = new ProcessControls.Limited { Pid = p.Pid, CreateTime = p.CreateTime, Name = p.Name, Undo = undo };
                 entry = created;
@@ -531,7 +534,8 @@ internal static partial class ControlTools
             if (done.Count > 0 || entry.Job != 0)
             {
                 entry.What.AddRange(done);
-                if (fresh) ctx.Runtime.AddUndo($"limits on {p.Name} (pid {p.Pid})", entry.Undo);
+                ctx.Runtime.RemoveUndo(entry.Undo); // registered once, also when an earlier undo was tried and failed
+                ctx.Runtime.AddUndo($"limits on {p.Name} (pid {p.Pid})", entry.Undo);
                 if (done.Count > 0) ctx.Runtime.Audit.Write($"limited {p.Name} (pid {p.Pid}): {string.Join("; ", done)}");
             }
             else if (fresh)
@@ -560,8 +564,9 @@ internal static partial class ControlTools
             if (!runtime.Controls.LimitedProcesses.Remove((l.Pid, l.CreateTime))) return $"{l.Name} ({l.Pid}) was already put back";
         }
 
-        runtime.RemoveUndo(l.Undo);
         var text = Restore(l, out complete);
+        if (complete) runtime.RemoveUndo(l.Undo);
+        else lock (runtime.Controls.Gate) runtime.Controls.LimitedProcesses[(l.Pid, l.CreateTime)] = l; // for another try, and for the end of the session
         runtime.Audit.Write($"limits on {l.Name} (pid {l.Pid}) {(complete ? "put back" : "NOT put back completely")}: {text}");
         return $"{l.Name} ({l.Pid}): {text}";
     }
@@ -574,6 +579,7 @@ internal static partial class ControlTools
         if (!ProcessSnapshot.Take().Any(x => x.Pid == l.Pid && x.CreateTime == l.CreateTime))
         {
             if (l.Job != 0) Win32.CloseHandle(l.Job);
+            l.Job = 0;
             return "has ended; nothing to put back";
         }
 
@@ -599,10 +605,17 @@ internal static partial class ControlTools
 
         if (l.Job != 0)
         {
+            var others = ok;
+            ok = true;
             if (l.Upload) parts.Add(SetUploadLimit(l.Job, 0) ? "no upload limit" : Not("the upload limit could NOT be lifted"));
             parts.Add(SetMemoryLimit(l.Job, 0) ? "no memory limit (it stays in an unlimited job)" : Not("the memory limit could NOT be lifted"));
-            Win32.CloseHandle(l.Job);
-            l.Job = 0;
+            if (ok) // else the job is kept, to try again
+            {
+                Win32.CloseHandle(l.Job);
+                l.Job = 0;
+            }
+
+            ok &= others;
         }
 
         complete = ok;

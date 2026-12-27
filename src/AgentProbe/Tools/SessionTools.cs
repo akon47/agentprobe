@@ -251,7 +251,7 @@ internal static class SessionTools
 
     private static Task<int> RebootAsync(ToolContext ctx, string[] args)
     {
-        var a = ArgParser.Parse(args, "wait", "force");
+        var a = ArgParser.Parse(args, "wait");
         if (ctx.Runtime.PrepareReboot == null) return Task.FromResult(ctx.Fail("reboot: not available here."));
         var delay = Math.Clamp(a.GetInt("delay", 5), 3, 600);
         lock (RebootGate) // one at a time: the second of two sees what the first one did

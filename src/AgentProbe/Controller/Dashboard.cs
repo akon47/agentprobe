@@ -372,6 +372,7 @@ internal sealed class Dashboard(Daemon daemon)
     {
         var (tool, args, error) = CommandLine.Parse(commandLine);
         if (tool == null || error != null) return (false, error ?? "unknown command");
+        if (!background && Cli.UnknownOption(tool, args) is { } unknown) return (false, Cli.UnknownOptionText(tool, unknown));
         if (tool.Name == "push") return (false, "push sends a file from this PC: use the terminal for it (agentprobe push <local> [remote]).");
 
         // Files a command sends back (screenshot, dump, pull) land in the user's Downloads folder.

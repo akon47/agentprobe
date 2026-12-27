@@ -393,6 +393,15 @@ internal sealed class TargetRuntime
     /// <param name="jobsStillRun">Leaves the ones that wait for the jobs to be stopped for a second call.</param>
     public List<string> RunUndo(bool jobsStillRun = false)
     {
+        lock (_ending) return RunUndoNow(jobsStillRun);
+    }
+
+    // One at a time and to its end: the window that is closed while `end` or `reboot` is putting things back waits for
+    // that, instead of finding nothing left to do and taking the process away in the middle of it.
+    private readonly object _ending = new();
+
+    private List<string> RunUndoNow(bool jobsStillRun)
+    {
         List<(string what, Action undo, bool afterJobs)> undo;
         lock (_undo)
         {
@@ -425,6 +434,11 @@ internal sealed class TargetRuntime
     /// to. A second call does what the first one could not, or what has come since.
     /// </summary>
     public EndOfSession Cleanup()
+    {
+        lock (_ending) return CleanupNow();
+    }
+
+    private EndOfSession CleanupNow()
     {
         var undone = RunUndo(jobsStillRun: true);
         var jobsRan = false;

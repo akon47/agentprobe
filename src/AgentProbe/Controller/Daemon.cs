@@ -299,16 +299,12 @@ internal sealed partial class Daemon
             conn.Label = _labels.GetValueOrDefault(key) ?? (string.IsNullOrEmpty(targetLabel) ? null : targetLabel);
 
             // Addressable name: label, else machine name; made unique against other PCs.
-            var name = UniqueName(conn.Label ?? conn.Machine, key, _names.GetValueOrDefault(key));
+            var name = UniqueName(conn.Label ?? conn.Machine, key, conn.Machine);
             conn.DisplayName = name;
-            if (_names.GetValueOrDefault(key) != name)
-            {
-                _names[key] = name;
-                SaveNames();
-            }
+            Remember(key, name, conn.Label ?? conn.Machine);
             if (conn.KeyNote != null)
             {
-                var before = _labels.GetValueOrDefault(machineId) ?? _targets.GetValueOrDefault(machineId)?.Name ?? conn.Machine;
+                var before = _labels.GetValueOrDefault(machineId) ?? _targets.GetValueOrDefault(machineId)?.Name ?? _names.GetValueOrDefault(machineId) ?? conn.Machine;
                 conn.KeyNote = (
                     $"[{name} ({conn.Machine}) reports the machine id of {before}, a PC known here, but has another key: a different PC (a cloned disk image), or the same one after its agentprobe key was deleted. It is NOT treated as {before}. If the person there confirms that it is the same PC: agentprobe -t {name} name {(before == name ? "<name>" : before)}]",
                     $"[{name}({conn.Machine})은(는) 이미 아는 PC인 {before}와(과) 같은 컴퓨터 ID를 알려 왔지만 키가 다릅니다. 다른 PC(복제한 디스크 이미지)이거나, 같은 PC에서 agentprobe 키가 지워진 경우입니다. {before}(으)로 취급하지 않습니다. 그 PC 앞의 사용자가 같은 PC라고 확인하면: agentprobe -t {name} name {(before == name ? "<이름>" : before)}]");
@@ -383,6 +379,7 @@ internal sealed partial class Daemon
     // name are LAB-PC01 and LAB-PC01-2: after an update of this PC's agentprobe they must not swap those names by
     // the order in which they happen to come back, or -t LAB-PC01-2 would reach the other PC.
     private Dictionary<string, string> _names = new();
+    private readonly Dictionary<string, string> _nameBases = new(); // what each was made from (LAB-PC01 of LAB-PC01-2): a PC that calls itself something else now gets a new one
 
     private static string NamesPath => Path.Combine(AppInfo.StateDir, "target-names.json");
 
@@ -390,8 +387,13 @@ internal sealed partial class Daemon
     {
         try
         {
-            if (File.Exists(NamesPath))
-                _names = JsonSerializer.Deserialize(File.ReadAllText(NamesPath), JsonCtx.Default.DictionaryStringString) ?? new();
+            if (!File.Exists(NamesPath)) return;
+            foreach (var (key, value) in JsonSerializer.Deserialize(File.ReadAllText(NamesPath), JsonCtx.Default.DictionaryStringString) ?? new())
+            {
+                var parts = value.Split('|'); // a name cannot hold one
+                _names[key] = parts[0];
+                _nameBases[key] = parts[^1];
+            }
         }
         catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException)
         {
@@ -400,11 +402,20 @@ internal sealed partial class Daemon
         }
     }
 
+    private void Remember(string key, string name, string madeFrom)
+    {
+        if (_names.GetValueOrDefault(key) == name && _nameBases.GetValueOrDefault(key) == madeFrom) return;
+        _names[key] = name;
+        _nameBases[key] = madeFrom;
+        SaveNames();
+    }
+
     private void SaveNames()
     {
         try
         {
-            File.WriteAllText(NamesPath, JsonSerializer.Serialize(_names, JsonCtx.Default.DictionaryStringString));
+            var both = _names.ToDictionary(n => n.Key, n => n.Value + "|" + _nameBases.GetValueOrDefault(n.Key, n.Value));
+            File.WriteAllText(NamesPath, JsonSerializer.Serialize(both, JsonCtx.Default.DictionaryStringString));
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -430,23 +441,25 @@ internal sealed partial class Daemon
     }
 
     /// <summary>
-    /// The name a PC gets: <paramref name="baseName"/>, or that with -2, -3... when another PC has it. Another PC's
-    /// machine name and address count too, as -t takes those: a PC cannot call itself what another one is reached by.
+    /// The name a PC gets: the one it had, while it calls itself the same, else <paramref name="baseName"/>, or that
+    /// with -2, -3... when another PC has it. A new name cannot be another PC's machine name either, as -t takes that:
+    /// a PC cannot call itself what another one is reached by. (A name it has already stays: another PC that shares
+    /// the machine name and was given a name of its own must not push this one off its name when it reconnects.)
     /// </summary>
-    /// <param name="had">The name it had the last time, which it keeps when that is still its own.</param>
-    private string UniqueName(string baseName, string key, string? had = null)
+    private string UniqueName(string baseName, string key, string machine)
     {
-        bool Taken(string name) =>
-            _targets.Values.Any(r => r.Key != key && (r.Name.Equals(name, StringComparison.OrdinalIgnoreCase)
-                                                    || (r.Online && r.Name != r.Machine && (r.Machine.Equals(name, StringComparison.OrdinalIgnoreCase) || r.Address == name))))
-            || NamedElsewhere(name, key);
+        bool Held(string name) => _targets.Values.Any(r => r.Key != key && r.Name.Equals(name, StringComparison.OrdinalIgnoreCase)) || NamedElsewhere(name, key);
 
-        if (had != null && !Taken(had) && (had.Equals(baseName, StringComparison.OrdinalIgnoreCase)
-                                           || (had.StartsWith(baseName + "-", StringComparison.OrdinalIgnoreCase) && int.TryParse(had[(baseName.Length + 1)..], out _)))) return had;
+        if (_names.GetValueOrDefault(key) is { } had && baseName.Equals(_nameBases.GetValueOrDefault(key), StringComparison.OrdinalIgnoreCase) && !Held(had)) return had;
         var unique = baseName;
-        for (var n = 2; Taken(unique); n++) unique = $"{baseName}-{n}";
+        for (var n = 2; Held(unique) || ReachedAs(unique, key, machine) != null; n++) unique = $"{baseName}-{n}";
         return unique;
     }
+
+    /// <summary>The connected PC that -t reaches by this machine name, unless the PC in question has that machine name itself.</summary>
+    private TargetRecord? ReachedAs(string name, string key, string machine) =>
+        name.Equals(machine, StringComparison.OrdinalIgnoreCase) ? null
+            : _targets.Values.FirstOrDefault(r => r.Key != key && r.Online && r.Machine.Equals(name, StringComparison.OrdinalIgnoreCase));
 
     /// <summary>Gives a PC a name. Returns what is wrong with the name, for a person (in Korean when <paramref name="ko"/>), or "".</summary>
     public string SetLabel(string key, string? label, bool ko = false)
@@ -469,6 +482,9 @@ internal sealed partial class Daemon
                 _targets.TryRemove(holder.Key, out _);
             }
 
+            if (label != null && ReachedAs(label, key, record.Machine) is { } reached)
+                return ko ? $"{label}은(는) 연결된 다른 PC({reached.Name})의 컴퓨터 이름입니다" : $"{label} is the machine name of another connected PC ({reached.Name})";
+
             if (label != null)
             {
                 foreach (var other in _labels.Where(l => l.Key != key && l.Value.Equals(label, StringComparison.OrdinalIgnoreCase)).Select(l => l.Key).ToList()) _labels.Remove(other);
@@ -480,9 +496,8 @@ internal sealed partial class Daemon
             File.WriteAllText(LabelsPath, JsonSerializer.Serialize(_labels, JsonCtx.Default.DictionaryStringString));
 
             // Without a name of its own it is called by its machine name again, which another PC may have by now.
-            record.Name = label ?? UniqueName(record.Machine, key);
-            _names[key] = record.Name;
-            SaveNames();
+            record.Name = label ?? UniqueName(record.Machine, key, record.Machine);
+            Remember(key, record.Name, label ?? record.Machine);
             if (record.Connection != null)
             {
                 record.Connection.Label = label;
@@ -581,6 +596,13 @@ internal sealed partial class Daemon
             {
                 match = online.Where(r => r.Name.Equals(part, StringComparison.OrdinalIgnoreCase)).ToList();
                 if (match.Count == 0 && !_targets.Values.Any(r => !r.Online && r.Name.Equals(part, StringComparison.OrdinalIgnoreCase))) match = online.Where(r => r.Machine.Equals(part, StringComparison.OrdinalIgnoreCase) || r.Address == part).ToList();
+                if (match.Count > 1)
+                {
+                    // One word means one PC. (all, a * and a comma list are how several are asked for.)
+                    var names = string.Join(", ", match.Select(r => r.Name));
+                    error = L($"'{part}' is the machine name or address of {match.Count} connected PCs; name one of them: {names}", $"'{part}'은(는) 연결된 PC {match.Count}대의 컴퓨터 이름 또는 주소입니다. 하나를 이름으로 고르세요: {names}");
+                    return [];
+                }
             }
 
             if (match.Count == 0)
@@ -802,7 +824,7 @@ internal sealed partial class Daemon
                 {
                     try
                     {
-                        var check = ArgParser.Parse(req.Args ?? [], "wait", "force");
+                        var check = ArgParser.Parse(req.Args ?? [], "wait");
                         _ = check.GetDuration("timeout");
                         _ = check.GetInt("delay", 5);
                     }
@@ -868,7 +890,7 @@ internal sealed partial class Daemon
 
         if (req.Tool == "reboot")
         {
-            var ra = ArgParser.Parse(req.Args ?? [], "wait", "force");
+            var ra = ArgParser.Parse(req.Args ?? [], "wait");
             if (req.Wait || ra.Flag("wait"))
             {
                 var timeout = (int)(ra.GetDuration("timeout")?.TotalSeconds ?? req.TimeoutSec);
@@ -1318,6 +1340,7 @@ internal sealed partial class Daemon
         var sink = new RunSink(Add, Add, _ => Task.CompletedTask, p => background ? Task.CompletedTask : Add("saved on this PC: " + p + "\n"));
         var req = new PipeMsg { Op = "run", Tool = tool, Args = args, Background = background, LocalPath = localPath };
         var code = await RunOneAsync(conn, req, sink, ct);
+        if (!background) code = await AfterRunAsync(conn, req, code, Add, Add, ct);
         return (code, sb.ToString());
     }
 

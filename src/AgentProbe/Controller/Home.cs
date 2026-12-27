@@ -409,7 +409,8 @@ internal static partial class Home
             blocks.Add(new Block(Lang.T("This PC", "이 PC"), 2));
             Item(Lang.T("Open the dashboard", "대시보드 열기"), () =>
             {
-                OpenBrowser(_c.Url);
+                if (Environment.TickCount64 - _browserOpened > 1000) OpenBrowser(_c.Url); // a double-click opens one page, not two
+                _browserOpened = Environment.TickCount64;
                 return Lang.T("opened in the browser", "브라우저에서 열었습니다");
             });
             Item(Lang.T("List the connected PCs", "연결된 PC 목록"), () => Command("list"));
@@ -563,12 +564,14 @@ internal static partial class Home
             _dirty = true;
         }
 
+        private long _browserOpened = -10_000;
+
         private void Render()
         {
             _dirty = false;
             var sb = new StringBuilder(4096);
             sb.Append("\u001b[?25l"); // no caret while painting
-            if (_width < 24 || _height < 7)
+            if (TooSmall)
             {
                 sb.Append("\u001b[0m\u001b[2J\u001b[1;1H").Append(Clip(Lang.T("Make this window larger.", "창을 더 크게 해 주세요."), Math.Max(1, _width - 1)));
                 _out.Write(sb);
@@ -722,8 +725,16 @@ internal static partial class Home
             }
         }
 
+        private bool TooSmall => _width < 24 || _height < 7;
+
         private void Mouse(int x, int y, uint buttons, uint what)
         {
+            if (TooSmall) // only "make this window larger" is on the screen: a click must not run an item nobody sees
+            {
+                (_pressed, _leftDown) = (-1, (buttons & 1) != 0);
+                return;
+            }
+
             var item = y >= 0 && y < ViewRows && _top + y < _rows.Count ? _rows[_top + y].Item : -1;
             if (what == 4) // wheel; the turn is in the high word
             {
@@ -926,6 +937,13 @@ internal static partial class Home
                 case "share" when !words.Any(w => w is "--dry-run" or "--help" or "-h" or "/?"):
                     // Sharing asks for approval and shows its activity log: it gets a console window of its own.
                     // (`share --dry-run` and `share --help` only print, so they run here like any other command.)
+                    if (Target.ShareHost.Refused([.. words.Skip(1)]) is { } refused)
+                    {
+                        Append(new Block(refused, 0, Sgr: "33")); // that window would close again before anybody could read it
+                        OfferBack();
+                        return;
+                    }
+
                     try
                     {
                         var share = new ProcessStartInfo(AppInfo.ExePath) { UseShellExecute = true };
@@ -989,7 +1007,7 @@ internal static partial class Home
             }
             catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException)
             {
-                _exitWhenDone = false;
+                (_exitWhenDone, _refreshPaused) = (false, false);
                 Append(new Block(Lang.T("could not start the command: ", "명령을 시작하지 못했습니다: ") + ex.Message, 0, Sgr: "33"));
                 OfferBack();
             }
@@ -1009,7 +1027,7 @@ internal static partial class Home
                 // it ended by itself in the meantime
             }
 
-            _exitWhenDone = false;
+            (_exitWhenDone, _refreshPaused) = (false, false);
         }
 
         // ---------------------------------------------------------------- connected PCs

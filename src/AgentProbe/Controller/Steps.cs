@@ -46,7 +46,8 @@ internal static partial class Steps
           number. --on runs the list on several PCs at the same time and compares them: one line for each PC with how
           it ended, how long it took and the step that failed, then what the failed ones said, and the `show` steps
           that answered differently. The exit code is 0 when all passed. --watch MyApp adds `watch`'s report of that program over all rounds: its memory and handles per
-          minute, and whether it leaks.
+          minute, and whether it leaks. --on takes 2 to 16 PCs, and no step may name a target itself. --keep-going
+          still stops when the PC is gone (exit 3, 75) or paused (5).
         """;
 
     // One at a time in a process: a run borrows the console's writers to collect what each step prints.

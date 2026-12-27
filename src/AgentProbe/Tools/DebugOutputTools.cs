@@ -177,6 +177,7 @@ internal static class DebugOutputTools
         if (sub is not ("" or "start" or "stop")) return Task.FromResult(ctx.Fail($"dbg: unknown subcommand '{sub}'. Use start, stop, or nothing for the new lines. Nothing was read."));
 
         // The options first: a call that is refused must not have taken the new lines, which the next call would no longer get.
+        if (a.Has("pid") && a.Get("pid") == null) throw new UsageException("--pid needs a process id after it. Nothing was read.");
         int? onlyPid = a.Has("pid") ? a.GetInt("pid", 0) : null;
         int? tail = a.Has("tail") ? a.GetInt("tail", 50) : null;
         System.Text.RegularExpressions.Regex? re = null;

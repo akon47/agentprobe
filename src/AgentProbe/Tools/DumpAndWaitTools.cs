@@ -168,6 +168,7 @@ internal static class WaitTool
         new("expect", "Run", "Check that something is the case now (or within a few seconds): one line, exit 0 or 1",
             """
             expect [--timeout 5s] <condition> [more conditions: all must hold]
+              --exit <name> holds when no such process runs now; --restart goes with `wait` only.
               An assertion with the conditions of `wait` (see `help wait`): --ui <name> [--has <regex>],
               --no-ui <name>, --window <title>, --no-window <title>, --start <name>, --exit <name>, --port <n>,
               --http <url> [--status <code>] [--says <regex>],

@@ -46,7 +46,7 @@ internal static partial class InspectTools
         }
         else
         {
-            how = NativeSamples(process, p.Pid, length, onlyTid, profile, wow, ctx.Ct);
+            if (NativeSamples(process, p.Pid, length, onlyTid, profile, wow, ctx.Ct, out how) is { } problem) return ctx.Fail($"stacks --sample: {problem}");
         }
 
         Win32.GetProcessTimes(process, out _, out _, out var k1, out var u1);
@@ -130,8 +130,9 @@ internal static partial class InspectTools
     }
 
     /// <summary>Looks at the threads that have used the processor since the look before, weighted by how much (their cycle count).</summary>
-    private static unsafe string NativeSamples(nint process, int pid, TimeSpan length, int onlyTid, Profile profile, bool wow, CancellationToken ct)
+    private static unsafe string? NativeSamples(nint process, int pid, TimeSpan length, int onlyTid, Profile profile, bool wow, CancellationToken ct, out string how)
     {
+        how = "";
         var modules = ProcessDetails.Modules(process).OrderBy(m => (long)m.baseAddr).ToList();
         var handles = new Dictionary<int, (nint handle, ulong cycles)>();
         var looks = 0;
@@ -139,7 +140,7 @@ internal static partial class InspectTools
         var hasPdb = false;
         lock (DbgHelpLock)
         {
-            if (!OpenSymbols(process, modules, wow)) return "Its module list could not be read.";
+            if (!OpenSymbols(process, modules, wow)) return "its module list could not be read (it may be just starting or ending). No thread was looked at.";
             try
             {
                 var dbghelp = NativeLibrary.Load("dbghelp.dll");
@@ -184,9 +185,10 @@ internal static partial class InspectTools
         }
 
         ct.ThrowIfCancellationRequested();
-        return $"{looks:N0} looks at its native stacks (a thread is stopped for an instant only when it has run since the look before, and counts by the processor cycles it used). " +
+        how = $"{looks:N0} looks at its native stacks (a thread is stopped for an instant only when it has run since the look before, and counts by the processor cycles it used). " +
                (waiting > 0 ? $"{waiting / (waiting + profile.Total) * 100:0}% of the cycles were used by threads that were waiting again when looked at: where those went is NOT known, and they are left out below. " : "") +
                (hasPdb ? "Names from PDBs where one was found." : "No PDBs found: names come from export tables, internal functions are module+offset (grouped by 256 bytes).");
+        return null;
     }
 
     /// <summary>A system call in which a thread waits (for time, an object, a message, an I/O, work from the thread pool).</summary>

@@ -134,7 +134,16 @@ internal static partial class InspectTools
                     // Wait chains first, while the threads run: a paused thread shows its pause, not what it waits for.
                     var before = ProcessSnapshot.Take(true);
                     var names = before.GroupBy(x => x.Pid).ToDictionary(g => g.Key, g => g.First().Name);
-                    var running = before.FirstOrDefault(x => x.Pid == p.Pid && x.CreateTime == p.CreateTime)?.ThreadList ?? [];
+
+                    // The wait for the lock can have been minutes: the threads and modules are those of now, not of then.
+                    if (before.FirstOrDefault(x => x.Pid == p.Pid && x.CreateTime == p.CreateTime) is not { } current)
+                        return Task.FromResult(ctx.Fail($"stacks: {p.Name} ({p.Pid}) has exited before it could be looked at."));
+                    p = current;
+                    var running = p.ThreadList ?? [];
+                    threads = running.Where(t => onlyTid == 0 || t.Tid == onlyTid).ToList();
+                    if (threads.Count == 0) return Task.FromResult(ctx.Fail($"stacks: thread {onlyTid} of {p.Name} has ended before it could be looked at."));
+                    loaderPaths.Clear();
+                    modules = ProcessDetails.Modules(process, loaderPaths).OrderBy(m => (long)m.baseAddr).ToList();
                     waits = WaitChains.Read(running.Where(t => t.State == 5).Select(t => t.Tid), p.Pid, pid => names.GetValueOrDefault(pid, "?"));
 
                     // Each chain is true for the moment it was read at, and they are read one after the other. One
