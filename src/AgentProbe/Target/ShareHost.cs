@@ -1027,6 +1027,7 @@ internal sealed partial class ShareHost
     private void End(bool removeExe, bool askedToEnd = false, bool windowsIsEnding = false)
     {
         if (Interlocked.Exchange(ref _ended, 1) != 0) return;
+        Tools.InspectTools.ResumeAllPaused(ending: true); // a program that is being read just now must not stay suspended
         TargetScreen.Stop();
         Badge.Hide();
         KeepAwake(false);

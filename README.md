@@ -314,7 +314,7 @@ inside your organisation, sign it.
 ## 32-bit and 64-bit
 
 `agentprobe.exe` is a 64-bit program and needs 64-bit Windows 10 or 11. It inspects 32-bit and 64-bit processes alike, except that
-the .NET heap and .NET method names of a 32-bit process can only be read by a 32-bit tool.
+the .NET heap and .NET method names of a 32-bit process can only be read by a 32-bit tool. The same goes for the stack in a 32-bit program's crash dump.
 For 32-bit apps: `deps` searches `SysWOW64` and reports x86/x64 mismatches, `exec --shell ps32` and `reg --view 32`
 show what a 32-bit process sees, and `dump` notes the extra step WinDbg needs for a 32-bit process dumped by a 64-bit tool.
 

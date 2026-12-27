@@ -578,7 +578,8 @@ nothing about the app; the first time takes a while). Where the internet is not 
 into the dump; native frames are named from the files on that PC (exports, so internal functions are module+offset);
 the .NET exception, its inner exceptions and stack come from the runtime's own data in the dump. A small dump has
 no heap: then the answer says that the exception object could not be read, and `crashdumps on --full` gets a full
-one for the next crash. `trace --exceptions` lists exceptions as they are THROWN: most apps throw and catch some as
+one for the next crash. Dumps of 32-bit or ARM64 programs give only the exception and its place: their stack and .NET
+side are not read, and the answer says so. `trace --exceptions` lists exceptions as they are THROWN: most apps throw and catch some as
 a matter of routine, so a line there is not a bug by itself; look for the one that belongs to what you just did.
 With `--stacks` the report gives the top frames of the first throw of each: the stack is recorded by Windows and by
 the .NET runtime when the exception is thrown, and named when you ask for the report, by reading the live process

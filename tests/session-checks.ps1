@@ -230,7 +230,8 @@ while ($true) {
         # The same command means the same as in a shell. (Each is a call of its own: they are answered side by side.)
         $a = Mcp @((McpCall 1 "exec 'Write-Output quoted-ok'"), (McpCall 2 'ps --top 1 -t local'), (McpCall 3 'ps --bogus'), (McpCall 4 'exec -'), (McpCall 5 'help stop'), (McpCall 6 'name bad/name'))
         $t = @{}; foreach ($x in $a) { $t[[int]$x.id] = "$($x.result.content[0].text)" }
-        Check 'mcp: a quoted exec command, -t after the command, an unknown option, exec - and help of a session command are read as on the command line' ($t[1] -match '^quoted-ok' -and $t[2] -match 'processes' -and $t[3] -match "unknown option '--bogus'" -and $t[4] -match 'not there for a command that comes through MCP' -and $t[5] -match '^stop \[--if-idle\]' -and $t[6] -match 'cannot contain') "$($t | ConvertTo-Json -Compress)"
+        $told = ($t.Keys | Sort-Object | ForEach-Object { "$($_): $($t[$_])" }) -join "`n"
+        Check 'mcp: a quoted exec command, -t after the command, an unknown option, exec - and help of a session command are read as on the command line' ($t[1] -match '^quoted-ok' -and $t[2] -match 'processes' -and $t[3] -match "unknown option '--bogus'" -and $t[4] -match 'not there for a command that comes through MCP' -and $t[5] -match '^stop \[--if-idle\]' -and $t[6] -match 'cannot contain') $told
         $a = Mcp @('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"1999-01-01","capabilities":{},"clientInfo":{"name":"verify","version":"1"}}}')
         Check 'mcp: an unknown protocol version is answered with one it speaks' ($a[0].result.protocolVersion -match '^20\d\d-\d\d-\d\d$') "$($a[0].result.protocolVersion)"
 
@@ -355,7 +356,7 @@ while ($true) {
 }
 finally {
     [void](AP stop)
-    foreach ($p in $moreShare, $other, $third) { if ($p -and -not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } }
+    foreach ($p in $moreShare, $other, $third) { if ($p -is [System.Diagnostics.Process] -and -not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } }
     $env:AGENTPROBE_INSTANCE = $moreInstance; $env:AGENTPROBE_PORT = $morePort; $env:TEMP = $moreTemp; $env:TMP = $moreTmp
     if ($kk -and (Test-Path $kk)) { Remove-Item $kk -Recurse -Force }
     Start-Sleep -Milliseconds 500

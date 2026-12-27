@@ -1190,6 +1190,10 @@ while (-not (Test-Path '__WORK__\tone-go.txt')) { Start-Sleep -Milliseconds 20 }
     Check 'an unknown command names the ones close to it' ($r.Code -eq 2 -and $r.Out -match "Unknown command 'pss'\. Close to it: ps") "$($r.Code) $($r.Out)"
     $r = AP compare all local
     Check 'compare: several PCs on one side are refused, not laid over each other' ($r.Code -eq 2 -and $r.Out -match 'each side is one PC') "$($r.Code) $($r.Out)"
+    foreach ($c in @(@('compare', 'local', '--grep', '('), @('-t', 'local', 'reg', 'HKCU\Environment', '--grep', '('))) {
+        $r = AP @c
+        Check "$($c -join ' '): a pattern that cannot be read is refused, not answered with nothing" ($r.Code -eq 2 -and $r.Out -match 'bad --grep pattern') "$($r.Code) $($r.Out)"
+    }
     $r = AP -t local expect "--looks-like=$work\no-baseline.png"
     Check 'expect --looks-like=FILE is compared like --looks-like FILE (it passed without looking)' ($r.Code -eq 2 -and $r.Out -match 'does not exist on this PC') "$($r.Code) $($r.Out)"
 
@@ -3227,8 +3231,9 @@ public static class ApHang {
 '@.Replace('__WORK__', $work) | Set-Content $hangScript -Encoding UTF8
                 $hang = Start-Process powershell -ArgumentList '-NoProfile', '-STA', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-File', "`"$hangScript`"" -PassThru
                 $script:extra += $hang
-                $hangWindow = ''; 1..120 | ForEach-Object { if ($hangWindow -notmatch 'ApVerify Hang') { Start-Sleep -Milliseconds 500; $hangWindow = (AP -t verify windows 'ApVerify Hang').Out } }
-                $hangHandle = [regex]::Match($hangWindow, '(?m)^0x([0-9A-F]+)\s').Groups[1].Value
+                $hangRow = "(?m)^0x([0-9A-F]+)\s+$($hang.Id)\s.*ApVerify Hang" # its own window: another program's may be listed with it
+                $hangWindow = ''; 1..120 | ForEach-Object { if ($hangWindow -notmatch $hangRow) { Start-Sleep -Milliseconds 500; $hangWindow = (AP -t verify windows 'ApVerify Hang').Out } }
+                $hangHandle = [regex]::Match($hangWindow, $hangRow).Groups[1].Value
                 $r = AP -t verify ps $helper.Id
                 Check 'a window that responds is not called hung' ($hangHandle -and $r.Out -notmatch 'ApVerify Hang') "$hangWindow`n$($r.Out)"
                 if ($hangHandle) {
