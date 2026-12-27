@@ -33,6 +33,9 @@ internal sealed class Device
 
     public string DriverInf { get; set; } = "";
 
+    /// <summary>"{class guid}\0000": the registry entry of its driver, below Control\Class.</summary>
+    public string DriverKey { get; set; } = "";
+
     public string Location { get; set; } = "";
 
     public string[] LocationPaths { get; set; } = [];
@@ -104,7 +107,7 @@ internal static unsafe partial class DeviceTools
                        with the board's own name for it, such as PC00.PEG1) with what is
                        connected below it and each link now and the most the device can do.
               A link below what the device can do is explained where it can be: a root port that shares its
-              lanes with another one in use, or a card that lowers its speed while idle. Windows does not
+              lanes with another one in use (when the widths add up to that), or a card that lowers its speed while idle. Windows does not
               report what a root port itself can give, so a narrower link with nothing sharing the lanes is
               said to be either a slot wired for less (the board's manual) or a link that trained narrower.
             """, DevicesAsync) { Quiet = true, LoudVerbs = ["on", "off"], Flags = DevicesFlags },
@@ -196,6 +199,7 @@ internal static unsafe partial class DeviceTools
             d.DriverVersion = Text(node, DriverKeys, 3);
             d.DriverDate = Time(node, DriverKeys, 2);
             d.DriverInf = Text(node, DriverKeys, 5);
+            d.DriverKey = Text(node, General, 11);
             d.DriverProvider = Text(node, DriverKeys, 9);
             d.Installed = Time(node, Dates, 100);
             d.FirstInstalled = Time(node, Dates, 101);
@@ -310,9 +314,15 @@ internal static unsafe partial class DeviceTools
         {
             var port = all.FirstOrDefault(x => x.Id.Equals(d.Parent, StringComparison.OrdinalIgnoreCase));
             var sharing = port is { PciType: 8 } ? Siblings(port, all).Where(s => Below(s, all).Count > 0).ToList() : [];
-            reasons.Add(sharing.Count > 0
-                ? $"its root port {PciPath(port!)} shares its controller's lanes with {string.Join(", ", sharing.Select(s => $"{PciPath(s)} ({Format.Clip(Below(s, all)[0].Name, 40)} below it)"))}: a controller usually splits its lanes (x16 into x8/x8) when both are in use, so this is most likely normal"
-                : $"Windows does not say what the slot gives{(port is { PciType: 8 } ? "; no other root port shares its lanes" : "")}: a slot wired or shared for x{d.LinkWidth} (the board's manual says), or a link that trained narrower (reseat the card, check a riser)");
+            var others = string.Join(", ", sharing.Select(s => $"{PciPath(s)} ({Format.Clip(Below(s, all)[0].Name, 40)} below it, x{Width(s)?.ToString(CultureInfo.InvariantCulture) ?? "?"})"));
+            var unexplained = $"a slot wired or shared for x{d.LinkWidth} (the board's manual says), or a link that trained narrower (reseat the card, check a riser)";
+            reasons.Add(sharing.Count > 0 && d.LinkWidth == LeftBy(d.MaxLinkWidth, sharing.Select(Width))
+                ? $"its root port {PciPath(port!)} shares its controller's lanes with {others}: split between them, x{d.LinkWidth} is what is left of the x{d.MaxLinkWidth} for this device, so this is most likely normal"
+                : sharing.Count > 0
+                    ? $"its root port {PciPath(port!)} is on the same controller as {others}, but sharing lanes with that does not account for x{d.LinkWidth}: {unexplained}"
+                    : $"Windows does not say what the slot gives{(port is { PciType: 8 } ? "; no other root port shares its lanes" : "")}: {unexplained}");
+
+            uint? Width(Device s) => Below(s, all).Max(x => x.LinkWidth);
         }
 
         if (slower)
@@ -320,6 +330,22 @@ internal static unsafe partial class DeviceTools
                 ? $"a graphics card lowers its link speed while idle and raises it under load: {Gen(d.LinkSpeed)} at rest is normal"
                 : $"the slot or the chipset may give no more than {Gen(d.LinkSpeed)}, or the link trained slower: what the port gives is not reported");
         return text + "; " + string.Join("; ", reasons);
+    }
+
+    /// <summary>
+    /// The widest link a device can have when <paramref name="full"/> lanes are split with others that use so many:
+    /// x16 beside an x8 or an x4 leaves x8 (links are x1, x2, x4, x8, x16). Null when it does not add up or a width is not known.
+    /// </summary>
+    private static uint? LeftBy(uint? full, IEnumerable<uint?> others)
+    {
+        uint used = 0;
+        foreach (var width in others)
+        {
+            if (width is not > 0) return null;
+            used += width.Value;
+        }
+
+        return full is { } lanes && lanes > used ? System.Numerics.BitOperations.RoundUpToPowerOf2(lanes - used + 1) / 2 : null;
     }
 
     /// <summary>"PCI(0100)": a PCI device's place on its bus, from its location path (bus device and function).</summary>
@@ -391,6 +417,12 @@ internal static unsafe partial class DeviceTools
 
     private static string Day(DateTime? t) => t is { } v ? v.ToLocalTime().ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) : "?";
 
+    /// <summary>
+    /// A driver's date. The INF gives a day, not a moment; Windows keeps it as midnight UTC, so it is never moved to
+    /// local time (west of UTC that was the day before).
+    /// </summary>
+    private static string DriverDay(DateTime? t) => t is { } v ? v.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) : "?";
+
     private static string DriverText(Device d)
     {
         if (d.DriverVersion.Length == 0 && d.Service.Length == 0) return "no driver";
@@ -398,7 +430,7 @@ internal static unsafe partial class DeviceTools
         if (d.Service.Length > 0) parts.Add(d.Service);
         if (d.DriverProvider.Length > 0) parts.Add(d.DriverProvider);
         if (d.DriverVersion.Length > 0) parts.Add(d.DriverVersion);
-        if (d.DriverDate != null) parts.Add(Day(d.DriverDate));
+        if (d.DriverDate != null) parts.Add(DriverDay(d.DriverDate));
         return "driver " + string.Join(" ", parts);
     }
 
@@ -409,14 +441,19 @@ internal static unsafe partial class DeviceTools
         var a = ArgParser.Parse(args, DevicesFlags);
         if (a.Positionals.Count > 0)
         {
+            EventTools.Refuse(a, "that is for the list; `devices on` and `devices off` take a name or an instance id, and off takes --for.", "grep", "class", "long", "all", "history", "pcie", "max");
             var word = a.Positionals[0].ToLowerInvariant();
             return Task.FromResult(word is "on" or "off"
                 ? Switch(ctx, word == "on", string.Join(' ', a.Positionals.Skip(1)), a.GetDuration("for"))
                 : ctx.Fail($"devices: unknown subcommand '{a.Positionals[0]}'. To look for devices: --grep {a.Positionals[0]}."));
         }
 
+        EventTools.Refuse(a, "that belongs to `devices off`.", "for");
+        var max = EventTools.AtLeastOne(a, "max", a.Flag("long") ? 10 : 60);
+        var re = EventTools.Pattern(a);
         if (a.Flag("pcie"))
         {
+            EventTools.Refuse(a, "`devices --pcie` is always the whole tree; without --pcie, `devices --grep NAME --long` has the link of one device.", "grep", "class", "long", "all", "history", "max");
             var present = Devices(false, out var listError);
             if (listError != null) return Task.FromResult(ctx.Fail("devices: " + listError));
             PcieTree(ctx.Out, present);
@@ -429,19 +466,6 @@ internal static unsafe partial class DeviceTools
         var known = Devices(history, out var error);
         if (error != null) return Task.FromResult(ctx.Fail("devices: " + error));
         var devices = known.Where(d => d.Present).ToList();
-        Regex? re = null;
-        if (a.Get("grep") is { } grep)
-        {
-            try
-            {
-                re = new Regex(grep, RegexOptions.IgnoreCase);
-            }
-            catch (ArgumentException ex)
-            {
-                return Task.FromResult(ctx.Fail("devices: bad --grep pattern: " + ex.Message));
-            }
-        }
-
         var cls = a.Get("class");
         var picked = known.Where(d => cls == null || d.Class.Equals(cls, StringComparison.OrdinalIgnoreCase))
             .Where(d => re == null || re.IsMatch(d.Name) || re.IsMatch(d.Id) || re.IsMatch(d.Class) || re.IsMatch(d.Service) || re.IsMatch(d.DriverProvider) || d.HardwareIds.Any(h => re.IsMatch(h)))
@@ -460,7 +484,6 @@ internal static unsafe partial class DeviceTools
             return Task.FromResult(0);
         }
 
-        var max = a.GetInt("max", a.Flag("long") ? 10 : 60);
         foreach (var d in picked.OrderBy(d => d.HasProblem ? 0 : d.Present ? 1 : 2).ThenByDescending(d => d.Present ? DateTime.MinValue : d.LastRemoval ?? d.LastArrival ?? DateTime.MinValue).ThenBy(d => d.Class, StringComparer.OrdinalIgnoreCase).ThenBy(d => d.Name, StringComparer.OrdinalIgnoreCase).Take(max))
         {
             if (a.Flag("long"))
@@ -487,7 +510,7 @@ internal static unsafe partial class DeviceTools
         if (d.Parent.Length > 0) o.WriteLine($"  parent    {d.Parent}");
         if (d.Present && Link(d, present) is { } link) o.WriteLine($"  link      {link}");
         o.WriteLine($"  driver    {(d.Service.Length > 0 ? $"service {d.Service}, " : "")}{(d.DriverProvider.Length > 0 ? d.DriverProvider + " " : "")}{(d.DriverVersion.Length > 0 ? d.DriverVersion : "no driver installed")}" +
-                    (d.DriverDate != null ? $" dated {Day(d.DriverDate)}" : "") + (d.DriverInf.Length > 0 ? $", {d.DriverInf}" : "") + (d.Manufacturer.Length > 0 ? $"; made by {d.Manufacturer}" : ""));
+                    (d.DriverDate != null ? $" dated {DriverDay(d.DriverDate)}" : "") + (d.DriverInf.Length > 0 ? $", {d.DriverInf}" : "") + (d.Manufacturer.Length > 0 ? $"; made by {d.Manufacturer}" : ""));
         o.WriteLine($"  dates     installed {Day(d.Installed)}, first installed {Day(d.FirstInstalled)}, last arrived {(d.LastArrival is { } la ? Format.Time(la) : "?")}, last removed {(d.LastRemoval is { } lr ? Format.Time(lr) : "never recorded")}");
 
         // Its own events: configured, started, removed, problems while starting.
@@ -509,19 +532,7 @@ internal static unsafe partial class DeviceTools
     private static Task<int> DriversAsync(ToolContext ctx, string[] args)
     {
         var a = ArgParser.Parse(args, "all", "third-party");
-        Regex? re = null;
-        if (a.Get("grep") is { } grep)
-        {
-            try
-            {
-                re = new Regex(grep, RegexOptions.IgnoreCase);
-            }
-            catch (ArgumentException ex)
-            {
-                return Task.FromResult(ctx.Fail("drivers: bad --grep pattern: " + ex.Message));
-            }
-        }
-
+        var re = EventTools.Pattern(a);
         var running = SystemTools.Services(0x0B, 1); // SERVICE_DRIVER, SERVICE_ACTIVE
         if (running.Count == 0) return Task.FromResult(ctx.Fail("drivers: the service manager listed no running driver (it could not be asked)."));
         var devices = Present(out _);
@@ -543,7 +554,7 @@ internal static unsafe partial class DeviceTools
                 modified = File.GetLastWriteTime(path).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
             }
 
-            var inf = byService.TryGetValue(name, out var used) && used.FirstOrDefault(d => d.DriverDate != null) is { } dev ? Day(dev.DriverDate) + (used.Count > 1 ? $" ({used.Count} devices)" : "") : "";
+            var inf = byService.TryGetValue(name, out var used) && used.FirstOrDefault(d => d.DriverDate != null) is { } dev ? DriverDay(dev.DriverDate) + (used.Count > 1 ? $" ({used.Count} devices)" : "") : "";
             var microsoft = company.Contains("Microsoft", StringComparison.OrdinalIgnoreCase);
             var row = (name, version.Length > 0 ? version : "-", modified, company.Length > 0 ? company : "(no version info)", inf.Length > 0 ? inf : "-", path != null && File.Exists(path) ? path : $"{path ?? "?"} (file not found)", microsoft);
             if (re != null && !re.IsMatch(name) && !re.IsMatch(display) && !re.IsMatch(company) && !re.IsMatch(path ?? "")) continue;

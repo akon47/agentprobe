@@ -41,11 +41,12 @@ internal static class TraceTools
         new("crashdumps", "Capture", "Make Windows save a dump automatically whenever an app crashes",
             """
             crashdumps on [app.exe] [--full] [--folder DIR]     enable (for one app, or all apps)
-            crashdumps off                                       undo
+            crashdumps off [app.exe]                             undo what this session set (for that app only)
             crashdumps                                           status + dumps collected so far
+              Windows knows an app here by its file name alone: of a path only the name is used.
               Uses Windows Error Reporting "LocalDumps". Turn it on, reproduce the crash, then `pull` the .dmp.
               This is how to catch a crash that happens at startup or too fast for `dump`.
-            crashdumps --no-autoreboot
+            crashdumps --no-autoreboot                           (also together with `crashdumps on ...`)
               For the PC as a whole: after a blue screen the PC stays on it instead of restarting (CrashControl
               AutoReboot=0), so the person there can read the stop code. A reset that then leaves no blue screen
               behind was not a bugcheck. Windows may read this only when it starts. If the PC resets before the
@@ -66,19 +67,61 @@ internal static class TraceTools
 
     // ------------------------------------------------------------------ crashdumps
 
-    private static readonly List<Action> Reverts = [];
-
-    private static int RevertAll()
+    /// <summary>One thing this session set, with an undo of its own: each app's dumps, all apps' dumps, AutoReboot.</summary>
+    private sealed class Setting
     {
-        List<Action> todo;
-        lock (Reverts)
+        /// <summary>The program's file name, "" for all apps, null for AutoReboot.</summary>
+        public string? App;
+        public string What = "";
+        public Action Undo = () => { };
+
+        /// <summary>The values under the key before the first change (absent ones are not in it), and as this session last set them.</summary>
+        public Dictionary<string, (object value, RegistryValueKind kind)> Before = [];
+        public Dictionary<string, object> Set = [];
+        public bool KeyCreated;
+    }
+
+    private static readonly List<Setting> Settings = []; // also the lock for everything below
+    private static bool _rootCreated; // the LocalDumps key itself is this session's: it goes with the last setting in it
+
+    /// <summary>
+    /// Takes one setting back: a value that is still as this session set it gets what it was before; one that somebody
+    /// has changed since is theirs and stays. Throws when Windows does not allow it; the setting then stays on the list.
+    /// </summary>
+    private static void RevertDumps(Setting s, Target.TargetRuntime runtime)
+    {
+        lock (Settings)
         {
-            todo = [.. Reverts];
-            Reverts.Clear();
+            if (!Settings.Contains(s)) return;
+            using var hklm = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
+            var path = DumpsKeyOf(s.App!);
+            using (var key = hklm.OpenSubKey(path, writable: true))
+            {
+                foreach (var (name, set) in key != null ? s.Set : [])
+                {
+                    if (!set.Equals(key!.GetValue(name, null, RegistryValueOptions.DoNotExpandEnvironmentNames))) continue;
+                    if (s.Before.TryGetValue(name, out var old)) key.SetValue(name, old.value, old.kind);
+                    else key.DeleteValue(name, false);
+                }
+            }
+
+            if (s.KeyCreated && s.App!.Length > 0) DeleteIfEmpty(hklm, path);
+            if (_rootCreated && DeleteIfEmpty(hklm, LocalDumpsKey)) _rootCreated = false;
+            Settings.Remove(s);
         }
 
-        for (var i = todo.Count - 1; i >= 0; i--) todo[i]();
-        return todo.Count;
+        runtime.RemoveUndo(s.Undo);
+    }
+
+    private static string DumpsKeyOf(string app) => app.Length > 0 ? $@"{LocalDumpsKey}\{app}" : LocalDumpsKey;
+
+    /// <summary>Deletes a key that holds nothing any more; false when something is (still) in it.</summary>
+    private static bool DeleteIfEmpty(RegistryKey hklm, string path)
+    {
+        using (var key = hklm.OpenSubKey(path))
+            if (key != null && (key.SubKeyCount > 0 || key.ValueCount > 0)) return false;
+        hklm.DeleteSubKey(path, false);
+        return true;
     }
 
     private static string[] CrashDumpsFlags => ["full", "no-autoreboot"];
@@ -86,7 +129,22 @@ internal static class TraceTools
     private static Task<int> CrashDumpsAsync(ToolContext ctx, string[] args)
     {
         var a = ArgParser.Parse(args, CrashDumpsFlags);
-        var sub = a.Positionals.Count > 0 ? a.Positionals[0].ToLowerInvariant() : a.Flag("no-autoreboot") ? "no-autoreboot" : "status";
+        var verb = a.Positionals.Count > 0 ? a.Positionals[0].ToLowerInvariant() : null;
+        var sub = verb ?? (a.Flag("no-autoreboot") ? "no-autoreboot" : "status");
+        if (verb is not (null or "on" or "off" or "status")) return Task.FromResult(ctx.Fail("crashdumps: use on, off, --no-autoreboot, or nothing for status."));
+        if (sub != "on") EventTools.Refuse(a, "that belongs to `crashdumps on [app.exe]`.", "full", "folder");
+        if (sub is "off" or "status") EventTools.Refuse(a, "that goes alone or with `crashdumps on`; `crashdumps off` puts it back.", "no-autoreboot");
+        if (a.Positionals.Count > (sub is "on" or "off" ? 2 : 1)) return Task.FromResult(ctx.Fail($"crashdumps {sub}: one app at a time (a name with spaces in quotes); '{a.Positionals[^1]}' is one too many. Nothing was changed."));
+
+        // Windows looks an app up by its file name: under a whole path it would never find the setting.
+        var app = "";
+        if (a.Positionals.Count > 1)
+        {
+            app = Path.GetFileName(a.Positionals[1].Trim().Trim('"'));
+            if (app.Length == 0) return Task.FromResult(ctx.Fail($"crashdumps {sub}: '{a.Positionals[1]}' names no program file. Nothing was changed."));
+            if (!app.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) app += ".exe";
+        }
+
         using var hklm = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
 
         if (sub == "status")
@@ -103,15 +161,18 @@ internal static class TraceTools
             {
                 var apps = key.GetSubKeyNames();
                 var global = key.GetValue("DumpType") != null;
-                var mine = Reverts.Count > 0 ? $" ({Reverts.Count} setting(s) made by this session)" : "";
+                string mine;
+                lock (Settings) mine = Settings.Count(s => s.App != null) is var made and > 0 ? $" ({made} setting(s) made by this session)" : "";
                 ctx.Out.WriteLine($"automatic crash dumps: {(global ? "on for all apps" : apps.Length > 0 ? $"on for {apps.Length} app(s): {Format.Clip(string.Join(", ", apps), 160)}" : "key present, no settings")}{mine}");
             }
 
             var folder = Environment.ExpandEnvironmentVariables(@"%LOCALAPPDATA%\CrashDumps");
             if (Directory.Exists(folder))
             {
-                foreach (var f in new DirectoryInfo(folder).GetFiles("*.dmp").OrderByDescending(f => f.LastWriteTimeUtc).Take(10))
+                var dumps = new DirectoryInfo(folder).GetFiles("*.dmp").OrderByDescending(f => f.LastWriteTimeUtc).ToList();
+                foreach (var f in dumps.Take(10))
                     ctx.Out.WriteLine($"  {Format.Time(f.LastWriteTimeUtc)}  {Format.Bytes(f.Length)}  {f.FullName}");
+                if (dumps.Count > 10) ctx.Out.WriteLine($"  … {dumps.Count - 10} older dumps in {folder}");
             }
 
             return Task.FromResult(0);
@@ -122,87 +183,77 @@ internal static class TraceTools
         if (sub == "off")
         {
             // Only what THIS session set is reverted: other software (GPU drivers, streaming tools...) keeps its own entries here.
-            var count = RevertAll();
-            if (count == 0)
+            List<Setting> todo;
+            lock (Settings) todo = Settings.Where(s => app.Length == 0 || app.Equals(s.App, StringComparison.OrdinalIgnoreCase)).Reverse().ToList();
+            if (todo.Count == 0)
             {
-                ctx.Out.WriteLine("this session did not turn anything on; existing crash dump settings (from other software) were left untouched");
+                ctx.Out.WriteLine($"this session did not turn anything on{(app.Length > 0 ? $" for {app}" : "")}; existing crash dump settings (from other software) were left untouched");
                 return Task.FromResult(0);
             }
 
-            ctx.Runtime.Audit.Write("automatic crash dumps: settings made by this session reverted");
-            ctx.Out.WriteLine($"reverted {count} setting(s) made by this session");
-            return Task.FromResult(0);
+            var failed = 0;
+            foreach (var s in todo)
+            {
+                try
+                {
+                    s.Undo();
+                    ctx.Runtime.Audit.Write("reverted: " + s.What);
+                    ctx.Out.WriteLine("reverted: " + s.What);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException or InvalidOperationException)
+                {
+                    failed++;
+                    ctx.Runtime.Audit.Write($"could not revert {s.What}: {ex.Message}");
+                    ctx.Err.WriteLine($"NOT reverted: {s.What}: {ex.Message} (tried again when the session ends)");
+                }
+            }
+
+            return Task.FromResult(failed > 0 ? 1 : 0);
         }
 
         if (sub == "no-autoreboot") return Task.FromResult(NoAutoReboot(ctx, hklm));
-        if (sub != "on") return Task.FromResult(ctx.Fail("crashdumps: use on, off, --no-autoreboot, or nothing for status."));
 
-        var app = a.Positionals.Count > 1 ? a.Positionals[1] : null;
-        if (app != null && !app.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) app += ".exe";
         var dumpFolder = a.Get("folder") ?? @"%LOCALAPPDATA%\CrashDumps";
-        var keyPath = app != null ? $@"{LocalDumpsKey}\{app}" : LocalDumpsKey;
-
-        // Remember exactly what was there, so the undo restores it value by value.
-        var keyExisted = false;
-        var previous = new Dictionary<string, (object value, RegistryValueKind kind)>();
-        using (var before = hklm.OpenSubKey(keyPath))
+        var forWhat = app.Length > 0 ? app : "all apps";
+        bool rootMade;
+        lock (Settings)
         {
-            if (before != null)
+            // The same app a second time: what was there before the first time is what the undo restores.
+            var setting = Settings.FirstOrDefault(s => app.Equals(s.App, StringComparison.OrdinalIgnoreCase));
+            using (var root = hklm.OpenSubKey(LocalDumpsKey)) _rootCreated |= root == null;
+            rootMade = _rootCreated;
+            if (setting == null)
             {
-                keyExisted = true;
+                setting = new Setting { App = app, What = $"automatic crash dumps ({forWhat})" };
+                using var before = hklm.OpenSubKey(DumpsKeyOf(app));
+                setting.KeyCreated = before == null;
                 foreach (var name in new[] { "DumpFolder", "DumpType", "DumpCount" })
-                {
-                    if (before.GetValue(name, null, RegistryValueOptions.DoNotExpandEnvironmentNames) is { } v) previous[name] = (v, before.GetValueKind(name));
-                }
+                    if (before?.GetValue(name, null, RegistryValueOptions.DoNotExpandEnvironmentNames) is { } v) setting.Before[name] = (v, before.GetValueKind(name));
+                var (mine, runtime) = (setting, ctx.Runtime);
+                setting.Undo = () => RevertDumps(mine, runtime);
+                Settings.Add(setting);
             }
-        }
 
-        var rootExisted = hklm.OpenSubKey(LocalDumpsKey) != null;
-        using (var key = hklm.CreateSubKey(keyPath))
-        {
-            key.SetValue("DumpFolder", dumpFolder, RegistryValueKind.ExpandString);
-            key.SetValue("DumpType", a.Flag("full") ? 2 : 1, RegistryValueKind.DWord);
-            key.SetValue("DumpCount", 10, RegistryValueKind.DWord);
-        }
-
-        lock (Reverts)
-        {
-            Reverts.Add(() =>
+            // Registered before the first value is written: a write that fails half way is put back too.
+            ctx.Runtime.RemoveUndo(setting.Undo);
+            ctx.Runtime.AddUndo(setting.What, setting.Undo);
+            using var key = hklm.CreateSubKey(DumpsKeyOf(app));
+            void Write(string name, object value, RegistryValueKind kind)
             {
-                using var root = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
-                if (!keyExisted && app != null)
-                {
-                    root.DeleteSubKey(keyPath, false); // the per-app key was ours
-                }
-                else
-                {
-                    using var key = root.OpenSubKey(keyPath, writable: true);
-                    if (key != null)
-                    {
-                        foreach (var name in new[] { "DumpFolder", "DumpType", "DumpCount" })
-                        {
-                            if (previous.TryGetValue(name, out var old)) key.SetValue(name, old.value, old.kind);
-                            else key.DeleteValue(name, false);
-                        }
-                    }
-                }
+                key.SetValue(name, value, kind);
+                setting.Set[name] = value;
+            }
 
-                // Remove the LocalDumps key itself only if we created it and nothing else moved in meanwhile.
-                if (!rootExisted)
-                {
-                    using var rootKey = root.OpenSubKey(LocalDumpsKey);
-                    if (rootKey != null && rootKey.SubKeyCount == 0 && rootKey.ValueCount == 0) root.DeleteSubKey(LocalDumpsKey, false);
-                }
-            });
+            Write("DumpFolder", dumpFolder, RegistryValueKind.ExpandString);
+            Write("DumpType", a.Flag("full") ? 2 : 1, RegistryValueKind.DWord);
+            Write("DumpCount", 10, RegistryValueKind.DWord);
         }
 
-        ctx.Runtime.AddUndo("automatic crash dumps", () => RevertAll());
-
-        ctx.Runtime.Audit.Write($"automatic crash dumps turned on ({app ?? "all apps"})");
-        ctx.Out.WriteLine($"automatic crash dumps: on for {app ?? "all apps"} ({(a.Flag("full") ? "full" : "mini")} dumps, up to 10) -> {Environment.ExpandEnvironmentVariables(dumpFolder)}");
+        ctx.Runtime.Audit.Write($"automatic crash dumps turned on ({forWhat})");
+        ctx.Out.WriteLine($"automatic crash dumps: on for {forWhat} ({(a.Flag("full") ? "full" : "mini")} dumps, up to 10) -> {Environment.ExpandEnvironmentVariables(dumpFolder)}");
         ctx.Out.WriteLine("reproduce the crash, then: agentprobe crashdumps   (lists them)   and   agentprobe pull <dump path>");
-        if (app != null && !rootExisted) ctx.Out.WriteLine("note: while this is on, Windows also keeps default mini dumps for other apps that crash (the setting's own behaviour).");
-        return Task.FromResult(0);
+        if (app.Length > 0 && rootMade) ctx.Out.WriteLine("note: while this is on, Windows also keeps default mini dumps for other apps that crash (the setting's own behaviour).");
+        return Task.FromResult(a.Flag("no-autoreboot") ? NoAutoReboot(ctx, hklm) : 0);
     }
 
     // ------------------------------------------------------------------ crashdumps --no-autoreboot
@@ -239,8 +290,26 @@ internal static class TraceTools
 
     private static void RegisterAutoRebootUndo(Target.TargetRuntime runtime)
     {
-        lock (Reverts) Reverts.Add(() => RestoreAutoReboot());
-        runtime.AddUndo("staying on a blue screen (AutoReboot)", () => RevertAll());
+        var setting = new Setting { What = "staying on a blue screen (AutoReboot)" };
+        setting.Undo = () =>
+        {
+            lock (Settings)
+            {
+                if (!Settings.Contains(setting)) return;
+                RestoreAutoReboot();
+                if (File.Exists(AutoRebootNote)) throw new InvalidOperationException($@"HKLM\{CrashControlKey} could not be opened");
+                Settings.Remove(setting);
+            }
+
+            runtime.RemoveUndo(setting.Undo);
+        };
+        lock (Settings)
+        {
+            Settings.RemoveAll(s => s.App == null); // one an earlier session could not put back: the note still has its value
+            Settings.Add(setting);
+        }
+
+        runtime.AddUndo(setting.What, setting.Undo);
     }
 
     /// <summary>Puts AutoReboot back as the note says. True when there was something to put back and it was done.</summary>
@@ -312,6 +381,16 @@ internal static class TraceTools
         }
     }
 
+    private const int WprNothingRuns = unchecked((int)0xC5583000); // "There are no trace profiles running."
+
+    /// <summary>The undo of the recording this session started; null once it was stopped or cancelled: a recording after that is not this session's.</summary>
+    private static Action? _wprUndo;
+
+    private static void ForgetWpr(Target.TargetRuntime runtime)
+    {
+        if (Interlocked.Exchange(ref _wprUndo, null) is { } undo) runtime.RemoveUndo(undo);
+    }
+
     private static async Task<int> WprAsync(ToolContext ctx, string[] args)
     {
         var a = ArgParser.Parse(args);
@@ -340,7 +419,15 @@ internal static class TraceTools
                 var (code, text) = RunWpr(string.Join(' ', profiles.Select(p => "-start " + p)) + " -filemode");
                 ctx.Out.Write(text);
                 if (code != 0) return ctx.Fail($"wpr: could not start (exit {code}). Is another recording running? Try `wpr cancel`.");
-                ctx.Runtime.AddUndo("WPR recording", () => RunWpr("-cancel", 30000));
+                ForgetWpr(ctx.Runtime); // of one that somebody else has ended: Windows records one at a time
+                var undo = () =>
+                {
+                    Interlocked.Exchange(ref _wprUndo, null);
+                    var (rc, said) = RunWpr("-cancel", 30000);
+                    if (rc != 0 && rc != WprNothingRuns) throw new InvalidOperationException($"wpr -cancel: {Format.Clip(said.Trim(), 160)} (exit 0x{rc:X})");
+                };
+                _wprUndo = undo;
+                ctx.Runtime.AddUndo("WPR recording", undo);
                 ctx.Runtime.Audit.Write("WPR recording started: " + string.Join(", ", profiles));
                 ctx.Out.WriteLine($"recording {string.Join(" + ", profiles)}. Reproduce now, then: agentprobe wpr stop");
                 return 0;
@@ -348,10 +435,20 @@ internal static class TraceTools
 
             case "cancel":
             {
+                var ours = _wprUndo != null;
                 var (code, text) = RunWpr("-cancel", 30000);
+                if (code == WprNothingRuns)
+                {
+                    ForgetWpr(ctx.Runtime);
+                    return ctx.Fail("wpr cancel: no recording is running, so nothing was cancelled.");
+                }
+
                 ctx.Out.Write(text);
-                ctx.Out.WriteLine("recording cancelled");
-                return code;
+                if (code != 0) return ctx.Fail($"wpr cancel: failed (exit 0x{code:X}); a recording may still be running (`wpr status`).");
+                ForgetWpr(ctx.Runtime);
+                ctx.Runtime.Audit.Write($"WPR recording cancelled{(ours ? "" : " (not started by this session)")}");
+                ctx.Out.WriteLine($"recording cancelled{(ours ? "" : " (it was not started by this session)")}");
+                return 0;
             }
 
             case "stop":
@@ -359,10 +456,11 @@ internal static class TraceTools
                 var file = Path.Combine(Path.GetTempPath(), $"{AppInfo.Name}-{DateTime.Now:yyyyMMdd-HHmmss}.etl");
                 ctx.Out.WriteLine("stopping and merging the trace (this can take a minute)...");
                 var (code, text) = RunWpr($"-stop \"{file}\" \"agentprobe\"", 600000);
+                if (code is 0 or WprNothingRuns) ForgetWpr(ctx.Runtime); // it has ended: the end of the session must not cancel somebody else's
                 if (code != 0 || !File.Exists(file))
                 {
                     ctx.Out.Write(text);
-                    return ctx.Fail($"wpr: stop failed (exit {code}).");
+                    return ctx.Fail(code == WprNothingRuns ? "wpr stop: no recording is running." : $"wpr: stop failed (exit 0x{code:X}); the recording may still be running (`wpr status`).");
                 }
 
                 var size = new FileInfo(file).Length;

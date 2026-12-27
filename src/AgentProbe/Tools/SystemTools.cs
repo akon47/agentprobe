@@ -46,7 +46,8 @@ internal static partial class SystemTools
             """
             reg <key> [--depth 1] [--grep REGEX]
               e.g. reg HKLM\SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full
-              Use --view 32 for the 32-bit (WOW6432Node) view.
+              Use --view 32 for the 32-bit (WOW6432Node) view (64 is the default).
+              HKLM/SOFTWARE/MyApp works too; a / in a path written with \ belongs to a key's name (...\MIME\text/html).
             """, RegAsync) { Quiet = true },
         new("svc", "System", "Windows services: state, start type, process",
             "svc [filter] [--running] [--stopped]", SvcAsync) { Quiet = true },
@@ -56,7 +57,8 @@ internal static partial class SystemTools
               OS, locale, hardware, drivers, runtimes, environment variables, PATH, installed programs, services.
               --dir adds every file of a folder (size + version), --reg adds a registry subtree.
               --save NAME remembers the snapshot on the target; --diff NAME prints only what changed since
-              (run it before and after an installer, an update or a reboot).
+              (run it before and after an installer, an update or a reboot). A --dir or --reg that does not exist is
+              an error; with --save and --diff it is said, and counts as empty (what an installer is about to make).
               To compare two PCs use: agentprobe compare <target-a> <target-b|local>
             """, EnvSnapAsync) { Quiet = true },
     ];
@@ -178,13 +180,22 @@ internal static partial class SystemTools
             : $"VC++ 2015-2022 runtime not installed as a package, but its DLLs are there: {string.Join("; ", found)} (an app built with a newer one may need the package)";
     }
 
-    private static List<(string name, string driver, string date)> Gpus()
+    /// <summary>
+    /// The graphics cards that are there now. The registry also keeps the driver entry of every card that was ever
+    /// in the PC, so an entry counts only when a present device uses it.
+    /// </summary>
+    /// <param name="unchecked">Set when the present devices could not be listed: then cards that are gone may be among them.</param>
+    private static List<(string name, string driver, string date)> Gpus(out string? @unchecked)
     {
+        const string displayClass = "{4d36e968-e325-11ce-bfc1-08002be10318}";
         var list = new List<(string, string, string)>();
-        using var cls = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}");
+        var present = DeviceTools.Devices(false, out var error, displayClass).Select(d => d.DriverKey).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        @unchecked = error;
+        using var cls = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Class\" + displayClass);
         if (cls == null) return list;
         foreach (var sub in cls.GetSubKeyNames().Where(n => n.Length == 4 && n.All(char.IsDigit)))
         {
+            if (error == null && !present.Contains($@"{displayClass}\{sub}")) continue;
             try
             {
                 using var k = cls.OpenSubKey(sub);
@@ -237,6 +248,7 @@ internal static partial class SystemTools
         var routed = reach.Adapters.Where(a => a.Gateway != null).ToList();
         var parts = (routed.Count > 0 ? routed : reach.Adapters).Take(3).Select(a =>
             $"{a.Name} {a.Addresses}" + (a.Gateway != null ? ", " + Said(a.Gateway, "gw") : ", no gateway") + string.Concat(a.Dns.Select(d => ", " + Said(d, "dns")))).ToList();
+        if (reach.Adapters.Count > parts.Count) parts.Add($"+{reach.Adapters.Count - parts.Count} more adapters (`sys`)");
         if (reach.Lookup != null) parts.Add(reach.Lookup);
         if (reach.WindowsSays != null) parts.Add("Windows: " + reach.WindowsSays);
         var noGateway = routed.Count == 0;
@@ -276,10 +288,10 @@ internal static partial class SystemTools
         var m = Memory();
         using var cpu = Registry.LocalMachine.OpenSubKey(@"HARDWARE\DESCRIPTION\System\CentralProcessor\0");
         using var bios = Registry.LocalMachine.OpenSubKey(@"HARDWARE\DESCRIPTION\System\BIOS");
-        var up = Uptime();
-        o.WriteLine($"host     {Environment.MachineName}  user {Environment.UserDomainName}\\{Environment.UserName}  agentprobe runs {(Environment.IsPrivilegedProcess ? "elevated (administrator)" : "as standard user")}");
-        o.WriteLine($"os       {product} {display} build {build} {RuntimeInformation.OSArchitecture.ToString().ToLowerInvariant()}  up {Format.Duration(up)} (boot {Format.Time(DateTime.UtcNow - up)}){(PendingReboot() ? "  ! reboot pending" : "")}");
-        var startKind = BootHistory.CurrentStartKind();
+        var start = BootHistory.CurrentStart();
+        o.WriteLine($"host    {Environment.MachineName}  user {Environment.UserDomainName}\\{Environment.UserName}  agentprobe runs {(Environment.IsPrivilegedProcess ? "elevated (administrator)" : "as standard user")}");
+        o.WriteLine($"os       {product} {display} build {build} {RuntimeInformation.OSArchitecture.ToString().ToLowerInvariant()}  {BootHistory.UptimeText(start)}{(PendingReboot() ? "  ! reboot pending" : "")}");
+        var startKind = start?.kind;
         var wake = BootHistory.WakeUpType();
         if (startKind != null || wake != null)
             o.WriteLine($"boot     {startKind ?? "kind of start not in the log"}; started by: {wake ?? "not reported"} (the firmware's SMBIOS wake-up type, for this start only)");
@@ -303,7 +315,9 @@ internal static partial class SystemTools
         }
 
         var adapters = DisplayInfo.GraphicsAdapters().Values.ToList();
-        foreach (var (name, driver, date) in Gpus())
+        var gpus = Gpus(out var gpuError);
+        if (gpuError != null) o.WriteLine($"gpu      ! {gpuError}: cards that are no longer in the PC may be among these");
+        foreach (var (name, driver, date) in gpus)
         {
             var vram = adapters.FirstOrDefault(x => x.name.Equals(name.Trim(), StringComparison.OrdinalIgnoreCase)).vram;
             o.WriteLine($"gpu      {name}{(vram > 0 ? $"  {Format.Bytes(vram)} VRAM" : "")}  driver {driver} ({date})");
@@ -410,6 +424,8 @@ internal static partial class SystemTools
     {
         var a = ArgParser.Parse(args, "pool");
         if (a.Flag("pool")) return PoolAsync(ctx, a);
+        EventTools.Refuse(a, "that belongs to `mem --pool`.", "interval", "grep");
+        var top = EventTools.AtLeastOne(a, "top", 12);
         var o = ctx.Out;
         var m = Memory();
         Win32.GetPerformanceInfo(out var pi, (uint)sizeof(PERFORMANCE_INFORMATION));
@@ -440,11 +456,11 @@ internal static partial class SystemTools
         }
 
         var all = ProcessSnapshot.Take().Where(p => p.Pid != 0).ToList();
-        var top = a.GetInt("top", 12);
         o.WriteLine();
-        o.WriteLine("by program (private bytes, instances summed):");
+        var programs = all.GroupBy(p => p.Name, StringComparer.OrdinalIgnoreCase).OrderByDescending(g => g.Sum(p => p.PrivateBytes)).ToList();
+        o.WriteLine($"by program (private bytes, instances summed{(programs.Count > top ? $"; the first {top} of {programs.Count}, --top" : "")}):");
         var t = new Table("NAME", ">COUNT", ">PRIVATE", ">WORKING SET", ">HANDLES");
-        foreach (var g in all.GroupBy(p => p.Name, StringComparer.OrdinalIgnoreCase).OrderByDescending(g => g.Sum(p => p.PrivateBytes)).Take(top))
+        foreach (var g in programs.Take(top))
             t.Add(g.Key, g.Count(), Format.Bytes(g.Sum(p => p.PrivateBytes)), Format.Bytes(g.Sum(p => p.WorkingSet)), g.Sum(p => p.Handles));
         o.Write(t.ToString());
         o.WriteLine($"all processes: private {Format.Bytes(all.Sum(p => p.PrivateBytes))}  working set {Format.Bytes(all.Sum(p => p.WorkingSet))}");
@@ -518,7 +534,7 @@ internal static partial class SystemTools
         long Change(PoolTags.Tag t) => before == null ? 0 : t.NonPaged + t.Paged - (before.TryGetValue(t.Name, out var b) ? b.NonPaged + b.Paged : 0);
         var rows = now.Values.Where(t => grep == null || t.Name.Contains(grep, StringComparison.OrdinalIgnoreCase))
             .OrderByDescending(t => before != null ? Change(t) : t.NonPaged + t.Paged).ToList();
-        var top = a.GetInt("top", 15);
+        var top = EventTools.AtLeastOne(a, "top", 15);
         var shown = rows.Take(top).ToList();
 
         ctx.Out.WriteLine($"kernel pool: nonpaged {Format.Bytes(now.Values.Sum(t => t.NonPaged))} and paged {Format.Bytes(now.Values.Sum(t => t.Paged))} in {now.Count} tags " +
@@ -582,7 +598,7 @@ internal static partial class SystemTools
         var commitPct = pi.CommitLimit > 0 ? 100.0 * pi.CommitTotal / pi.CommitLimit : 0;
         var findings = new List<string>();
 
-        o.WriteLine($"{Environment.MachineName}  {product} {display} ({build})  up {Format.Duration(Uptime())}  user {Environment.UserName}{(Environment.IsPrivilegedProcess ? " (elevated)" : "")}");
+        o.WriteLine($"{Environment.MachineName}  {product} {display} ({build})  {BootHistory.UptimeText(BootHistory.CurrentStart())}  user {Environment.UserName}{(Environment.IsPrivilegedProcess ? " (elevated)" : "")}");
         o.WriteLine($"load     cpu {Format.Pct(cpu)}% of {Environment.ProcessorCount} cores   ram {m.dwMemoryLoad}% ({Format.Bytes((long)m.ullAvailPhys)} free)   commit {Format.Pct(commitPct)}%");
         if (cpu > 85) findings.Add("CPU is saturated: `top` shows who, `threads <pid>` shows which thread");
         if (m.dwMemoryLoad >= 90) findings.Add("RAM is nearly full: `mem`");
@@ -593,10 +609,10 @@ internal static partial class SystemTools
             .OrderByDescending(x => x.pct).Take(3).Where(x => x.pct >= 1).ToList();
         if (hot.Count > 0) o.WriteLine("cpu top  " + string.Join("  ", hot.Select(x => $"{x.p.Name}({x.p.Pid}) {Format.Pct(x.pct)}%")));
         o.WriteLine("mem top  " + string.Join("  ", procs.OrderByDescending(p => p.PrivateBytes).Take(4).Select(p => $"{p.Name}({p.Pid}) {Format.Bytes(p.PrivateBytes)}")));
-        var leaky = procs.Where(p => p.Handles > 20000 && p.Pid > 4).OrderByDescending(p => p.Handles).Take(3).ToList();
+        var leaky = procs.Where(p => p.Handles > 20000 && p.Pid > 4).OrderByDescending(p => p.Handles).ToList();
         if (leaky.Count > 0)
         {
-            o.WriteLine("handles  " + string.Join("  ", leaky.Select(p => $"{p.Name}({p.Pid}) {p.Handles}")));
+            o.WriteLine("handles  " + string.Join("  ", leaky.Take(3).Select(p => $"{p.Name}({p.Pid}) {p.Handles}")) + (leaky.Count > 3 ? $"  +{leaky.Count - 3} more over 20000" : ""));
             findings.Add("very high handle counts (leak?): `handles <pid> --interval 30s` shows which type grows");
         }
 
@@ -623,6 +639,7 @@ internal static partial class SystemTools
             o.WriteLine($"hung     {name}({w.Pid}) \"{Format.Clip(w.Title, 60)}\" is NOT RESPONDING");
         }
 
+        if (hung.Count > 5) o.WriteLine($"hung     +{hung.Count - 5} more windows that do not respond");
         if (hung.Count > 0) findings.Add("a window is not responding: `threads <pid>` (busy vs blocked), then `dump <pid>`");
 
         var prompts = SystemPrompts.Find();
@@ -647,16 +664,25 @@ internal static partial class SystemTools
             findings.Add(resetFinding!);
         }
 
-        var crashes = EventTools.Crashes(TimeSpan.FromHours(24), 5);
+        var crashes = EventTools.Crashes(TimeSpan.FromHours(24), 5, null, out var moreCrashes, out var crashProblem);
         if (crashes.Count > 0)
         {
-            o.WriteLine($"crashes  in the last 24h (newest first):");
+            o.WriteLine($"crashes  in the last 24h (newest first{(moreCrashes ? "; only the newest 5, there are more: `crashes --since 1d`" : "")}):");
             foreach (var c in crashes) o.WriteLine("  " + c);
             findings.Add("recent crashes: `crashes` for details and dump files, `events --level error` for context");
         }
 
-        var errors = EventTools.ErrorSummary(TimeSpan.FromHours(1));
-        if (errors.Count > 0) o.WriteLine("errors   last hour by source: " + string.Join(", ", errors.Take(6).Select(e => $"{e.provider} x{e.count}")));
+        // A log that could not be read is an error, never "nothing found".
+        if (crashProblem != null) o.WriteLine($"crashes  ? the Application log was not read to the end ({crashProblem}): there may be {(crashes.Count > 0 ? "more" : "crashes that are not listed")}");
+        var errors = EventTools.ErrorSummary(TimeSpan.FromHours(1), out var cutErrors, out var unreadLogs);
+        if (errors.Count > 0)
+        {
+            o.WriteLine($"errors   last hour by source: {string.Join(", ", errors.Take(6).Select(e => $"{e.provider} x{e.count}"))}" +
+                        (errors.Count > 6 ? $", +{errors.Count - 6} more sources" : "") + (cutErrors.Length > 0 ? $" ({cutErrors})" : ""));
+        }
+
+        foreach (var log in unreadLogs) o.WriteLine($"errors   ? could not read {log}");
+        if (crashProblem != null || unreadLogs.Count > 0) findings.Add("an event log could not be read (to the end): what is above about crashes and errors is incomplete");
 
         // Can it reach the network and the internet? An unattended app that cannot is often found waiting at a dialog.
         o.WriteLine(NetLine(await reachTask, out var netFinding));
@@ -703,6 +729,8 @@ internal static partial class SystemTools
                 if (h != 0) Win32.CloseHandle(h);
                 o.WriteLine($"process  {p.Name}({p.Pid}) up {(p.StartTimeUtc is { } s ? Format.Duration(DateTime.UtcNow - s) : "?")}  private {Format.Bytes(p.PrivateBytes)} (peak {Format.Bytes(p.PeakPrivateBytes)})  handles {p.Handles}  gdi {gui.Item1}  user {gui.Item2}  threads {p.Threads}");
             }
+
+            if (matches.Count > 5) o.WriteLine($"process  +{matches.Count - 5} more that match '{args[0]}', with less memory: `ps {args[0]}`");
 
             // What is in the app's process that is not the app's: said once per set, with the processes that have it.
             foreach (var set in matches.OrderByDescending(p => p.PrivateBytes).Take(5)
@@ -792,9 +820,22 @@ internal static partial class SystemTools
 
     // ------------------------------------------------------------------ reg
 
+    /// <summary>
+    /// Opens "HKLM\SOFTWARE\MyApp". Only \ separates keys, a key's name may hold a / (text/html). For people who write
+    /// HKLM/SOFTWARE/MyApp, a / is read as \ when there is no key of the name as it was written.
+    /// </summary>
+    /// <returns>The key (null when neither is there) and its path as it was opened.</returns>
     private static (RegistryKey? key, string path) OpenKey(string spec, RegistryView view)
     {
-        spec = spec.Replace('/', '\\').Trim('\\');
+        spec = spec.Trim('\\');
+        var (key, path) = OpenExact(spec, view);
+        if (key != null || !spec.Contains('/')) return (key, path);
+        var (other, converted) = OpenExact(spec.Replace('/', '\\').Trim('\\'), view);
+        return other != null ? (other, converted) : (null, spec);
+    }
+
+    private static (RegistryKey? key, string path) OpenExact(string spec, RegistryView view)
+    {
         var i = spec.IndexOf('\\');
         var hiveName = (i < 0 ? spec : spec[..i]).ToUpperInvariant().TrimEnd(':');
         var sub = i < 0 ? "" : spec[(i + 1)..];
@@ -824,9 +865,16 @@ internal static partial class SystemTools
     {
         var a = ArgParser.Parse(args);
         if (a.Positionals.Count == 0) return Task.FromResult(ctx.Fail("reg: which key? e.g. reg HKCU\\Software\\MyApp"));
-        var view = a.Get("view") == "32" ? RegistryView.Registry32 : RegistryView.Registry64;
+        var view = a.Get("view") switch
+        {
+            null or "64" => RegistryView.Registry64,
+            "32" => RegistryView.Registry32,
+            var other => throw new UsageException($"--view wants 32 or 64; '{other}' is not one. Nothing was done."),
+        };
+        _ = EventTools.Pattern(a); // a pattern that cannot be read is refused, not answered with nothing
         var (key, path) = OpenKey(string.Join(' ', a.Positionals), view);
-        if (key == null) return Task.FromResult(ctx.Fail($"reg: {path} does not exist (or the hive name is unknown)."));
+        if (key == null) return Task.FromResult(ctx.Fail($"reg: {path} does not exist (or the hive name is unknown){(path.Contains('/') ? "; tried with / as a part of a key's name and as a separator" : "")}."));
+        using var opened = key;
         var sb = new StringBuilder();
         DumpKey(key, path, a.GetInt("depth", 1), sb, 0);
         ctx.Out.Write(TextFilter.Apply(sb.ToString(), a.Get("grep"), null, null, ctx.Err));
@@ -836,7 +884,7 @@ internal static partial class SystemTools
     private static void DumpKey(RegistryKey key, string path, int depth, StringBuilder sb, int level)
     {
         var pad = new string(' ', level * 2);
-        sb.Append(pad).Append('[').Append(level == 0 ? path : Path.GetFileName(path)).Append("]\n");
+        sb.Append(pad).Append('[').Append(level == 0 ? path : path[(path.LastIndexOf('\\') + 1)..]).Append("]\n");
         foreach (var name in key.GetValueNames().OrderBy(n => n, StringComparer.OrdinalIgnoreCase))
             sb.Append(pad).Append("  ").Append(name.Length == 0 ? "(default)" : name).Append(" = ").Append(Format.Clip(RegValue(key.GetValue(name, null, RegistryValueOptions.DoNotExpandEnvironmentNames)), 400)).Append('\n');
         var subs = key.GetSubKeyNames();
@@ -918,7 +966,8 @@ internal static partial class SystemTools
     private static Task<int> SvcAsync(ToolContext ctx, string[] args)
     {
         var a = ArgParser.Parse(args, "running", "stopped");
-        var t = new Table("SERVICE", "STATE", "START", ">PID", "DISPLAY NAME");
+        if (a.Flag("running")) EventTools.Refuse(a, "no service is running and stopped at once; without either all are listed.", "stopped");
+        var t =new Table("SERVICE", "STATE", "START", ">PID", "DISPLAY NAME");
         var total = 0;
         foreach (var (name, display, state, pid) in Services().OrderBy(s => s.name, StringComparer.OrdinalIgnoreCase))
         {
@@ -929,6 +978,7 @@ internal static partial class SystemTools
             t.Add(name, ServiceState(state), StartType(name), pid == 0 ? "" : pid.ToString(), Format.Clip(display, 60));
         }
 
+        if (total == 0) return Task.FromResult(ctx.Fail("svc: the service manager listed no service (it could not be asked)."));
         ctx.Out.WriteLine($"{t.Count} of {total} services");
         ctx.Out.Write(t.ToString());
         return Task.FromResult(0);
@@ -938,8 +988,16 @@ internal static partial class SystemTools
 
     private static readonly Dictionary<string, SortedDictionary<string, string>> Saved = new(StringComparer.OrdinalIgnoreCase);
 
-    public static SortedDictionary<string, string> Snapshot(string? dir, string? regKey)
+    private const int MostFiles = 20000;
+    private const int MostFacts = 60000;
+    private const int MostRegDepth = 8;
+
+    /// <param name="missing">The folder or key that does not exist, one sentence each.</param>
+    /// <param name="cut">What was left out of the snapshot, one phrase each.</param>
+    private static SortedDictionary<string, string> Snapshot(string? dir, string? regKey, out List<string> missing, out List<string> cut)
     {
+        missing = [];
+        cut = [];
         var s = new SortedDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         var (product, build, display) = OsInfo();
         s["os/product"] = $"{product} {display}";
@@ -953,7 +1011,7 @@ internal static partial class SystemTools
             s["hw/cpu"] = $"{(cpu?.GetValue("ProcessorNameString") as string)?.Trim()} x{Environment.ProcessorCount}";
         s["hw/ram"] = Format.Bytes((long)Memory().ullTotalPhys);
         var gi = 0;
-        foreach (var (name, driver, date) in Gpus()) s[$"hw/gpu{gi++}"] = $"{name} driver {driver} ({date})";
+        foreach (var (name, driver, date) in Gpus(out _)) s[$"hw/gpu{gi++}"] = $"{name} driver {driver} ({date})";
         var di = 0;
         foreach (var d in Displays()) s[$"display/{di++}"] = d;
         foreach (var g in DotnetRuntimes().GroupBy(r => r.name)) s[$"dotnet/{g.Key}"] = string.Join(",", g.Select(r => r.version));
@@ -1003,10 +1061,18 @@ internal static partial class SystemTools
             foreach (var v in run.GetValueNames()) s[$"autorun/{tag}/{v}"] = Format.Clip(run.GetValue(v) as string, 200);
         }
 
-        if (dir != null && Directory.Exists(dir))
+        if (dir != null && !Directory.Exists(dir)) missing.Add(File.Exists(dir) ? $"--dir {dir} is a file, not a folder" : $"--dir {dir} does not exist on the target");
+        else if (dir != null)
         {
-            foreach (var f in Directory.EnumerateFiles(dir, "*", new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true }).Take(20000))
+            var files = 0;
+            foreach (var f in Directory.EnumerateFiles(dir, "*", new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true }))
             {
+                if (++files > MostFiles)
+                {
+                    cut.Add($"only the first {MostFiles} files of {dir}");
+                    break;
+                }
+
                 var fi = new FileInfo(f);
                 var version = "";
                 if (fi.Extension.ToLowerInvariant() is ".dll" or ".exe" or ".sys" or ".ocx")
@@ -1028,26 +1094,38 @@ internal static partial class SystemTools
         if (regKey != null)
         {
             var (key, path) = OpenKey(regKey, RegistryView.Registry64);
-            if (key != null) SnapKey(key, "reg/" + path, s, 0);
+            if (key == null)
+            {
+                missing.Add($"--reg {path} does not exist on the target (or the hive name is unknown)");
+            }
+            else
+            {
+                int deeper = 0, denied = 0;
+                using (key) SnapKey(key, "reg/" + path, s, 0, ref deeper, ref denied);
+                if (s.Count > MostFacts) cut.Add($"the registry only up to {MostFacts} facts in all");
+                else if (deeper > 0) cut.Add($"no registry keys more than {MostRegDepth} levels down ({deeper} left out, with what is below them)");
+                if (denied > 0) cut.Add($"{denied} registry keys could not be read (access denied)");
+            }
         }
 
         return s;
     }
 
-    private static void SnapKey(RegistryKey key, string path, SortedDictionary<string, string> s, int depth)
+    private static void SnapKey(RegistryKey key, string path, SortedDictionary<string, string> s, int depth, ref int deeper, ref int denied)
     {
-        if (depth > 8 || s.Count > 60000) return;
+        if (depth > MostRegDepth) deeper++;
+        if (depth > MostRegDepth || s.Count > MostFacts) return;
         foreach (var name in key.GetValueNames()) s[$"{path}\\{(name.Length == 0 ? "(default)" : name)}"] = Format.Clip(RegValue(key.GetValue(name)), 300);
         foreach (var sub in key.GetSubKeyNames())
         {
             try
             {
                 using var k = key.OpenSubKey(sub);
-                if (k != null) SnapKey(k, path + "\\" + sub, s, depth + 1);
+                if (k != null) SnapKey(k, path + "\\" + sub, s, depth + 1, ref deeper, ref denied);
             }
             catch (System.Security.SecurityException)
             {
-                // skip protected subkeys
+                denied++;
             }
         }
     }
@@ -1073,11 +1151,23 @@ internal static partial class SystemTools
     {
         var a = ArgParser.Parse(args);
         var dir = a.Get("dir") is { } d ? ctx.Runtime.ResolvePath(d) : null;
-        var snap = Snapshot(dir, a.Get("reg"));
+        if (a.Has("save")) EventTools.Refuse(a, "--save keeps the whole snapshot; look at it with --diff.", "diff", "grep");
+        foreach (var option in new[] { "save", "diff" })
+            if (a.Has(option) && string.IsNullOrWhiteSpace(a.Get(option))) return Task.FromResult(ctx.Fail($"envsnap --{option}: under which name? Nothing was done."));
+        _ = EventTools.Pattern(a);
+        var snap = Snapshot(dir, a.Get("reg"), out var missing, out var cut);
+        var left = cut.Count > 0 ? $"; ! incomplete: {string.Join(", ", cut)}" : "";
+        if (missing.Count > 0)
+        {
+            // Before an installer ran or after an uninstaller there is no folder: right for --save and --diff, when it is said.
+            if (!a.Has("save") && !a.Has("diff")) return Task.FromResult(ctx.Fail($"envsnap: {string.Join("; ", missing)}. No snapshot was made."));
+            ctx.Out.WriteLine($"! {string.Join("; ", missing)}: it counts as empty in this snapshot");
+        }
+
         if (a.Get("save") is { } saveName)
         {
             lock (Saved) Saved[saveName] = snap;
-            ctx.Out.WriteLine($"saved snapshot '{saveName}' ({snap.Count} facts). Later: envsnap --diff {saveName}{(dir != null ? $" --dir \"{dir}\"" : "")}{(a.Get("reg") is { } r ? $" --reg \"{r}\"" : "")}");
+            ctx.Out.WriteLine($"saved snapshot '{saveName}' ({snap.Count} facts{left}). Later: envsnap --diff {saveName}{(dir != null ? $" --dir \"{dir}\"" : "")}{(a.Get("reg") is { } r ? $" --reg \"{r}\"" : "")}");
             return Task.FromResult(0);
         }
 
@@ -1087,12 +1177,13 @@ internal static partial class SystemTools
             lock (Saved) Saved.TryGetValue(diffName, out old);
             if (old == null) return Task.FromResult(ctx.Fail($"envsnap: no saved snapshot '{diffName}' (snapshots do not survive a reboot of the target)."));
             var lines = Diff(old, snap, "before", "now");
-            ctx.Out.WriteLine(lines.Count == 0 ? "no differences" : $"{lines.Count} differences since '{diffName}':");
+            ctx.Out.WriteLine(lines.Count == 0 ? $"no differences{left}" : $"{lines.Count} differences since '{diffName}'{left}:");
             ctx.Out.Write(TextFilter.Apply(string.Join('\n', lines) + (lines.Count > 0 ? "\n" : ""), a.Get("grep"), null, null, ctx.Err));
             return Task.FromResult(0);
         }
 
         var sb = new StringBuilder();
+        if (cut.Count > 0) ctx.Err.WriteLine($"! this snapshot is incomplete: {string.Join(", ", cut)}"); // not on stdout, which holds facts only (`compare` reads them)
         foreach (var (k, v) in snap) sb.Append(k).Append('=').Append(v).Append('\n');
         ctx.Out.Write(TextFilter.Apply(sb.ToString(), a.Get("grep"), null, null, ctx.Err));
         return Task.FromResult(0);

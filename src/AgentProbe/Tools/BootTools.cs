@@ -1,5 +1,4 @@
 using System.Globalization;
-using System.Runtime.InteropServices;
 using System.Text;
 using AgentProbe.Util;
 using Microsoft.Win32;
@@ -77,7 +76,7 @@ internal sealed class BootSession
 /// The starts of Windows and how each one ended (shut down by whom, hibernated, or unexpectedly: a reset, a power
 /// loss or a blue screen), from the System log alone. Nothing is stored on the target: what the log has is what is known.
 /// </summary>
-internal static partial class BootHistory
+internal static class BootHistory
 {
     private const string KernelGeneral = "Microsoft-Windows-Kernel-General";
     private const string KernelBoot = "Microsoft-Windows-Kernel-Boot";
@@ -216,7 +215,9 @@ internal static partial class BootHistory
             }
             else if (e.Is("User32", 1074))
             {
-                var process = (e.Field("param1", 0) ?? "").Split(" (")[0];
+                // "C:\Program Files (x86)\App\setup.exe (PCNAME)": the last bracket is the PC's name, one before it is the path's.
+                var process = e.Field("param1", 0) ?? "";
+                if (process.EndsWith(')') && process.LastIndexOf(" (", StringComparison.Ordinal) is >= 0 and var bracket) process = process[..bracket];
                 own.By = process.Length > 0 ? Path.GetFileName(process) : null;
                 own.Action ??= e.Field("param5", 4) is { Length: > 0 } type ? type : null;
                 own.ShutdownUnderway = true;
@@ -300,7 +301,8 @@ internal static partial class BootHistory
             _ => Unexpected(s),
         };
         var kind = StartType(s.BootType);
-        return end + (kind.Length > 0 ? $"; this start was {kind}" : "");
+        return end + (kind.Length > 0 ? $"; this start was {kind}" : "") +
+               (kind.Length > 0 && s.End == EndKind.Running ? $" ('up' counts from it; the kernel it continued booted {Format.Time(DateTime.UtcNow - SystemTools.Uptime())})" : "");
     }
 
     private static string Unexpected(BootSession s)
@@ -320,7 +322,7 @@ internal static partial class BootHistory
     {
         var a = ArgParser.Parse(args);
         var since = a.GetDuration("since") ?? TimeSpan.FromDays(30);
-        var max = Math.Max(1, a.GetInt("max", 40));
+        var max = EventTools.AtLeastOne(a, "max", 40);
         var history = Load(since, out var error);
         if (error != null && history.Sessions.Count == 0) return Task.FromResult(ctx.Fail("boots: could not read the System log: " + error));
 
@@ -338,6 +340,7 @@ internal static partial class BootHistory
         {
             logs = LogFolder.Open(ctx.Runtime.ResolvePath(logSpec), out var why);
             if (logs == null) return Task.FromResult(ctx.Fail("boots --logs: " + why));
+            if (logs.Cut) o.WriteLine($"! --logs: only the first {LogFolder.MostFiles} files of the folder were looked at, so a start's newest file may be another one");
         }
 
         var shown = sessions.TakeLast(max).ToList();
@@ -382,7 +385,7 @@ internal static partial class BootHistory
         }
 
         var by = sessions.Where(s => s.End == EndKind.Clean).GroupBy(s => s.By ?? "(not recorded)").OrderByDescending(g => g.Count()).ToList();
-        if (by.Count > 0) yield return "shut down or restarted by: " + string.Join(", ", by.Take(6).Select(g => $"{g.Key} {g.Count()}"));
+        if (by.Count > 0) yield return "shut down or restarted by: " + string.Join(", ", by.Take(6).Select(g => $"{g.Key} {g.Count()}")) + (by.Count > 6 ? $" (+{by.Count - 6} more)" : "");
         if (WakeUpType() is { } wake) yield return $"this start: the firmware reports it was started by \"{wake}\" (SMBIOS wake-up type; only the current start's is known)";
         if (history.Truncated) yield return $"! the System log reaches back only to {Format.Time(history.LogStartsUtc!.Value)}: earlier starts are not known";
     }
@@ -390,9 +393,14 @@ internal static partial class BootHistory
     /// <summary>The files of a folder, to say what an app wrote during each start.</summary>
     private sealed class LogFolder
     {
+        public const int MostFiles = 20000;
+
         private readonly List<FileInfo> _files;
 
         private LogFolder(List<FileInfo> files) => _files = files;
+
+        /// <summary>The folder holds more files than were looked at.</summary>
+        public bool Cut { get; private init; }
 
         public static LogFolder? Open(string spec, out string? why)
         {
@@ -413,8 +421,8 @@ internal static partial class BootHistory
 
             try
             {
-                var files = new DirectoryInfo(dir).EnumerateFiles(pattern, new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true }).Take(20000).ToList();
-                return new LogFolder(files);
+                var files = new DirectoryInfo(dir).EnumerateFiles(pattern, new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true }).Take(MostFiles + 1).ToList();
+                return new LogFolder(files.Take(MostFiles).ToList()) { Cut = files.Count > MostFiles };
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
@@ -486,14 +494,24 @@ internal static partial class BootHistory
 
     // ------------------------------------------------------------------ for triage
 
-    /// <summary>A line for `triage` when the PC ended unexpectedly in the last 30 days, and what to run about it.</summary>
+    /// <summary>
+    /// A line for `triage` when the PC ended unexpectedly in the last 30 days, and what to run about it; also when the
+    /// System log could not be read (to the end), since no line at all means that there was nothing.
+    /// </summary>
     public static string? TriageLine(out string? finding)
     {
         finding = null;
         var since = TimeSpan.FromDays(30);
-        var history = Load(since, out _);
+        var history = Load(since, out var error);
         var unexpected = history.Sessions.Where(s => s.End == EndKind.Unexpected).ToList();
-        if (unexpected.Count == 0) return null;
+        var unread = error != null ? $"the System log could not be read to the end ({error})" : "";
+        if (unexpected.Count == 0)
+        {
+            if (error == null) return null;
+            finding = $"{unread}: unexpected shutdowns are not known";
+            return $"resets   ? {unread}: whether there were unexpected shutdowns is not known";
+        }
+
         var last = unexpected[^1];
         var bugchecks = unexpected.Count(s => s.Bugcheck != null);
         var dumps = KernelDumps.Find();
@@ -501,7 +519,7 @@ internal static partial class BootHistory
         var plural = unexpected.Count == 1 ? "" : "s";
         finding = $"{unexpected.Count} unexpected shutdown{plural} (a reset, a power loss or a blue screen): `crashes --system` weighs what Windows recorded about them, `boots` shows when each start ended";
         return $"resets   {unexpected.Count} unexpected shutdown{plural} in 30d (last {Format.Time(last.LastAliveUtc ?? last.NextStartUtc ?? DateTime.UtcNow)}), bugchecks recorded {bugchecks}, {dumpText}" +
-               (history.Truncated ? $"; the System log reaches back only to {Format.Time(history.LogStartsUtc!.Value)}" : "");
+               (history.Truncated ? $"; the System log reaches back only to {Format.Time(history.LogStartsUtc!.Value)}" : "") + (error != null ? $"; ! {unread}, so there may be more" : "");
     }
 
     // ------------------------------------------------------------------ crashes --system
@@ -586,8 +604,10 @@ internal static partial class BootHistory
             $"*[System[Provider[@Name='Windows Error Reporting'] and EventID=1001 and TimeCreated[timediff(@SystemTime) <= {ms}]] and EventData[Data='{name}']]", reportCap, out why, _ => false);
         string Counted(List<EventRecord> list) => list.Count >= reportCap ? $"{reportCap}+" : list.Count.ToString(CultureInfo.InvariantCulture);
         var blue = Reports("BlueScreen", out var werError);
-        var live = Reports("LiveKernelEvent", out _);
-        var codes = live.GroupBy(e => e.Field("P1", 5) ?? "?").OrderByDescending(g => g.Count()).Take(3).Select(g => $"0x{g.Key} x{g.Count()}");
+        var live = Reports("LiveKernelEvent", out var liveError);
+        var byCode = live.GroupBy(e => e.Field("P1", 5) ?? "?").OrderByDescending(g => g.Count()).ToList();
+        var codes = byCode.Take(3).Select(g => $"0x{g.Key} x{g.Count()}").Concat(byCode.Count > 3 ? [$"+{byCode.Count - 3} more codes"] : []);
+        if (liveError != null) o.WriteLine($"live kernel events: ? the Application log could not be read to the end ({liveError})");
         o.WriteLine($"blue screens recorded: {bugchecked.Count}" + (bugchecked.Count > 0 ? $" ({string.Join(", ", bugchecked.Select(s => s.Bugcheck).Distinct().Take(4))})" : "") +
                     $"; error reports filed as BlueScreen {(werError != null ? "? (" + werError + ")" : Counted(blue))}");
         if (live.Count > 0)
@@ -607,13 +627,16 @@ internal static partial class BootHistory
         var setup = DumpSetup(out var dumpsOff, out var noPageFile);
         o.WriteLine("dump setup: " + setup);
 
-        var volmgr = EventTools.Query("System", $"*[System[Provider[@Name='volmgr'] and (Level=1 or Level=2 or Level=3) and TimeCreated[timediff(@SystemTime) <= {ms}]]]", 500, out _);
-        o.WriteLine("dump write problems (volmgr warnings and errors): " + (volmgr.Count == 0 ? "none" : Grouped(volmgr)));
-        var whea = EventTools.Query("System", $"*[System[Provider[@Name='Microsoft-Windows-WHEA-Logger'] and TimeCreated[timediff(@SystemTime) <= {ms}]]]", 500, out _);
-        var wheaErrors = EventTools.Query("Microsoft-Windows-Kernel-WHEA/Errors", $"*[System[TimeCreated[timediff(@SystemTime) <= {ms}]]]", 500, out var wheaLogError, _ => false);
-        o.WriteLine("hardware errors (WHEA-Logger): " + (whea.Count == 0 ? "none" : Grouped(whea)) +
+        const int most = 500;
+        string Found(List<EventRecord> list, string? why) => (list.Count > 0 ? Grouped(list) : why == null ? "none" : "?") +
+                                                             (list.Count >= most ? $" (only the newest {most} were counted)" : "") + (why != null ? $" (the log could not be read to the end: {why})" : "");
+        var volmgr = EventTools.Query("System", $"*[System[Provider[@Name='volmgr'] and (Level=1 or Level=2 or Level=3) and TimeCreated[timediff(@SystemTime) <= {ms}]]]", most, out var volmgrError);
+        o.WriteLine("dump write problems (volmgr warnings and errors): " + Found(volmgr, volmgrError));
+        var whea = EventTools.Query("System", $"*[System[Provider[@Name='Microsoft-Windows-WHEA-Logger'] and TimeCreated[timediff(@SystemTime) <= {ms}]]]", most, out var wheaError);
+        var wheaErrors = EventTools.Query("Microsoft-Windows-Kernel-WHEA/Errors", $"*[System[TimeCreated[timediff(@SystemTime) <= {ms}]]]", most, out var wheaLogError, _ => false);
+        o.WriteLine("hardware errors (WHEA-Logger): " + Found(whea, wheaError) +
                     "; Kernel-WHEA/Errors log: " + (wheaLogError != null ? wheaLogError : wheaErrors.Count == 0 ? "none"
-                        : $"{wheaErrors.Count} event{(wheaErrors.Count == 1 ? "" : "s")} ({string.Join(", ", wheaErrors.GroupBy(e => e.Id).Select(g => $"#{g.Key} x{g.Count()}"))}, last {Format.Time(wheaErrors.Max(e => e.TimeUtc))})"));
+                        : $"{wheaErrors.Count}{(wheaErrors.Count >= most ? "+" : "")} event{(wheaErrors.Count == 1 ? "" : "s")} ({string.Join(", ", wheaErrors.GroupBy(e => e.Id).Select(g => $"#{g.Key} x{g.Count()}"))}, last {Format.Time(wheaErrors.Max(e => e.TimeUtc))})"));
 
         var srt = Path.Combine(Environment.SystemDirectory, "LogFiles", "Srt", "SrtTrail.txt");
         if (File.Exists(srt))
@@ -656,8 +679,11 @@ internal static partial class BootHistory
     }
 
     private static string Grouped(List<EventRecord> events)
-        => string.Join("; ", events.GroupBy(e => (e.Provider, e.Id)).OrderByDescending(g => g.Count()).Take(3)
-            .Select(g => $"#{g.Key.Id} x{g.Count()} (last {Format.Time(g.Max(e => e.TimeUtc))}): {Format.Clip(g.First().Message, 120)}"));
+    {
+        var kinds = events.GroupBy(e => (e.Provider, e.Id)).OrderByDescending(g => g.Count()).ToList();
+        return string.Join("; ", kinds.Take(3).Select(g => $"#{g.Key.Id} x{g.Count()} (last {Format.Time(g.Max(e => e.TimeUtc))}): {Format.Clip(g.First().Message, 120)}")) +
+               (kinds.Count > 3 ? $"; +{kinds.Count - 3} more kinds" : "");
+    }
 
     /// <summary>What kind of dump a blue screen writes, where, whether the PC restarts by itself, and the page file it needs.</summary>
     public static string DumpSetup(out bool off, out bool noPageFile)
@@ -715,61 +741,50 @@ internal static partial class BootHistory
     /// What the firmware says started the PC this time (SMBIOS system information, wake-up type): "power switch",
     /// "AC power restored" and so on. It is the firmware's own value, for the current start only; null when absent.
     /// </summary>
-    public static unsafe string? WakeUpType()
+    public static string? WakeUpType()
     {
-        const uint rsmb = 0x52534D42; // 'RSMB'
-        var size = GetSystemFirmwareTable(rsmb, 0, null, 0);
-        if (size < 8) return null;
-        var buffer = new byte[size];
-        fixed (byte* b = buffer) size = GetSystemFirmwareTable(rsmb, 0, b, size);
-        if (size < 8) return null;
-        var length = BitConverter.ToInt32(buffer, 4);
-        var at = 8;
-        var end = Math.Min(buffer.Length, 8 + length);
-        while (at + 4 <= end)
+        // The reader takes only structures that lie whole within the table; an older, shorter one has no such field.
+        var system = Native.Smbios.Read().FirstOrDefault(s => s.Type == 1);
+        if (system == null || system.Data.Length <= 0x18) return null;
+        return system.Byte(0x18) switch
         {
-            var type = buffer[at];
-            var formatted = buffer[at + 1];
-            if (formatted < 4) return null;
-            if (type == 1 && formatted > 0x18)
-            {
-                return buffer[at + 0x18] switch
-                {
-                    1 => "other",
-                    2 => "unknown",
-                    3 => "APM timer",
-                    4 => "modem ring",
-                    5 => "LAN remote (wake on LAN)",
-                    6 => "power switch",
-                    7 => "PCI PME# (a device woke it)",
-                    8 => "AC power restored (power came back)",
-                    var v => $"reserved value {v}",
-                };
-            }
-
-            if (type == 127) return null; // end of table
-            var next = at + formatted;
-            while (next + 1 < end && (buffer[next] != 0 || buffer[next + 1] != 0)) next++;
-            at = next + 2;
-        }
-
-        return null;
+            1 => "other",
+            2 => "unknown",
+            3 => "APM timer",
+            4 => "modem ring",
+            5 => "LAN remote (wake on LAN)",
+            6 => "power switch",
+            7 => "PCI PME# (a device woke it)",
+            8 => "AC power restored (power came back)",
+            var v => $"reserved value {v}",
+        };
     }
 
-    /// <summary>The kind of the current start (Kernel-Boot 27), or null when it is not in the log.</summary>
-    public static string? CurrentStartKind()
+    /// <summary>The kind of the current start and when it was (Kernel-Boot 27), or null when it is not in the log.</summary>
+    public static (string kind, DateTime atUtc, bool kernelContinued)? CurrentStart()
     {
         var e = EventTools.Query("System", "*[System[Provider[@Name='Microsoft-Windows-Kernel-Boot'] and EventID=27]]", 1, out _, _ => false).FirstOrDefault();
         if (e == null || e.TimeUtc < DateTime.UtcNow - SystemTools.Uptime() - TimeSpan.FromMinutes(5)) return null;
-        return e.Field("BootType", 0) switch
+        var type = e.Field("BootType", 0);
+        return (type switch
         {
             "0" => "cold boot",
             "1" => "fast startup",
             "2" => "resumed from hibernation",
-            var v => $"boot type {v}",
-        };
+            _ => $"boot type {type}",
+        }, e.TimeUtc, type is "1" or "2");
     }
 
-    [LibraryImport("kernel32.dll")]
-    private static unsafe partial uint GetSystemFirmwareTable(uint provider, uint id, byte* buffer, uint size);
+    /// <summary>
+    /// How long the PC has been up, as text. Windows' own count runs on from the kernel's last boot through a fast
+    /// startup and a hibernation, so a PC switched on this morning can have an uptime of weeks: then both are said.
+    /// </summary>
+    public static string UptimeText((string kind, DateTime atUtc, bool kernelContinued)? start)
+    {
+        var up = SystemTools.Uptime();
+        var boot = DateTime.UtcNow - up;
+        return start is { kernelContinued: true } s
+            ? $"up {Format.Duration(DateTime.UtcNow - s.atUtc)} since it was last switched on ({Format.Time(s.atUtc)}, {s.kind}); the kernel has run {Format.Duration(up)} (boot {Format.Time(boot)})"
+            : $"up {Format.Duration(up)} (boot {Format.Time(boot)}{(start == null ? " of the kernel; the log does not say whether a fast startup came since" : "")})";
+    }
 }

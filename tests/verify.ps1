@@ -820,6 +820,69 @@ Start-Sleep 7200
     $r = AP -t local events --around $at --all-logs --provider $newest.ProviderName --id $newest.Id
     Check 'events --around --all-logs: searches every log that holds events' ($r.Code -eq 0 -and $r.Out -match 'searched \d+ logs that hold events' -and $r.Out -match "(?m)^\s+1\s+Sys $([regex]::Escape($newest.ProviderName))#$($newest.Id) \(") $r.Out
 
+    # What cannot be meant is refused with exit 2, not ignored or answered with nothing.
+    foreach ($c in @(
+            @('events --id abc', @('events', '--id', 'abc')), @('events --level errror', @('events', '--level', 'errror')), @('events --before without --around', @('events', '--before', '3m')),
+            @('events with a pattern that cannot be read', @('events', '--grep', '(')), @('reg --view x86', @('reg', 'HKCU\Software', '--view', 'x86')),
+            @('envsnap --dir of a folder that is not there', @('envsnap', '--dir', "$work\no-such-folder")), @('envsnap --reg of a key that is not there', @('envsnap', '--reg', 'HKCU\Software\NoSuchKeyForVerifyZz')),
+            @('devices --pcie --grep', @('devices', '--pcie', '--grep', 'x')), @('devices --for without off', @('devices', '--for', '10s')), @('svc --running --stopped', @('svc', '--running', '--stopped')))) {
+        $words = $c[1]
+        $r = AP -t local @words
+        Check "$($c[0]): refused" ($r.Code -eq 2 -and $r.Out -match 'Nothing was done|No snapshot was made') "$($r.Code) $($r.Out)"
+    }
+    $r = AP -t local events --since '30d' --level info --log System --max 1
+    Check 'events: a list that was cut says so' ($r.Out -match 'only the newest 1 events') $r.Out
+    $r = AP -t local events --around $at --log System --level info --provider $newest.ProviderName --id $newest.Id --grep 'no-such-text-for-verify-zz'
+    Check 'events --around --grep: the pattern counts' ($r.Out -match "only events that match 'no-such-text-for-verify-zz'" -and $r.Out -notmatch "Sys $([regex]::Escape($newest.ProviderName))#$($newest.Id) \(") $r.Out
+
+    # Two events are folded into one line only when that line says what both say: two whose texts part after the 70th character.
+    $flat = { param($t) ("$t" -replace '\s+', ' ').Trim() }
+    $alike = Get-WinEvent -LogName Application -MaxEvents 1000 -ErrorAction SilentlyContinue | Where-Object { $_.TimeCreated -ge $since30 -and $_.Message -and $_.Message -notmatch '[\u200E\u200F]' } |
+        ForEach-Object { $t = & $flat $_.Message; if ($t.Length -gt 100) { [pscustomobject]@{ Provider = $_.ProviderName; Id = $_.Id; Level = $_.Level; Start = $t.Substring(0, 70); Text = $t.Substring(0, [Math]::Min(200, $t.Length)) } } } |
+        Group-Object Provider, Id, Level, Start | Where-Object { @($_.Group | Select-Object -ExpandProperty Text -Unique).Count -gt 1 } | Select-Object -First 1
+    if ($alike) {
+        $one = $alike.Group[0]
+        $r = AP -t local events --log Application --provider $one.Provider --id $one.Id --level info --since '30d' --max 1000
+        $lines = @($r.Out -split "`n" | Where-Object { (& $flat $_).Contains($one.Start) })
+        Check 'events: two texts that part after 70 characters are two lines' ($lines.Count -ge @($alike.Group | Select-Object -ExpandProperty Text -Unique).Count) "$($one.Provider)#$($one.Id): $($lines.Count) lines for $(@($alike.Group | Select-Object -ExpandProperty Text -Unique).Count) texts"
+    } else { Write-Host '  skipped: no two events in the Application log that differ only after 70 characters' -ForegroundColor Yellow }
+
+    # The app whose last crash is the oldest is found by its name, whatever crashed after it.
+    $crashed = @(Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'Application Error'; Id = 1000 } -ErrorAction SilentlyContinue | Where-Object { $_.TimeCreated -ge $since30.AddHours(1) } | ForEach-Object { [pscustomobject]@{ App = "$($_.Properties[0].Value)"; At = $_.TimeCreated } })
+    $oldest = $crashed | Group-Object App | ForEach-Object { $_.Group | Sort-Object At | Select-Object -Last 1 } | Sort-Object At | Select-Object -First 1
+    if ($oldest -and @($crashed | Select-Object -ExpandProperty App -Unique).Count -gt 1) {
+        $r = AP -t local crashes --since '30d' --max 1 $oldest.App
+        Check 'crashes <name>: found behind newer crashes of other programs, also with --max 1' ($r.Code -eq 0 -and $r.Out -match "(?m)^\d\d-\d\d \d\d:\d\d:\d\d \S+\s+$([regex]::Escape($oldest.App))") "$($oldest.App) $($oldest.At) / $($r.Out)"
+        $r = AP -t local crashes --since '30d' --max 1
+        Check 'crashes: a list that was cut says so' ($r.Out -match 'only the newest 1 ') $r.Out
+    } else { Write-Host '  skipped: fewer than two programs crashed in the last 30 days' -ForegroundColor Yellow }
+
+    # A registry key's name can hold a slash; a slash is a separator only when there is no such key.
+    if (Test-Path 'Registry::HKEY_CLASSES_ROOT\MIME\Database\Content Type') {
+        $slashKey = [Microsoft.Win32.Registry]::ClassesRoot.OpenSubKey('MIME\Database\Content Type').GetSubKeyNames() | Where-Object { $_ -match '^\w+/\w+$' } | Select-Object -First 1
+        if ($slashKey) {
+            $r = AP -t local reg "HKCR\MIME\Database\Content Type\$slashKey"
+            Check 'reg: a key with / in its name' ($r.Code -eq 0 -and $r.Out.Contains("\Content Type\$slashKey]")) $r.Out
+        }
+    }
+    $r = AP -t local reg 'HKLM/SOFTWARE/Microsoft/Windows NT/CurrentVersion' --depth 0
+    Check 'reg: / as the separator' ($r.Code -eq 0 -and $r.Out -match "CurrentBuildNumber = $($os.BuildNumber)") $r.Out
+
+    # sys lists the graphics cards that are there, not what the registry remembers of ones that are gone.
+    $gpuClass = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}'
+    $gpuNow = @(Get-PnpDevice -Class Display -PresentOnly -ErrorAction SilentlyContinue | ForEach-Object { (Get-PnpDeviceProperty -InstanceId $_.InstanceId -KeyName DEVPKEY_Device_Driver -ErrorAction SilentlyContinue).Data } | Where-Object { $_ })
+    $gpuKeys = @($gpuNow | ForEach-Object { Get-ItemProperty "$gpuClass\$(($_ -split '\\')[-1])" -ErrorAction SilentlyContinue })
+    $gpuLines = @((AP -t local sys).Out -split "`n" | Where-Object { $_ -match '^gpu\s' })
+    Check 'sys: every graphics card it lists is present' ($gpuLines.Count -le [Math]::Max(1, $gpuKeys.Count) -and @($gpuLines | Where-Object { $l = $_; $gpuKeys.Count -gt 0 -and -not ($gpuKeys | Where-Object { $_.DriverDesc -and $l.Contains($_.DriverDesc) }) }).Count -eq 0) "$($gpuKeys.DriverDesc -join ', ') / $($gpuLines -join ' | ')"
+
+    # A driver's date is a day, the same in every time zone: the one written in its registry entry.
+    $dated = $gpuKeys | Where-Object { $_.DriverDate -match '^(\d+)-(\d+)-(\d{4})$' } | Select-Object -First 1
+    if ($dated) {
+        [void]($dated.DriverDate -match '^(\d+)-(\d+)-(\d{4})$'); $day = '{0}-{1:00}-{2:00}' -f $Matches[3], [int]$Matches[1], [int]$Matches[2]
+        $r = AP -t local devices --class Display --long
+        Check 'devices --long: the driver''s date is the day its registry entry names' ($r.Out -match "(?m)^\s+driver\s.* dated $day") "$($dated.DriverDate) / $($r.Out)"
+    }
+
     # boots against the events Windows logged: one start per Kernel-General 12 (plus a fast startup or a resume
     # from hibernation, a Kernel-Boot 27 without one), one unexpected end per Kernel-Power 41 or EventLog 6008.
     $kb27 = & $sysEvents 'Microsoft-Windows-Kernel-Boot' 27
@@ -2840,6 +2903,24 @@ Write-Output 'script-done'
                 # Closing the start screen's window asks for this: it must never cut off a connected PC,
                 # and with nothing connected it must leave no process behind (the exe stays locked otherwise).
 
+                # ------------------------------------------------------------------ refused before anything is touched
+                $r = AP envsnap --save verify-missing --dir "$work\no-such-folder"
+                Check 'envsnap --save with a folder that is not there: says that it counts as empty' ($r.Code -eq 0 -and $r.Out -match '(?m)^! --dir .*no-such-folder does not exist on the target: it counts as empty') "$($r.Code) $($r.Out)"
+                foreach ($c in @(@('trace --files without start', @('trace', '--files')), @('trace with a pattern that cannot be read', @('trace', '--grep', '(')),
+                        @('crashdumps --full without on', @('crashdumps', '--full')), @('crashdumps off --no-autoreboot', @('crashdumps', 'off', '--no-autoreboot')), @('crashdumps on with two programs', @('crashdumps', 'on', 'a.exe', 'b.exe')))) {
+                    $words = $c[1]
+                    $r = AP @words
+                    Check "$($c[0]): refused" ($r.Code -eq 2 -and $r.Out -match 'Nothing was (done|changed)') "$($r.Code) $($r.Out)"
+                }
+                $dumpsKey = 'HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps'
+                $dumpsBefore = Test-Path $dumpsKey
+                $r = AP crashdumps on 'C:\Some Folder\ApVerifyNoSuch.exe'
+                if ($r.Code -eq 0) {
+                    Check 'crashdumps on <path>: the setting is under the program''s file name' (Test-Path "$dumpsKey\ApVerifyNoSuch.exe") $r.Out
+                    $r = AP crashdumps off ApVerifyNoSuch
+                    Check 'crashdumps off: what was turned on is gone, and nothing else' ($r.Code -eq 0 -and $r.Out -match 'reverted: automatic crash dumps \(ApVerifyNoSuch\.exe\)' -and -not (Test-Path "$dumpsKey\ApVerifyNoSuch.exe") -and (Test-Path $dumpsKey) -eq $dumpsBefore) $r.Out
+                } else { Check 'crashdumps on: refused only without administrator rights' ($r.Code -eq 2 -and $r.Out -match 'needs agentprobe elevated') "$($r.Code) $($r.Out)" }
+
                 # ------------------------------------------------------------------ trace: failed DNS lookups and TCP connects
                 # Windows lets a standard user trace DNS and TCP on recent builds and refuses the kernel file and registry
                 # providers; elevated, all of it is traced. Either way the answer must say what was not traced.
@@ -2902,6 +2983,10 @@ Start-Sleep 60
                 $r = AP trace start $thrower.Id --exceptions --stacks
                 if ($r.Code -eq 0 -and $r.Out -match 'tracing what fails \(\.NET exceptions\)') {
                     Start-Sleep 4   # several throws, and ETW delivers events up to a second or two late
+                    foreach ($words in @(@('trace', 'start', '--files', '--stacks'), @('trace', 'start', '--max', '3'))) {
+                        $r = AP @words
+                        Check "$($words -join ' '): refused, and the running trace goes on" ($r.Code -eq 2 -and (AP trace --max 5).Code -eq 0) "$($r.Code) $($r.Out)"
+                    }
                     $r = AP trace stop
                     Check 'trace --exceptions --stacks: the exception and the top frames of where it was first thrown, named from the live process' ($r.Out -match "(?m)^EXCEPTION THROWN\s+\d+(\s+\d+\+?)?\s+powershell\.exe\s+\.NET throw\s+System\.IO\.FileNotFoundException: " -and $r.Out -match '(?m)^where each was first thrown' -and $r.Out -match '(?m)^\s+at System\.IO\.(__Error|FileStream|File)\.' -and $r.Out -match "pid $($thrower.Id) was paused for \d+ ms" -and $r.Out -match "(?m)^first \.NET exception seen: powershell\.exe \($($thrower.Id)\) thrown \S+ after the start") $r.Out
                 } else {

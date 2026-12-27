@@ -95,7 +95,9 @@ internal sealed unsafe partial class AccessTracer : IDisposable
 
     private static uint _lastTdhError;
 
-    public long Lost;
+    private long LostEvents;
+    private long LostBuffers;
+    private const int MostPlaces = 50000;
 
     public string Description => (_filter.Count > 0 ? string.Join(", ", _filter) : "all processes") +
                                  (Files && Registry && Network && Exceptions ? "" : " (" + string.Join(", ", new[] { Files ? "files" : null, Registry ? "registry" : null, Network ? "network" : null, Exceptions ? ".NET exceptions" : null }.Where(x => x != null)) + " only)");
@@ -311,13 +313,7 @@ internal sealed unsafe partial class AccessTracer : IDisposable
 
     private void Stop()
     {
-        var size = 120 + ((SessionName.Length + 1) * 2);
-        var props = (byte*)NativeMemory.AllocZeroed((nuint)size);
-        *(uint*)props = (uint)size;
-        *(uint*)(props + 116) = 120;
-        ControlTraceW(_session, null, props, 1); // EVENT_TRACE_CONTROL_STOP
-        Lost = *(uint*)(props + 88);
-        NativeMemory.Free(props);
+        Control(1); // EVENT_TRACE_CONTROL_STOP
         if (_trace != ulong.MaxValue) CloseTrace(_trace);
         _trace = ulong.MaxValue;
     }
@@ -549,7 +545,7 @@ internal sealed unsafe partial class AccessTracer : IDisposable
 
     private void Burst(int pid, string what, DateTime at)
     {
-        if (_failures.Count > 50000) return; // as Count: enough to report
+        if (_failures.Count > MostPlaces) return; // as Count: enough to report
         var process = _processes.TryGetValue(pid, out var p) ? p.name : pid.ToString();
         var times = _throwTimes.GetOrAdd((process, what), _ => []);
         lock (times)
@@ -581,7 +577,7 @@ internal sealed unsafe partial class AccessTracer : IDisposable
 
     private void Count(int pid, string kind, string path, uint status)
     {
-        if (_failures.Count > 50000) return; // enough to report; do not grow without bound
+        if (_failures.Count > MostPlaces) return; // enough to report (which says so); do not grow without bound
         var process = _processes.TryGetValue(pid, out var p) ? p.name : pid.ToString();
         _failures.AddOrUpdate((process, kind, path, status), 1, (_, n) => n + 1);
     }
@@ -629,23 +625,37 @@ internal sealed unsafe partial class AccessTracer : IDisposable
         }
     }
 
-    /// <summary>Events the session had to drop because they arrived faster than they could be read.</summary>
-    private long QueryLost()
+    /// <summary>
+    /// Asks the session about itself (0) or stops it (1). Both answer with what it had to drop because it came faster
+    /// than it could be read, which is kept: the report after a stop needs it too.
+    /// </summary>
+    private void Control(uint control)
     {
-        if (_session == 0) return Lost;
         var size = 120 + ((SessionName.Length + 1) * 2);
         var props = (byte*)NativeMemory.AllocZeroed((nuint)size);
         try
         {
             *(uint*)props = (uint)size;
             *(uint*)(props + 116) = 120;
-            if (ControlTraceW(_session, null, props, 0) == 0) Lost = *(uint*)(props + 88) + (long)*(uint*)(props + 100); // EventsLost + RealTimeBuffersLost
-            return Lost;
+            if (ControlTraceW(_session, null, props, control) != 0) return;
+            LostEvents = Math.Max(LostEvents, *(uint*)(props + 88));   // EventsLost
+            LostBuffers = Math.Max(LostBuffers, *(uint*)(props + 100)); // RealTimeBuffersLost
         }
         finally
         {
             NativeMemory.Free(props);
         }
+    }
+
+    /// <summary>What makes the report incomplete, for its first line; "" when nothing is missing.</summary>
+    private string Incomplete()
+    {
+        if (_session != 0) Control(0);
+        var lost = new[] { LostEvents > 0 ? $"{LostEvents} events" : "", LostBuffers > 0 ? $"{LostBuffers} buffers of events" : "" }.Where(x => x.Length > 0).ToList();
+        var why = new List<string>();
+        if (lost.Count > 0) why.Add($"{string.Join(" and ", lost)} were dropped under load");
+        if (_failures.Count > MostPlaces) why.Add($"counting stopped at {MostPlaces} distinct places");
+        return why.Count > 0 ? $"; ! INCOMPLETE: {string.Join(", and ", why)}, so failures may be missing below (trace one process, or fewer kinds)" : "";
     }
 
     private static ulong Pointer(byte* record, string property)
@@ -783,25 +793,12 @@ internal sealed unsafe partial class AccessTracer : IDisposable
         _ => $"0x{status:X8}",
     };
 
-    public string Report(string? grep, string? statusFilter, int max, TextWriter err)
+    public string Report(System.Text.RegularExpressions.Regex? re, string? statusFilter, int max)
     {
-        System.Text.RegularExpressions.Regex? re = null;
-        if (grep != null)
-        {
-            try
-            {
-                re = new System.Text.RegularExpressions.Regex(grep, System.Text.RegularExpressions.RegexOptions.IgnoreCase);
-            }
-            catch (ArgumentException ex)
-            {
-                err.WriteLine("bad --grep pattern: " + ex.Message);
-            }
-        }
-
         var all = _failures.Select(kv => (kv.Key.process, kv.Key.kind, kv.Key.path, kv.Key.status, count: kv.Value)).ToList();
         var sb = new StringBuilder();
         var age = DateTime.UtcNow - StartedUtc;
-        sb.Append($"tracing {Description} for {Format.Duration(age)}: {Events} events seen, {all.Sum(f => f.count)} failures in {all.Count} distinct places" +
+        sb.Append($"tracing {Description} for {Format.Duration(age)}: {Events} events seen, {all.Sum(f => f.count)} failures in {all.Count} distinct places" + Incomplete() +
                   (age < TimeSpan.FromSeconds(5) ? " (events come about a second after they happen: the last second may be missing)" : "") + "\n");
         if (NotTraced.Length > 0) sb.Append($"NOT traced: {NotTraced}. Failures of those kinds are missing from this report, not absent.\n");
         // From when on each watched process's exceptions were seen: one thrown before its runtime took the trace is not.
@@ -818,12 +815,9 @@ internal sealed unsafe partial class AccessTracer : IDisposable
 
         if (Ports && WithoutPort() is { Count: > 0 } none && _filter.Count > 0)
             sb.Append($"no exceptions can be seen of {string.Join(", ", none.Take(6))}{(none.Count > 6 ? $" and {none.Count - 6} more" : "")}: not .NET Core 3 or later (.NET Framework needs agentprobe elevated on the target)\n");
-        var lost = QueryLost();
-        var lostNote = lost > 0 ? $"[{lost} events/buffers were dropped under load, so accesses may be missing from this report]\n" : "";
         if (all.Count == 0)
         {
             sb.Append(Events == 0 ? "no events yet: is the process running, and did it do anything since `trace start`?\n" : $"no failure of what was traced ({Traced}) by the watched processes was seen\n");
-            sb.Append(lostNote);
             return sb.ToString();
         }
 
@@ -838,6 +832,12 @@ internal sealed unsafe partial class AccessTracer : IDisposable
         static int Rank(uint s) => s is 0xC0000022 or 0xC0000043 or 0xC0000061 or 0xC000007F or 0xC00000A2 or 0xC0000054 or 0xC0000236 or 0xC00000B5 or 0xC000023C or 0xC000023D or 0xC000023F ? 0
             : s is 0xC0000034 or 0xC000003A or 0xC000000F or 9501 ? 2 : 1;
         var ordered = rows.OrderBy(f => Rank(f.status)).ThenBy(f => f.kind.StartsWith("reg", StringComparison.Ordinal)).ThenByDescending(f => f.count).ToList();
+        if (ordered.Count == 0)
+        {
+            sb.Append($"none of the {all.Count} places matches {string.Join(" and ", new[] { re != null ? $"--grep {re}" : "", statusFilter != null ? $"--status {statusFilter}" : "" }.Where(x => x.Length > 0))}\n");
+            return sb.ToString();
+        }
+
         // Exceptions an async method threw again on its way up: their throws, and in how many bursts they came.
         var shown = ordered.Take(max).ToList();
         var bursts = shown.ToDictionary(f => f, f => f.status == 0xE0434352 ? Bursts(f.process, f.path, f.count) : null);
@@ -854,7 +854,6 @@ internal sealed unsafe partial class AccessTracer : IDisposable
             sb.Append("BURSTS: throws of the same exception within 0.1 s of a burst's first count once. An async method throws an exception again at each await it passes on its way up, within milliseconds: then each burst is likely one failure thrown about N/BURSTS times. BURSTS is an estimate of the failures: ones less than 0.1 s apart count together, and one whose throws take longer than 0.1 s counts more than once.\n");
         if (ordered.Count > max) sb.Append($"… {ordered.Count - max} more places (--grep <text>, --status denied|notfound, or --max N)\n");
         if (Stacks) sb.Append(ThrowSites(ordered.Take(max).Where(f => f.status == 0xE0434352).Select(f => (f.process, f.path)).ToList()));
-        sb.Append(lostNote);
         return sb.ToString();
     }
 
@@ -1033,16 +1032,29 @@ internal static class AccessTraceTools
     {
         var a = ArgParser.Parse(args, "files", "registry", "network", "exceptions", "stacks", "ports", "debug");
         var sub = a.Positionals.Count > 0 ? a.Positionals[0].ToLowerInvariant() : "report";
-        var max = a.GetInt("max", 40); // before anything is stopped: a bad value refuses the whole command
+        // Before anything is stopped: a bad value refuses the whole command, and a running trace goes on.
+        var max = EventTools.AtLeastOne(a, "max", 40);
+        var re = EventTools.Pattern(a);
+        if (sub == "start") EventTools.Refuse(a, "that filters the report (`trace`, `trace stop`), not what is traced.", "grep", "status", "max");
+        else EventTools.Refuse(a, "what is traced is chosen with `trace start`.", "files", "registry", "network", "exceptions", "stacks", "ports");
         var tracer = ctx.Runtime.Tracer;
         switch (sub)
         {
             case "start":
             {
-                tracer?.Dispose();
                 var everything = !a.Flag("files") && !a.Flag("registry") && !a.Flag("network") && !a.Flag("exceptions");
                 if (a.Flag("stacks") && !(everything || a.Flag("exceptions"))) return ctx.Fail("trace: --stacks is about .NET exceptions: it goes with --exceptions (or with tracing everything).");
                 if (a.Flag("ports") && !a.Flag("exceptions")) return ctx.Fail("trace: --ports is about .NET exceptions: it goes with --exceptions.");
+
+                // Only now, with nothing left to refuse: there is one trace at a time, so the running one ends here.
+                if (tracer != null)
+                {
+                    tracer.Dispose();
+                    ctx.Runtime.Tracer = null;
+                    ctx.Runtime.Audit.Write("access trace stopped for a new one: " + tracer.Description);
+                    ctx.Out.WriteLine($"[the trace of {tracer.Description} that was running was stopped, its report is gone]");
+                }
+
                 tracer = new AccessTracer(a.Positionals.Skip(1).ToList(), everything || a.Flag("files"), everything || a.Flag("registry"), everything || a.Flag("network"), everything || a.Flag("exceptions"), a.Flag("stacks"), a.Flag("ports"));
                 var error = tracer.Start();
                 if (error != null)
@@ -1076,7 +1088,7 @@ internal static class AccessTraceTools
             case "stop":
                 if (tracer == null) return ctx.Fail("trace: not running.");
                 tracer.Dispose();
-                ctx.Out.Write(tracer.Report(a.Get("grep"), a.Get("status"), max, ctx.Err));
+                ctx.Out.Write(tracer.Report(re, a.Get("status"), max));
                 ctx.Out.WriteLine("trace stopped");
                 ctx.Runtime.Tracer = null;
                 return 0;
@@ -1086,10 +1098,11 @@ internal static class AccessTraceTools
                 if (a.Flag("debug"))
                 {
                     foreach (var kv in tracer.Stats.OrderByDescending(kv => kv.Value).Take(40)) ctx.Out.WriteLine($"{kv.Value,8}  {kv.Key}");
+                    if (tracer.Stats.Count > 40) ctx.Out.WriteLine($"… {tracer.Stats.Count - 40} rarer kinds not shown");
                     return 0;
                 }
 
-                ctx.Out.Write(tracer.Report(a.Get("grep"), a.Get("status"), max, ctx.Err));
+                ctx.Out.Write(tracer.Report(re, a.Get("status"), max));
                 return 0;
 
             default:

@@ -22,6 +22,8 @@ internal static unsafe partial class DeviceTools
         public DateTime? Until;
         public Action Undo = () => { };
         public Timer? Timer;
+        public bool Done; // switched on again (or gone), so there is nothing left to do
+        public string? Outcome; // what was wrong with it then
     }
 
     private static readonly List<SwitchedOff> Off = [];
@@ -67,7 +69,7 @@ internal static unsafe partial class DeviceTools
             // Only what this session switched off: a device somebody disabled on purpose is not ours to enable.
             if (ours == null) return ctx.Fail($"devices on: \"{d.Name}\" was not switched off by this session{(d.Problem == 22 ? ": somebody disabled it, and it stays that way" : "")}. Nothing was changed.");
             var problem = Enable(ours, ctx.Runtime);
-            ctx.Runtime.Audit.Write($"device on: {d.Name}");
+            AuditOn(ctx.Runtime, d.Name, problem);
             if (problem != null) return ctx.Fail($"devices on: \"{d.Name}\": {problem}");
             ctx.Out.WriteLine($"on again: {d.Name} (it was off for {Format.Duration(DateTime.UtcNow - ours.SinceUtc)})");
             return 0;
@@ -90,7 +92,11 @@ internal static unsafe partial class DeviceTools
 
         var entry = new SwitchedOff { Id = d.Id, Name = d.Name, SinceUtc = DateTime.UtcNow, Until = time is { } x ? DateTime.UtcNow + x : null };
         var runtime = ctx.Runtime;
-        entry.Undo = () => Enable(entry, runtime);
+        entry.Undo = () =>
+        {
+            // Thrown, so that the end of the session says "NOT ... (why)" and not that it was put back.
+            if (Enable(entry, runtime) is { } problem) throw new InvalidOperationException(problem);
+        };
         lock (Off) Off.Add(entry);
         runtime.AddUndo($"device \"{d.Name}\" (switched off)", entry.Undo);
         runtime.Audit.Write($"device off: {d.Name}{(time is { } w ? $", for {Format.Duration(w)}" : "")}");
@@ -98,8 +104,10 @@ internal static unsafe partial class DeviceTools
         {
             entry.Timer = new Timer(_ =>
             {
+                lock (Off)
+                    if (!Off.Contains(entry)) return; // `devices on` or the end of the session was first
                 var problem = Enable(entry, runtime);
-                runtime.Audit.Write($"device on: {entry.Name}");
+                AuditOn(runtime, entry.Name, problem);
                 lock (Off) OnAgain.Add(problem == null ? $"device \"{entry.Name}\" is on again since {Format.Time(DateTime.UtcNow)}" : $"device \"{entry.Name}\" could NOT be switched on again: {problem}");
             }, null, wait, Timeout.InfiniteTimeSpan);
         }
@@ -110,18 +118,39 @@ internal static unsafe partial class DeviceTools
         return 0;
     }
 
-    /// <summary>Switches a device on again, once: by the timer, by `devices on` or at the end of the session, whichever comes first.</summary>
+    /// <summary>The line in the activity log once it is known what became of it.</summary>
+    private static void AuditOn(TargetRuntime runtime, string name, string? problem)
+        => runtime.Audit.Write(problem == null ? $"device on: {name}" : $"device NOT on again as it was: {name}: {problem}");
+
+    /// <summary>
+    /// Switches a device on again, once: by the timer, by `devices on` or at the end of the session, whichever comes
+    /// first; one that comes while another is at it waits and gets the same answer. When Windows refuses, the device
+    /// is still off: it stays on the list, so that `devices on` and the end of the session try again.
+    /// </summary>
+    /// <returns>Null when the device works again, else what is wrong.</returns>
     private static string? Enable(SwitchedOff entry, TargetRuntime runtime)
     {
-        lock (Off)
-            if (!Off.Remove(entry)) return null;
-        entry.Timer?.Dispose();
-        runtime.RemoveUndo(entry.Undo);
-        uint node;
-        fixed (char* id = entry.Id)
-            if (CM_Locate_DevNode(out node, id, 0) != 0) return "it is not there any more (unplugged meanwhile?)";
-        var rc = CM_Enable_DevNode(node, 0);
-        if (rc != 0) return $"Windows refused (CONFIGRET 0x{rc:X}); Device Manager or a restart of the PC brings it back";
+        lock (entry)
+        {
+            if (entry.Done) return entry.Outcome;
+            entry.Timer?.Dispose();
+            uint node, rc = 0;
+            bool gone;
+            fixed (char* id = entry.Id) gone = CM_Locate_DevNode(out node, id, 0) != 0;
+            if (!gone) rc = CM_Enable_DevNode(node, 0);
+            if (rc != 0) return $"it is still OFF: Windows refused to enable it (CONFIGRET 0x{rc:X}). `devices on` tries again; Device Manager or a restart of the PC brings it back too";
+
+            entry.Outcome = gone ? "it is not there any more (unplugged meanwhile?)" : Started(node);
+            entry.Done = true;
+            lock (Off) Off.Remove(entry);
+            runtime.RemoveUndo(entry.Undo);
+            return entry.Outcome;
+        }
+    }
+
+    /// <summary>Waits until an enabled device's driver has started; null when it has, else what is wrong.</summary>
+    private static string? Started(uint node)
+    {
         for (var i = 0; i < 50; i++) // its driver starts in the background
         {
             if (CM_Get_DevNode_Status(out var status, out var problem, node, 0) == 0)
