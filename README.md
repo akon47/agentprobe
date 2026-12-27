@@ -111,7 +111,8 @@ behind a router or on a larger VPN is not found that way; start it with the addr
 - **Compact answers.** `agentprobe proc MyApp` is ten lines: path, command line, user, bitness, memory and peaks,
   handles, GDI/USER objects, windows, children. The equivalent PowerShell is a paragraph of code and a page of output.
 - **Filtering happens on the tested PC.** `--grep`, `--tail`, `--since`, `--top` send back only what matters.
-- **Incremental reads.** `logs`, `dbg` and `read --new` return only what is new since the previous call.
+- **Incremental reads.** `logs`, `dbg` and `read --new` return only what is new since the previous call. A log that was
+  replaced meanwhile (rotated) is read from its first line, and the answer says so.
 - **Trends instead of samples.** `watch` answers "private bytes 210M→480M, +22M/min, steady growth: LIKELY LEAK"
   in one line, after one call.
 - **Blocking waits.** `wait --window "Setup" --timeout 60s` replaces a polling loop, also for a control:

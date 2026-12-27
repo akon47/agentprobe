@@ -193,7 +193,8 @@ What `ui` leaves out, to keep it short:
   many are not. `--items` lists them all, `--grep` finds one.
 - the text inside a button, menu item or list item that only repeats its name (`--all` has it).
 - what did not change: `ui <window> --diff` prints only the controls that appeared, went or read differently since
-  your last `ui` of that window.
+  your last `ui` of that window. (With the same `--depth`, `--max`, `--all` and `--items` as that one: otherwise the
+  whole window is listed.)
 
 Every action answers with what it did and what changed in the moment after (about a second):
 
@@ -228,7 +229,7 @@ scale in its first line: an app's own sizes (its code, settings or log) are then
 window marked `scaled` is one that Windows enlarges as a picture because its program does not scale itself.
 `type <text>` types literally, apart from `--no-watch` (`type -- <text>` types even that; use `key enter` /
 `key tab` for those keys). A word by which other commands pick a window (`--window`, `--pid`) is refused before
-anything is typed: `type` goes to the window in front. `key ctrl+s` presses keys; `focus <title>` brings the
+anything is typed: `type` goes to the window in front. `key ctrl+s` presses keys (the plus key is `plus`: `key ctrl+plus`); `focus <title>` brings the
 window forward when a control has no name to act on. Prefer `windows` and `wait --window` over screenshots when you only need to know that
 something appeared.
 
@@ -237,7 +238,9 @@ from: agentprobe's own window on the target often lies over the app. `click` and
 input, and with `--window <title>` refuse when another window is in front (`--raise` brings the named one forward
 first; `focus <title>` does the same on its own). `ui rclick`, `ui dblclick` and `ui tap` check this by themselves.
 No input tool acts on agentprobe's own window: a click, touch, drag or scroll at a point on it is refused, and so are
-`type` and `key` while it is the foreground window. The answer says so; `focus` the app and repeat. A bug that only
+`type` and `key` while it is the foreground window. The answer says so; `focus` the app and repeat. Input to a window
+of an elevated program is refused when agentprobe is not elevated (Windows would drop it without an error):
+`elevate` first. `focus` exits 1 when Windows did not bring the window to the front. A bug that only
 shows with a finger needs `touch`, not `click`: the mouse does not reproduce it. Many touch apps start to drag an
 item (reorder a list, tear off a tab) only after the finger rests a moment, and scroll when it moves at once:
 `touch drag x1 y1 x2 y2 --hold 600ms` rests that long before it moves. `windows --hwnd <title>` gives a
@@ -320,8 +323,8 @@ agentprobe wait --idle MyApp --below 25                              # "finished
   process (a game overlay, the hook of a sound or input tool, some security software) cannot get into an elevated
   one; drag and drop from Explorer does not reach it; it sees other mapped drives. A fault that needs one of
   those shows in the person's copy and never in yours. `start --unelevated --exe <path>` (or `--lnk`) starts the
-  program with the rights of the desktop shell, as the Start menu does, and says which rights it got; what it
-  writes is not captured. To see what differs between two copies: `modules <pid> --diff <other pid>` lists the
+  program with the rights of the desktop shell, as the Start menu does, and says which rights it got; it gets that
+  person's environment, with `--env` on top, and what it writes is not captured. To see what differs between two copies: `modules <pid> --diff <other pid>` lists the
   DLLs only one of them has. `triage <app>` names the DLLs in the app's process that come from outside its own
   folder, Windows and .NET (its `foreign` line): a lead, not a verdict, as a plug-in of the app looks the same.
 - A .NET app that shows no window, writes no log and leaves nothing in `crashes` or `events` failed in its host,

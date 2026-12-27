@@ -101,9 +101,9 @@ internal sealed class Table
     public override string ToString()
     {
         var widths = new int[_headers.Length];
-        for (var i = 0; i < widths.Length; i++) widths[i] = _headers[i].Length;
+        for (var i = 0; i < widths.Length; i++) widths[i] = Cells(_headers[i]);
         foreach (var r in _rows)
-            for (var i = 0; i < widths.Length; i++) widths[i] = Math.Max(widths[i], r[i].Length);
+            for (var i = 0; i < widths.Length; i++) widths[i] = Math.Max(widths[i], Cells(r[i]));
 
         var sb = new StringBuilder();
         Append(sb, _headers, widths);
@@ -111,13 +111,17 @@ internal sealed class Table
         return sb.ToString();
     }
 
+    // In columns of a console, where a Korean letter takes two: a user or window name would push its line out of the table.
+    private static int Cells(string text) => Controller.Home.Cells(text);
+
     private void Append(StringBuilder sb, string[] cells, int[] widths)
     {
         for (var i = 0; i < cells.Length; i++)
         {
             var last = i == cells.Length - 1;
-            if (_rightAlign[i]) sb.Append(cells[i].PadLeft(widths[i]));
-            else sb.Append(last ? cells[i] : cells[i].PadRight(widths[i]));
+            var padding = widths[i] - Cells(cells[i]);
+            if (_rightAlign[i]) sb.Append(' ', padding).Append(cells[i]);
+            else sb.Append(cells[i]).Append(' ', last ? 0 : padding);
             if (!last) sb.Append("  ");
         }
 
