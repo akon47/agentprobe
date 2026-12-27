@@ -22,6 +22,7 @@ internal sealed class FolderChanges : IDisposable
     private readonly List<FileSystemWatcher> _watchers = [];
     private readonly Dictionary<string, Entry> _entries = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, long> _before = new(StringComparer.OrdinalIgnoreCase); // size of each file at the start
+    private readonly HashSet<string> _foldersBefore = new(StringComparer.OrdinalIgnoreCase); // the folders that were there at the start
 
     public FolderChanges(List<string> folders)
     {
@@ -47,15 +48,17 @@ internal sealed class FolderChanges : IDisposable
         var options = new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true, AttributesToSkip = 0 };
         foreach (var folder in folders)
         {
-            foreach (var f in new DirectoryInfo(folder).EnumerateFiles("*", options))
+            foreach (var e in new DirectoryInfo(folder).EnumerateFileSystemInfos("*", options))
             {
-                if (_before.Count >= 300_000)
+                if (_before.Count + _foldersBefore.Count >= 300_000)
                 {
                     SizesPartial = true;
                     return;
                 }
 
-                _before.TryAdd(f.FullName, f.Length);
+                // Folders too: one that is deleted was there before, and is not one that "was made and deleted again".
+                if (e is FileInfo f) _before.TryAdd(f.FullName, f.Length);
+                else _foldersBefore.Add(e.FullName);
             }
         }
     }
@@ -69,6 +72,9 @@ internal sealed class FolderChanges : IDisposable
     public bool SizesPartial { get; }
 
     public long? SizeBefore(string path) => _before.TryGetValue(path, out var size) ? size : null;
+
+    /// <summary>Was this a folder that was there at the start?</summary>
+    public bool FolderBefore(string path) => _foldersBefore.Contains(path);
 
     public List<Entry> Entries()
     {
@@ -85,6 +91,8 @@ internal sealed class FolderChanges : IDisposable
                 var info = new FileInfo(path);
                 if (info.Exists) _before[path] = info.Length;
                 else _before.Remove(path);
+                if (Directory.Exists(path)) _foldersBefore.Add(path);
+                else _foldersBefore.Remove(path);
             }
 
             _entries.Clear();
@@ -197,7 +205,9 @@ internal static class ChangesTools
     {
         var grep = a.Get("grep");
         var all = changes.Entries().Where(e => grep == null || e.Path.Contains(grep, StringComparison.OrdinalIgnoreCase)).ToList();
-        bool Passing(FolderChanges.Entry e) => e.Deleted && changes.SizeBefore(e.Path) == null && !changes.SizesPartial && !Directory.Exists(e.Path);
+        // Made and deleted again in between: gone now, and neither it nor what it was renamed from was there at the
+        // start. A folder that was there, or a file that was renamed first and deleted then, is a deletion.
+        bool Passing(FolderChanges.Entry e) => e.Deleted && e.From == null && changes.SizeBefore(e.Path) == null && !changes.FolderBefore(e.Path) && !changes.SizesPartial && !Directory.Exists(e.Path);
         var passing = all.Where(Passing).ToList();
         var listed = a.Flag("all") ? all : all.Except(passing).ToList();
         string Kind(FolderChanges.Entry e) => Passing(e) ? "x" : e.Deleted ? "-" : e.Created ? "+" : e.From != null && changes.SizeBefore(e.Path) == null ? ">" : "~"; // renamed over a file that was there: that file changed
@@ -211,8 +221,8 @@ internal static class ChangesTools
         foreach (var e in listed.OrderBy(e => e.First).Take(top))
         {
             var info = new FileInfo(e.Path);
-            var before = changes.SizeBefore(e.Path);
-            var size = Directory.Exists(e.Path) ? "(folder)"
+            var before = changes.SizeBefore(e.Path) ?? (e.Deleted && e.From != null ? changes.SizeBefore(e.From) : null); // deleted under its new name: the size it had under the old one
+            var size = Directory.Exists(e.Path) || (e.Deleted && changes.FolderBefore(e.From ?? e.Path)) ? "(folder)"
                 : e.Deleted || !info.Exists ? before is { } was ? Format.Bytes(was) + " before" : ""
                 : before is { } b && b != info.Length ? $"{Format.Bytes(b)} -> {Format.Bytes(info.Length)}" : Format.Bytes(info.Length);
             ctx.Out.WriteLine($"{Kind(e)} {e.Last.ToLocalTime():HH:mm:ss}  {size,-18}  {Short(e.Path)}{(e.From != null ? $"  (was {Short(e.From)})" : "")}");

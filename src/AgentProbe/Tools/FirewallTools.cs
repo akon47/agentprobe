@@ -138,9 +138,22 @@ internal static class FirewallTools
             return ctx.Fail("firewall allow: changing firewall rules needs an elevated target (restart agentprobe there with Run as administrator). Nothing was changed.");
 
         var name = RuleName(path);
-        lock (ctx.Runtime.SessionFirewallRules) ctx.Runtime.SessionFirewallRules.Add(name); // this session's own: gone again at its end, so not a leftover
+        bool fresh;
+        lock (ctx.Runtime.SessionFirewallRules) fresh = ctx.Runtime.SessionFirewallRules.Add(name); // this session's own: gone again at its end, so not a leftover
+        if (!fresh)
+        {
+            // A second rule of the same name would be one more to take back, and the first undo deletes both by
+            // their name: the second undo then fails, and the end of the session reports a rule it could not remove.
+            ctx.Out.WriteLine($"{path} is already allowed in this session (rule \"{name}\"); nothing was added");
+            return 0;
+        }
+
         var (code, text) = await RunAsync(ctx, "netsh.exe", $"advfirewall firewall add rule name=\"{name}\" dir=in action=allow program=\"{path}\" enable=yes profile=any");
-        if (code != 0) return ctx.Fail($"firewall allow: the rule could not be added (netsh exit {code}): {text.Trim()}");
+        if (code != 0)
+        {
+            lock (ctx.Runtime.SessionFirewallRules) ctx.Runtime.SessionFirewallRules.Remove(name); // not made: a second try is not "already allowed"
+            return ctx.Fail($"firewall allow: the rule could not be added (netsh exit {code}): {text.Trim()}");
+        }
         ctx.Runtime.AddUndo($"firewall rule for {Path.GetFileName(path)}", () => RunBlocking("netsh.exe", $"advfirewall firewall delete rule name=\"{name}\""));
         ctx.Runtime.Audit.Write($"firewall: allowed inbound connections to {path} for this session");
         ctx.Out.WriteLine($"allowed inbound connections to {path} (rule \"{name}\"); removed again when the session ends");

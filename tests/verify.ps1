@@ -1132,6 +1132,69 @@ while (-not (Test-Path '__WORK__\tone-go.txt')) { Start-Sleep -Milliseconds 20 }
     $r = AP -t local screenshot --region 0 0 40 30 --stats
     Check 'screenshot --region as four words (PowerShell can split X,Y,W,H): the same as with commas' ($r.Code -eq 0 -and $r.Out -match 'the region 0,0 40x30') "$($r.Code) $($r.Out)"
 
+    # --lines: an open end, lines the file does not have, and what is no range (98- was read as line 98 alone).
+    $r = AP -t local read $file --lines 499-
+    Check 'read --lines 499-: from that line to the end' ($r.Out.Trim() -eq "499: line 499 value=3493`n500: line 500 value=3500") $r.Out
+    $r = AP -t local read $file --lines 600-700
+    Check 'read --lines past the end says how many lines the file has, not "[empty]"' ($r.Out -match 'the file has 500 lines' -and $r.Out -notmatch '\[empty\]') $r.Out
+    $r = AP -t local read $file --lines 98:99
+    Check 'read --lines that is no range is refused' ($r.Code -eq 2 -and $r.Out -match "'98:99' is none of them") "$($r.Code) $($r.Out)"
+
+    # The half of the day in front of the time, as Korean Windows writes it (every one of these was read as AM).
+    $half = Join-Path $work 'half.log'
+    @('2026-01-01 오전 12:01:00 midnight', '2026-01-01 오전 9:05:00 morning', '2026-01-01 오후 12:30:00 noon', '2026-01-01 오후 1:05:03 one', '2026-01-01 PM 1:06:00 two', '2026-01-01 오후 13:07:00 three') | Set-Content $half -Encoding UTF8
+    $seen = @(@('00:00', '01:00'), @('09:00', '10:00'), @('12:00', '13:00'), @('13:00', '14:00')) | ForEach-Object { (([regex]::Matches((AP -t local read $half --between $_[0] $_[1]).Out, '(?m)^\d(?=: )')) | ForEach-Object { $_.Value }) -join '' }
+    Check 'read --between: AM and PM, also in Korean, are read in front of the time too (12 AM is midnight, 12 PM noon)' (($seen -join ' ') -eq '1 2 3 456') ($seen -join ' ')
+
+    # A date of another year, a folder that may not be listed, and values that were passed over without a word.
+    $oldDir = Join-Path $work 'olddates'; New-Item -ItemType Directory "$oldDir\closed" | Out-Null
+    Set-Content "$oldDir\old.txt" 'x'; (Get-Item "$oldDir\old.txt").LastWriteTime = [DateTime]'2019-03-04 05:06:07'
+    Set-Content "$oldDir\closed\in.txt" 'x'
+    Check 'ls and stat: a date of another year is shown with the year' ((AP -t local ls $oldDir).Out -match '2019-03-04 05:06:07\s+old\.txt' -and (AP -t local stat "$oldDir\old.txt").Out -match 'modified\s+2019-03-04 05:06:07') (AP -t local ls $oldDir).Out
+    [void](& icacls "$oldDir\closed" /deny '*S-1-1-0:(RD)')
+    try {
+        $r = AP -t local ls "$oldDir\closed"; $st = AP -t local stat "$oldDir\closed"
+        Check 'ls and stat of a folder that may not be listed: an error, not an empty folder' ($r.Code -ne 0 -and $r.Out -match 'cannot be read' -and $r.Out -notmatch '0 entries' -and $st.Code -ne 0 -and $st.Out -match 'cannot be read' -and $st.Out -notmatch '0 files') "$($r.Code) $($r.Out)`n$($st.Code) $($st.Out)"
+        $r = AP -t local ls $oldDir -r; $st = AP -t local stat $oldDir
+        Check 'ls -r and stat of a folder say how many folders below could not be read, and which' ($r.Code -eq 0 -and $r.Out -match '1 folder below could NOT be read: closed\\' -and $st.Out -match '1 files, .*1 folder below could NOT be read: closed\\') "$($r.Out)`n$($st.Out)"
+    }
+    finally { [void](& icacls "$oldDir\closed" /remove:d '*S-1-1-0') }
+    $r = AP -t local ls $work --glob 'olddates\*.txt'
+    Check 'ls --glob with a folder in it looks in that folder, and names it' ($r.Code -eq 0 -and $r.Out -match 'olddates  \(1 entries' -and $r.Out -match 'old\.txt') "$($r.Code) $($r.Out)"
+    $r = AP -t local ls $work --sort date
+    Check 'ls --sort with an order it does not know is refused' ($r.Code -eq 2 -and $r.Out -match "'date' is none of them") "$($r.Code) $($r.Out)"
+    $r = AP -t local net --pid abc
+    Check 'net --pid that is not a number is refused, not answered with every listener' ($r.Code -eq 2 -and $r.Out -match "--pid wants a whole number; 'abc'" -and $r.Out -notmatch 'LISTEN') "$($r.Code) $($r.Out)"
+    $r = AP -t local locks "$work\no-such-file.txt"
+    Check 'locks: a path that does not exist is said, not "not held open"' ($r.Code -ne 0 -and $r.Out -match 'does not exist' -and $r.Out -notmatch 'not held') "$($r.Code) $($r.Out)"
+
+    # http: a body in a code page, one that is longer than is printed, and a file that cannot be written. The last
+    # two were "no answer" (exit 7) from a service that had answered.
+    $pagePort = 48679
+    $pageScript = Join-Path $work 'pages.ps1'
+    @'
+param([int]$Port)
+$l = New-Object System.Net.HttpListener; $l.Prefixes.Add("http://127.0.0.1:$Port/"); $l.Start()
+while ($true) {
+    $c = $l.GetContext()
+    try {
+        if ($c.Request.Url.AbsolutePath -eq '/big') { $b = New-Object byte[] 1048576; 1..66 | ForEach-Object { $c.Response.OutputStream.Write($b, 0, $b.Length) } }
+        else { $c.Response.ContentType = 'text/plain; charset=euc-kr'; [byte[]]$b = 0xC7, 0xD1, 0xB1, 0xDB; $c.Response.OutputStream.Write($b, 0, 4) }
+        $c.Response.Close()
+    } catch { }   # the client has read enough and hung up
+}
+'@ | Set-Content $pageScript -Encoding UTF8
+    $pages = Start-Process powershell -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Quote $pageScript), '-Port', $pagePort -WindowStyle Hidden -PassThru
+    $script:extra += $pages
+    Wait-Until { $pages.HasExited -or (AP -t local http "http://127.0.0.1:$pagePort/").Code -eq 0 }
+    $r = AP -t local http "http://127.0.0.1:$pagePort/"
+    Check 'http: a body in EUC-KR is read as that' ($r.Code -eq 0 -and $r.Out.Contains('한글') -and $r.Out -notmatch 'not UTF-8') "$($r.Code) $($r.Out)"
+    $r = AP -t local http "http://127.0.0.1:$pagePort/big"
+    Check 'http: a body over the limit is said to be that, not "no answer"' ($r.Code -eq 2 -and $r.Out -match 'answered 200' -and $r.Out -match 'more than 64M' -and $r.Out -notmatch 'no answer') "$($r.Code) $($r.Out)"
+    $r = AP -t local http "http://127.0.0.1:$pagePort/" --save $oldDir
+    Check 'http --save to what cannot be written: that is the error, not "no answer"' ($r.Code -eq 2 -and $r.Out -match 'answered 200' -and $r.Out -match 'cannot be written' -and $r.Out -notmatch 'no answer') "$($r.Code) $($r.Out)"
+    Stop-Process -Id $pages.Id -Force -ErrorAction SilentlyContinue
+
     # What a shortcut starts, compared with what was written into it.
     $lnk = Join-Path $work 'ApVerify Shortcut.lnk'
     $shell = New-Object -ComObject WScript.Shell
@@ -2446,6 +2509,12 @@ public static class DpiScale {
                     $j = (AP -t verify jobs).Out
                     Check 'start --unelevated: the job has the program''s exit code' ($j -match '(?m)^\s*\d+\s+unel\s+\d+\s+exit 0\s') $j
                 }
+                if ($r.Out -match "started with the person's rights \(integrity medium\)") {
+                    # The person's own environment, not the one agentprobe has (AGENTPROBE_INSTANCE is set for this suite only), with --env on top.
+                    [void](AP -t verify start --unelevated --name unelenv --cwd $ws --env APVERIFY_SET=1 --exe "$env:WINDIR\System32\cmd.exe" /c 'set > apverify-env.txt'); [void](AP -t verify wait --job unelenv --timeout 60s)
+                    $set = Get-Content "$ws\apverify-env.txt" -ErrorAction SilentlyContinue
+                    Check 'start --unelevated: the environment is the person''s own, with --env on top' (@($set | Where-Object { $_ -eq 'APVERIFY_SET=1' }).Count -eq 1 -and @($set | Where-Object { $_ -match '^USERPROFILE=.' }).Count -eq 1 -and @($set | Where-Object { $_ -match '^AGENTPROBE_INSTANCE=' }).Count -eq 0) ($set -join "`n")
+                }
                 $r = AP -t verify start --unelevated --name unel2 'Write-Output apverify-unel'
                 Check 'start --unelevated without --exe or --lnk is refused, nothing started' ($r.Code -eq 2 -and $r.Out -match 'goes with --exe or --lnk' -and (AP -t verify jobs).Out -notmatch '(?m)^\s*\d+\s+unel2\s') $r.Out
 
@@ -2669,6 +2738,9 @@ Write-Output 'script-done'
                     $made = @(Get-NetFirewallApplicationFilter -Program $fwApp -ErrorAction SilentlyContinue | Get-NetFirewallRule)
                     Check 'firewall allow adds an enabled inbound allow rule for exactly that program' ($r.Code -eq 0 -and $made.Count -eq 1 -and "$($made[0].Action)" -eq 'Allow' -and "$($made[0].Direction)" -eq 'Inbound' -and "$($made[0].Enabled)" -eq 'True') "$($r.Code) $($r.Out)"
                     Check 'firewall show lists it' ((AP -t verify firewall show $fwApp).Out -match '(?m)^allow\s+yes\s+agentprobe session fwapp\.exe') (AP -t verify firewall show $fwApp).Out
+                    $r = AP -t verify firewall allow $fwApp
+                    $made = @(Get-NetFirewallApplicationFilter -Program $fwApp -ErrorAction SilentlyContinue | Get-NetFirewallRule)
+                    Check 'firewall allow of the same program again: says it is allowed already, and adds no second rule' ($r.Code -eq 0 -and $r.Out -match 'already allowed in this session' -and $made.Count -eq 1) "$($r.Code) $($r.Out) / $($made.Count) rules"
                     [void](New-NetFirewallRule -DisplayName 'agentprobe verify block' -Direction Inbound -Program $fwBlocked -Action Block)
                     $r = AP -t verify firewall allow $fwBlocked
                     $block = Get-NetFirewallRule -DisplayName 'agentprobe verify block'
@@ -2968,6 +3040,101 @@ public static class ApHang {
                 $r = AP -t verify changes off; $r = AP -t verify changes
                 Check 'changes when it is off: says so' ($r.Code -ne 0 -and $r.Out -match 'not on') $r.Out
 
+                # ------------------------------------------------------------------ what running, reading and following used to get wrong
+                # A script of begin/process/end blocks: nothing may follow them, and its exit code still has to be right.
+                $blocks = Join-Path $work 'blocks.ps1'
+                "param([int]`$Code = 0)`r`nbegin { `$t = '}' }`r`nprocess { `"in process `$t`" } # end {`r`nend { 'in end'; cmd /c exit `$Code }" | Set-Content $blocks -Encoding UTF8
+                $r = AP -t verify exec -f $blocks; $r2 = AP -t verify exec -f $blocks -Code 5
+                Check 'exec -f: a script with begin, process and end blocks runs, and its exit code is its last step''s' ($r.Code -eq 0 -and $r.Out -match '(?m)^in process \}$' -and $r.Out -match '(?m)^in end$' -and $r2.Code -eq 5) "$($r.Code) $($r.Out)`n$($r2.Code) $($r2.Out)"
+                $r = AP -t verify exec --shell bash -f $blocks
+                $left = (AP -t verify exec '@(Get-ChildItem -Filter script-*.*).Count').Out.Trim()
+                Check 'exec -f with a shell that does not exist: refused, and no script file is left in the workspace' ($r.Code -eq 2 -and $r.Out -match "Unknown shell 'bash'" -and $left -eq '0') "$($r.Code) $($r.Out) / $left"
+
+                # Options that did nothing are refused, and nothing is run.
+                $jobsBefore = (AP -t verify jobs).Out -split "`n" | Where-Object { $_ -match '^\s*\d+\s' } | Measure-Object | ForEach-Object Count
+                $refused = @(@('exec', '--name', 'x', 'Write-Output ran-anyway'), @('start', '--timeout', '5s', 'Write-Output ran-anyway'), @('start', '--measure', 'Write-Output ran-anyway'), @('start', '--replace-wait', '5s', '--exe', "$env:WINDIR\System32\whoami.exe")) | ForEach-Object { $c = $_; $x = AP -t verify @c; "$($x.Code) $($x.Out)" }
+                $jobsAfter = (AP -t verify jobs).Out -split "`n" | Where-Object { $_ -match '^\s*\d+\s' } | Measure-Object | ForEach-Object Count
+                Check 'exec --name, start --timeout, --measure and --replace-wait without what they belong to are refused, nothing started' (@($refused | Where-Object { $_ -match '^2 ' -and $_ -match 'Nothing was (run|started)' }).Count -eq 4 -and $jobsAfter -eq $jobsBefore) "$jobsBefore jobs, then $jobsAfter`n$($refused -join "`n")"
+
+                # logs --grep: a pattern that is refused costs no output, and lines that do not match are counted.
+                [void](AP -t verify start --name three "'one'; 'two'; 'three'; exit 3"); [void](AP -t verify wait --job three --timeout 60s)
+                $r = AP -t verify logs three --grep '('
+                Check 'logs --grep with a bad pattern is refused before anything is read' ($r.Code -eq 2 -and $r.Out -match 'Nothing was read') "$($r.Code) $($r.Out)"
+                $r = AP -t verify logs three --grep zzz; $r2 = AP -t verify logs three --all
+                Check 'logs --grep without a match says how many new lines there were; --all still has them' ($r.Out -match '0 of 3 new lines match' -and $r.Out -notmatch 'no new output' -and $r2.Out -match '(?m)^two$') "$($r.Out)`n$($r2.Out)"
+                $r = AP -t verify kill three
+                Check 'kill of a job that had ended says so, with its exit code' ($r.Code -eq 0 -and $r.Out -match 'had already ended \(exit 3\b' -and $r.Out -notmatch '(?m)^job \d+ killed') "$($r.Code) $($r.Out)"
+
+                # A log that was rotated and has grown past the old place since: all of the new file is new.
+                $rot = Join-Path $work 'rot.log'; [IO.File]::WriteAllText($rot, "old one`r`nold two`r`n")
+                [void](AP -t verify read $rot --new)
+                Remove-Item $rot; [IO.File]::WriteAllText($rot, "new one, which is longer than all of the old file was`r`nnew two`r`n")
+                $r = AP -t verify read $rot --new; $r2 = AP -t verify read $rot --new
+                Check 'read --new: a replaced log is read from its first line, and the answer says so' ($r.Out -match '(?m)^new one, ' -and $r.Out -match '(?m)^new two$' -and $r.Out -match 'the file was replaced' -and $r2.Out -match 'no new lines') "$($r.Out)`n$($r2.Out)"
+                # A line of more than 1 MB: what follows it is reached (it was waited for to end, for ever).
+                [IO.File]::AppendAllText($rot, ('x' * 1200000)); [void](AP -t verify read $rot --new)
+                [IO.File]::AppendAllText($rot, "`r`nafter the long line`r`n")
+                $r = AP -t verify read $rot --new
+                Check 'read --new gets past a line of more than 1 MB' ($r.Out -match '(?m)^after the long line$') "$($r.Out.Length) characters"
+                $activity = Get-Content (Join-Path (Split-Path $Exe) 'agentprobe-activity.log') -Tail 200 -Encoding UTF8 -ErrorAction SilentlyContinue
+                Check 'read is in the activity log on the target, with the file and what was asked of it' (@($activity | Where-Object { $_.Contains("read $rot --new") }).Count -ge 1) (($activity | Select-Object -Last 8) -join "`n")
+
+                # follow with a pattern: the files written last, how many are left out, and a replaced log.
+                $many = Join-Path $work 'manylogs'; New-Item -ItemType Directory $many | Out-Null
+                1..203 | ForEach-Object { $f = '{0}\d{1:000}.log' -f $many, $_; [IO.File]::WriteAllText($f, "INFO $_`r`n"); [IO.File]::SetLastWriteTime($f, (Get-Date).AddDays($_ - 300)) }
+                $r = AP -t verify follow "$many\*.log" --grep ERROR
+                Check 'follow <pattern>: says how many of the files are not followed' ($r.Code -eq 0 -and $r.Out -match '200 files now' -and $r.Out -match '3 more, written longer ago, are NOT followed') "$($r.Code) $($r.Out)"
+                [IO.File]::AppendAllText("$many\d203.log", "ERROR newest-$nguid`r`n"); [IO.File]::AppendAllText("$many\d001.log", "ERROR oldest-$nguid`r`n")
+                $locked = [IO.File]::Open("$many\d202.log", 'Open', 'ReadWrite', 'None')
+                try { $locked.SetLength(0); $locked.Flush($true); $r = AP -t verify ps $helper.Id } finally { $locked.Close() }
+                Check 'follow <pattern>: the newest file is followed, an old one from what is written to it now, and one that is locked hides neither' ($r.Out.Contains("newest-$nguid") -and $r.Out.Contains("oldest-$nguid") -and $r.Out -match 'd001\.log gained 1 line ') $r.Out
+                Remove-Item "$many\d203.log"; [IO.File]::WriteAllText("$many\d203.log", "ERROR first line of a new file, longer than the old one was-$nguid`r`nINFO x`r`n")
+                $r = AP -t verify ps $helper.Id
+                Check 'follow: a log that was replaced is reported from its first line' ($r.Out -match 'd203\.log gained 2 lines .*the file was started anew' -and $r.Out.Contains("ERROR first line of a new file")) $r.Out
+                [void](AP -t verify follow --off)
+
+                # pull of a folder a program is writing in: an open log comes along, and a file nobody may open is named.
+                $busy = Join-Path $work 'busy'; New-Item -ItemType Directory "$busy\empty" | Out-Null; Set-Content "$busy\plain.txt" 'plain'
+                $zips = @(Get-ChildItem $env:TEMP -Filter 'agentprobe-pull-*.zip' | ForEach-Object Name)
+                $writer = [IO.File]::Open("$busy\open.log", 'Create', 'Write', 'ReadWrite'); $writer.Write([byte[]](65, 66, 67), 0, 3); $writer.Flush()
+                try {
+                    $r = AP -t verify pull $busy "$work\busy1"
+                    Check 'pull of a folder: a file a program has open for writing comes along, and so does an empty folder' ($r.Code -eq 0 -and (Get-Content "$work\busy1\open.log" -Raw) -eq 'ABC' -and (Test-Path "$work\busy1\empty") -and (Test-Path "$work\busy1\plain.txt")) "$($r.Code) $($r.Out)"
+                    $alone = [IO.File]::Open("$busy\alone.dat", 'Create', 'Write', 'None')
+                    try { $r = AP -t verify pull $busy "$work\busy2" } finally { $alone.Close() }
+                    Check 'pull of a folder: a file that cannot be read is named and the exit code is not 0; the rest arrives' ($r.Code -eq 1 -and $r.Out -match 'NOT in the copy, 1 could not be read: alone\.dat' -and (Test-Path "$work\busy2\plain.txt") -and -not (Test-Path "$work\busy2\alone.dat")) "$($r.Code) $($r.Out)"
+                }
+                finally { $writer.Close() }
+                $zipsLeft = @(Get-ChildItem $env:TEMP -Filter 'agentprobe-pull-*.zip' | Where-Object { $zips -notcontains $_.Name })
+                Check 'pull of a folder leaves no zip in the temp folder' ($zipsLeft.Count -eq 0) (($zipsLeft | ForEach-Object Name) -join ' ')
+
+                # changes: what was there before and is gone is a deletion, also a folder, and a file that was renamed first.
+                $gone = Join-Path $work 'gone'; New-Item -ItemType Directory "$gone\folder" | Out-Null; Set-Content "$gone\a.txt" 'a'
+                [void](AP -t verify changes on $gone)
+                Remove-Item "$gone\folder"; Rename-Item "$gone\a.txt" 'b.txt'; Remove-Item "$gone\b.txt"
+                Wait-Until { (AP -t verify changes).Out -match '2 deleted' } 20
+                $r = AP -t verify changes
+                Check 'changes: a deleted folder, and a file that was renamed and then deleted, are deletions, not "made and deleted again"' ($r.Out -match '2 deleted' -and $r.Out -match '(?m)^- .*\(folder\)\s+.*folder\s*$' -and $r.Out -match '(?m)^- .*b\.txt  \(was a\.txt\)' -and $r.Out -notmatch 'made and deleted again') $r.Out
+                [void](AP -t verify changes off)
+
+                # keep: the number in --restore=N, a folder that holds the copies themselves, and a value of a type .NET does not read.
+                $k1 = Join-Path $work 'keep1.txt'; $k2 = Join-Path $work 'keep2.txt'; Set-Content $k1 'one'; Set-Content $k2 'two'
+                [void](AP -t verify keep $k1 $k2); Set-Content $k1 'changed'; Set-Content $k2 'changed'
+                $r = AP -t verify keep --restore=2
+                Check 'keep --restore=2 restores the second only' ($r.Code -eq 0 -and (Get-Content $k1) -eq 'changed' -and (Get-Content $k2) -eq 'two') "$($r.Code) $($r.Out)"
+                [void](AP -t verify keep --forget)
+                $r = AP -t verify keep .
+                Check 'keep of the session workspace is refused: the copies are kept in it' ($r.Code -eq 2 -and $r.Out -match 'where these copies are kept') "$($r.Code) $($r.Out)"
+                $odd = "HKCU\Software\agentprobe-verify-odd-$nguid"; $regFile = Join-Path $work 'odd.reg'
+                "Windows Registry Editor Version 5.00`r`n`r`n[HKEY_CURRENT_USER\Software\agentprobe-verify-odd-$nguid]`r`n`"list`"=hex(8):01,02,03`r`n`"none`"=hex(0):04,05`r`n" | Set-Content $regFile -Encoding Unicode
+                [void](cmd /c "reg import `"$regFile`" >nul 2>&1")
+                $oddWas = ((cmd /c "reg query $odd") | Sort-Object) -join "`n"
+                [void](AP -t verify keep $odd); [void](cmd /c "reg delete $odd /v list /f >nul 2>&1"); [void](cmd /c "reg add $odd /v none /d other /f >nul 2>&1")
+                $r = AP -t verify keep --restore
+                $oddNow = ((cmd /c "reg query $odd") | Sort-Object) -join "`n"
+                Check 'keep: a registry value of a type .NET does not read is put back as it was' ($r.Code -eq 0 -and $oddWas -match 'REG_RESOURCE_LIST\s+010203' -and $oddWas -match 'REG_NONE\s+0405' -and $oddNow -eq $oddWas) "$($r.Code) $($r.Out)`nwas $oddWas`nnow $oddNow"
+                [void](AP -t verify keep --forget); [void](cmd /c "reg delete $odd /f >nul 2>&1")   # forgotten first: `end` would make the key again
+
                 # ------------------------------------------------------------------ elevate (the box itself needs a person at the PC)
                 $r = AP -t verify elevate --timeout 0s
                 if (([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
@@ -3206,7 +3373,10 @@ $f.Controls.AddRange(@($t, $p, $b, $l, $s)); [void]$f.ShowDialog()
                         $r = AP -t verify clip
                         Check 'clip: the text on the clipboard, with its length' ($r.Code -eq 0 -and $r.Out -match "clipboard: $($clipBefore.Length) characters of text" -and $r.Out.Contains($clipBefore)) "$($r.Code) $($r.Out)"
                         $r = AP -t verify clip set "ap-clip-$nguid"
-                        Check 'clip set: Windows has that text on the clipboard' ($r.Code -eq 0 -and "$(Get-Clipboard -Raw)".Trim() -eq "ap-clip-$nguid") "$($r.Code) $($r.Out) / $(Get-Clipboard -Raw)"   # left there: `end` must put the earlier text back
+                        Check 'clip set: Windows has that text on the clipboard' ($r.Code -eq 0 -and "$(Get-Clipboard -Raw)".Trim() -eq "ap-clip-$nguid") "$($r.Code) $($r.Out) / $(Get-Clipboard -Raw)"
+                        # Emptied and set again: what `end` puts back is still the text from before (it was forgotten at the second one).
+                        $r1 = AP -t verify clip clear; $r = AP -t verify clip set "ap-clip2-$nguid"
+                        Check 'clip clear, then clip set: the text that was there first is still what will be put back' ($r1.Code -eq 0 -and $r.Code -eq 0 -and $r.Out -match "the $($clipBefore.Length) characters that were there are put back") "$($r1.Out) / $($r.Out)"   # left there: `end` must put the earlier text back
                     }
                 }
 

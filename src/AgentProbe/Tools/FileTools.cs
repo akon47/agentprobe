@@ -12,7 +12,33 @@ namespace AgentProbe.Tools;
 
 internal static partial class FileTools
 {
-    private static readonly ConcurrentDictionary<string, long> ReadCursors = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly ConcurrentDictionary<string, LogMark> ReadCursors = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Where a log was read up to, with what tells the same file from another one that has its name now (a log that
+    /// was rotated and has grown past the old offset since): the time the file was made and the bytes just before the
+    /// offset. The time alone does not do: Windows gives a file made under a name that was deleted a moment ago the
+    /// old file's time.
+    /// </summary>
+    internal sealed record LogMark(long Offset, DateTime CreatedUtc, byte[] Before)
+    {
+        public static LogMark At(FileStream fs, long offset)
+        {
+            var before = new byte[(int)Math.Min(offset, 64)];
+            fs.Position = offset - before.Length;
+            var read = fs.ReadAtLeast(before, before.Length, throwOnEndOfStream: false);
+            return new LogMark(offset, File.GetCreationTimeUtc(fs.SafeFileHandle), before[..read]);
+        }
+
+        /// <summary>True while the file holds, up to the offset, what it held when the mark was made.</summary>
+        public bool Holds(FileStream fs)
+        {
+            if (fs.Length < Offset || File.GetCreationTimeUtc(fs.SafeFileHandle) != CreatedUtc) return false;
+            var now = new byte[Before.Length];
+            fs.Position = Offset - now.Length;
+            return fs.ReadAtLeast(now, now.Length, throwOnEndOfStream: false) == now.Length && now.AsSpan().SequenceEqual(Before);
+        }
+    }
 
     public static IEnumerable<Tool> Tools =>
     [
@@ -34,21 +60,28 @@ internal static partial class FileTools
             pull <remote-path> [local-path]
               Like `copy`: into local-path\<name> when local-path is an existing folder (default: the current
               folder), otherwise local-path itself becomes the copy. Folders travel zipped.
+              Files of a folder that are open in a program are copied as they are at that moment. One that cannot
+              be read at all is named in the answer (exit code 1): the copy is then the folder without it.
             """, PullAsync),
         new("ls", "Files", "List a folder compactly (size, modified, name)",
             """
             ls [path] [-r] [--glob *.log] [--since 2h] [--sort name|size|time] [--top 200]
+              A date of another year is shown with its year. A folder that cannot be read is an error; with -r,
+              the first line says how many of the folders below could not be read.
             """, LsAsync) { Quiet = true },
         new("read", "Files", "Read a text file, or just the part you need",
             """
             read <file> [--tail N] [--head N] [--lines 100-180] [--grep REGEX] [--between 12:02 12:05 | --since 12:02] [--new] [--no-fold]
+              --lines  100-180: those lines, counted from 1; 100- from line 100 to the end; 100 that one line.
               --new    only complete lines appended since the last `read --new` of this file (first call: last 40 lines).
-                       Ideal for following a log between test steps without re-reading it.
+                       Ideal for following a log between test steps without re-reading it. When another file has
+                       taken its name since (a log that was rotated), that file is read from its first line, and
+                       the answer says so.
               --grep   matching lines with line numbers; the WHOLE file is searched whatever its size.
                        Without --head/--tail the last 300 matches are shown and the total is stated.
               --between FROM TO   the log lines of a time span: from FROM up to, not including, TO (HH:MM or
                        HH:MM:SS, 24-hour; a span may cross midnight). A line's time is the first HH:MM[:SS] that
-                       starts within its first 48 characters ("1:05:03 PM" is read as 13:05:03); a line without one
+                       starts within its first 48 characters ("1:05:03 PM" and "오후 1:05:03" are 13:05:03); a line without one
                        (a stack trace) belongs to the line before it. It is the time of day only: in a log of several
                        days, every day's span is shown. Combines with --grep and --lines, not with --new.
               --since  the log lines from a time of day on (--since 12:02 or 12:02:30), by the same rule as
@@ -57,11 +90,14 @@ internal static partial class FileTools
               their numbers (the same error every second) are printed as the first one and a line that says how
               many followed and gives the last; --no-fold prints them all. Other lines are never folded.
               Encoding is detected per line (UTF-8, UTF-16, ANSI). Big files without a filter return their last 200 lines.
+              Each call leaves one line in the activity log on the target: the file and what was asked of it.
             """, ReadAsync) { Quiet = true },
         new("stat", "Files", "Facts about a file: version, x86/x64, .NET or native, SHA-256, blocked-from-internet flag",
             """
             stat <file> [more files...] [--strings REGEX [--min 5] [--max 40]]
             stat <folder> --hashes      the SHA-256 of every file in it (what `push` compares)
+              A folder: how many files it holds and their size, hidden ones too, and how many folders below it
+              could not be read. A date of another year is shown with its year.
               For a shortcut (.lnk) also what it starts: the target, its arguments and the "Start in" folder
               (`start --lnk <shortcut>` starts exactly that).
               --strings  the text inside the file that matches: runs of ASCII/UTF-8 and of UTF-16 text, and for a
@@ -86,10 +122,38 @@ internal static partial class FileTools
         if (Directory.Exists(path))
         {
             var zip = Path.Combine(Path.GetTempPath(), $"{AppInfo.Name}-pull-{Guid.NewGuid():N}.zip");
-            ZipFile.CreateFromDirectory(path, zip, CompressionLevel.Fastest, false);
-            ctx.Runtime.Audit.Write($"pull folder {path}");
-            await ctx.SendFile(Path.GetFileName(path.TrimEnd('\\')), zip, true, true);
-            return 0;
+            try
+            {
+                List<string> left;
+                try
+                {
+                    left = ZipFolder(path, zip, ctx.Ct);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    return ctx.Fail($"pull: {path} could not be zipped: {ex.Message} Nothing was copied.");
+                }
+
+                ctx.Runtime.Audit.Write($"pull folder {path}");
+                await ctx.SendFile(Path.GetFileName(path.TrimEnd('\\')), zip, true, true);
+                if (left.Count == 0) return 0;
+
+                // A copy that lacks a file is said to: nobody looks for a file they do not know is missing.
+                ctx.Err.WriteLine($"pull: NOT in the copy, {left.Count} could not be read: {string.Join(", ", left.Take(8))}{(left.Count > 8 ? $" and {left.Count - 8} more" : "")}");
+                return 1;
+            }
+            finally
+            {
+                // Sent, it is deleted already; this is for every other way out (it was left in %TEMP%).
+                try
+                {
+                    File.Delete(zip);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    // held open for a moment: the temp folder's clean-up takes it
+                }
+            }
         }
 
         if (!File.Exists(path)) return ctx.Fail($"pull: {path} does not exist.");
@@ -98,6 +162,108 @@ internal static partial class FileTools
         return 0;
     }
 
+    /// <summary>
+    /// Zips a folder as ZipFile.CreateFromDirectory does, except that a file a program has open for writing is read
+    /// all the same (that call opens each file without sharing, so one open log file failed the whole pull). Returns
+    /// what is not in the zip, or not whole, each with why.
+    /// </summary>
+    private static List<string> ZipFolder(string folder, string zip, CancellationToken ct)
+    {
+        var left = new List<string>();
+        var unreadable = new List<string>();
+        var buffer = new byte[1 << 16];
+        using var archive = ZipFile.Open(zip, ZipArchiveMode.Create);
+        foreach (var e in Walk(folder, true, unreadable))
+        {
+            ct.ThrowIfCancellationRequested();
+            var name = Path.GetRelativePath(folder, e.FullName).Replace('\\', '/');
+            if (e is DirectoryInfo)
+            {
+                archive.CreateEntry(name + "/"); // so that a folder without files arrives too
+                continue;
+            }
+
+            FileStream source;
+            try
+            {
+                source = new FileStream(e.FullName, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1 << 16);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                left.Add($"{name} ({ex.Message.Replace($" '{e.FullName}'", "").TrimEnd('.')})"); // without the path again
+                continue;
+            }
+
+            using (source)
+            {
+                var entry = archive.CreateEntry(name, CompressionLevel.Fastest);
+                var written = e.LastWriteTime;
+                entry.LastWriteTime = written.Year is < 1980 or > 2107 ? new DateTime(1980, 1, 1) : written; // all a zip can hold
+                using var target = entry.Open();
+                long copied = 0;
+                while (true)
+                {
+                    int n;
+                    try
+                    {
+                        n = source.Read(buffer, 0, buffer.Length);
+                    }
+                    catch (IOException ex)
+                    {
+                        // A part of the file its program has locked: what was read so far is in the zip already.
+                        left.Add($"{name} (only its first {Format.Bytes(copied)}: {ex.Message.TrimEnd('.')})");
+                        break;
+                    }
+
+                    if (n == 0) break;
+                    target.Write(buffer, 0, n);
+                    copied += n;
+                }
+            }
+        }
+
+        left.AddRange(unreadable.Select(d => Path.GetRelativePath(folder, d).Replace('\\', '/') + "/ (the folder could not be read)"));
+        return left;
+    }
+
+    /// <summary>
+    /// What a folder holds, and with <paramref name="recursive"/> everything below it. A folder below that cannot be
+    /// read is added to <paramref name="unreadable"/> and passed over; the top folder itself throws. (Enumerating with
+    /// IgnoreInaccessible made a folder this account may not list look like an empty one.)
+    /// </summary>
+    internal static IEnumerable<FileSystemInfo> Walk(string top, bool recursive, List<string> unreadable)
+    {
+        var options = new EnumerationOptions { IgnoreInaccessible = false, AttributesToSkip = 0 };
+        var pending = new Stack<DirectoryInfo>();
+        pending.Push(new DirectoryInfo(top));
+        var isTop = true;
+        while (pending.Count > 0)
+        {
+            var dir = pending.Pop();
+            List<FileSystemInfo> entries;
+            try
+            {
+                entries = dir.EnumerateFileSystemInfos("*", options).ToList();
+            }
+            catch (Exception ex) when (!isTop && ex is UnauthorizedAccessException or IOException)
+            {
+                unreadable.Add(dir.FullName);
+                continue;
+            }
+
+            isTop = false;
+            foreach (var e in entries)
+            {
+                yield return e;
+                if (recursive && e is DirectoryInfo sub) pending.Push(sub);
+            }
+        }
+    }
+
+    /// <summary>"; 2 folders could not be read: a\, b\": the folders <see cref="Walk"/> had to pass over, for the line that gives the totals.</summary>
+    private static string Unread(string top, List<string> unreadable) => unreadable.Count == 0 ? ""
+        : $"; {unreadable.Count} folder{(unreadable.Count == 1 ? "" : "s")} below could NOT be read: {string.Join(", ", unreadable.Take(3).Select(d => Path.GetRelativePath(top, d) + "\\"))}{(unreadable.Count > 3 ? ", …" : "")}";
+
     private static Task<int> LsAsync(ToolContext ctx, string[] args)
     {
         var a = ArgParser.Parse(args, "r", "recursive");
@@ -105,7 +271,7 @@ internal static partial class FileTools
         if (File.Exists(path))
         {
             var fi = new FileInfo(path);
-            ctx.Out.WriteLine($"{Format.Bytes(fi.Length)}  {Format.Time(fi.LastWriteTimeUtc)}  {fi.FullName}");
+            ctx.Out.WriteLine($"{Format.Bytes(fi.Length)}  {Format.Dated(fi.LastWriteTimeUtc)}  {fi.FullName}");
             return Task.FromResult(0);
         }
 
@@ -113,11 +279,23 @@ internal static partial class FileTools
         var recursive = a.Flag("r") || a.Flag("recursive");
         var top = a.GetInt("top", 200);
         var since = a.GetDuration("since") is { } d ? DateTime.UtcNow - d : (DateTime?)null;
-        var options = new EnumerationOptions { RecurseSubdirectories = recursive, IgnoreInaccessible = true, AttributesToSkip = 0 };
-        var entries = new DirectoryInfo(path).EnumerateFileSystemInfos(a.Get("glob") ?? "*", options)
+        var glob = a.Get("glob") ?? "*";
+        if (glob.IndexOfAny(['\\', '/']) >= 0)
+        {
+            // --glob logs\*.log: the names are looked for in that folder, which is then the one the answer names.
+            path = ctx.Runtime.ResolvePath(Path.Combine(path, Path.GetDirectoryName(glob) ?? ""));
+            glob = Path.GetFileName(glob);
+            if (!Directory.Exists(path)) return Task.FromResult(ctx.Fail($"ls: {path} does not exist."));
+        }
+
+        var sort = (a.Get("sort") ?? (since != null ? "time" : "name")).ToLowerInvariant();
+        if (sort is not ("name" or "size" or "time")) throw new UsageException($"--sort takes name, size or time; '{a.Get("sort")}' is none of them. Nothing was listed.");
+        var unreadable = new List<string>();
+        var entries = Walk(path, recursive, unreadable)
+            .Where(e => System.IO.Enumeration.FileSystemName.MatchesSimpleExpression(glob, e.Name, ignoreCase: true))
             .Where(e => since == null || e.LastWriteTimeUtc >= since)
             .Select(e => (info: e, size: e is FileInfo f ? f.Length : -1L));
-        entries = (a.Get("sort") ?? (since != null ? "time" : "name")) switch
+        entries = sort switch
         {
             "size" => entries.OrderByDescending(e => e.size),
             "time" => entries.OrderByDescending(e => e.info.LastWriteTimeUtc),
@@ -127,16 +305,24 @@ internal static partial class FileTools
         var t = new Table(">SIZE", "MODIFIED", "NAME");
         var total = 0;
         long bytes = 0;
-        foreach (var (info, size) in entries)
+        try
         {
-            total++;
-            if (size > 0) bytes += size;
-            if (total > top) continue;
-            var name = recursive ? Path.GetRelativePath(path, info.FullName) : info.Name;
-            t.Add(size < 0 ? "<dir>" : Format.Bytes(size), Format.Time(info.LastWriteTimeUtc), size < 0 ? name + "\\" : name);
+            foreach (var (info, size) in entries)
+            {
+                total++;
+                if (size > 0) bytes += size;
+                if (total > top) continue;
+                var name = recursive ? Path.GetRelativePath(path, info.FullName) : info.Name;
+                t.Add(size < 0 ? "<dir>" : Format.Bytes(size), Format.Dated(info.LastWriteTimeUtc), size < 0 ? name + "\\" : name);
+            }
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
+        {
+            // Not "0 entries": a folder that may not be listed is not an empty one.
+            return Task.FromResult(ctx.Fail($"ls: {path} cannot be read: {ex.Message.Replace($" '{path}'", "")}"));
         }
 
-        ctx.Out.WriteLine($"{path}  ({total} entries, {Format.Bytes(bytes)})");
+        ctx.Out.WriteLine($"{path}  ({total} entries, {Format.Bytes(bytes)}{Unread(path, unreadable)})");
         if (total > 0) ctx.Out.Write(t.ToString());
         if (total > top) ctx.Out.WriteLine($"… {total - top} more (use --top, --glob or --since)");
         return Task.FromResult(0);
@@ -220,34 +406,52 @@ internal static partial class FileTools
         int? tail = a.Has("tail") ? Math.Max(1, a.GetInt("tail", 50)) : null;
         long rangeFrom = 0, rangeTo = long.MaxValue;
         var hasRange = false;
-        if (a.Get("lines") is { } range)
+        var range = a.Get("lines");
+        if (range != null)
         {
-            var parts = range.Split('-');
-            if (!long.TryParse(parts[0], out rangeFrom)) return Task.FromResult(ctx.Fail("read: --lines wants A-B."));
-            rangeTo = parts.Length > 1 && long.TryParse(parts[1], out var to) ? to : rangeFrom;
+            // 100-180, 100- (from there to the end) or 100 (that one line). Anything else is refused: "98-" read as
+            // line 98 alone looked like an answer to what was asked.
+            var m = System.Text.RegularExpressions.Regex.Match(range.Trim(), "^([0-9]+)(-([0-9]*))?$");
+            var open = m.Groups[2].Success && m.Groups[3].Length == 0;
+            if (!m.Success || !long.TryParse(m.Groups[1].Value, out rangeFrom) || (m.Groups[3].Length > 0 && (!long.TryParse(m.Groups[3].Value, out rangeTo) || rangeTo < rangeFrom)))
+                return Task.FromResult(ctx.Fail($"read: --lines wants 100-180, 100- (from line 100 to the end) or 100 (that one line); '{range}' is none of them. Nothing was read."));
+            if (open) rangeTo = long.MaxValue;
+            else if (!m.Groups[2].Success) rangeTo = rangeFrom;
             hasRange = true;
         }
 
         using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1 << 16);
+
+        // A file's content leaves the PC: the person there finds that in the activity log, as with `pull`. The file
+        // and what was asked of it, in one line; the command itself is not logged (read is a quiet tool).
+        var asked = string.Join(' ', args.Where(x => !ReferenceEquals(x, a.Positionals[0])));
+        ctx.Runtime.Audit.Write($"read {path}{(asked.Length > 0 ? " " + Format.Clip(asked, 80) : "")}");
         var length = fs.Length;
         var utf16 = DetectUtf16(fs);
         var isNew = a.Flag("new");
         var note = "";
+        var anew = ""; // --new: another file has the name now
         long start = 0;
         var dropFirst = false; // a read that starts in the middle of the file starts in the middle of a line
 
         if (isNew)
         {
-            if (ReadCursors.TryGetValue(path, out var cursor) && cursor <= length)
-            {
-                start = cursor;
-            }
-            else
+            if (!ReadCursors.TryGetValue(path, out var mark))
             {
                 start = Math.Max(0, length - (64 * 1024));
                 dropFirst = start > 0;
                 tail = 40;
-                note = cursor > length ? "[file was truncated/rotated; showing its end]" : "[first read: showing the end; later --new calls return only appended lines]";
+                note = "[first read: showing the end; later --new calls return only appended lines]";
+            }
+            else if (mark.Holds(fs))
+            {
+                start = mark.Offset;
+            }
+            else
+            {
+                // Shorter than it was, or not the bytes it held before the place it was read up to: a log that was
+                // rotated or written anew. All that this one holds is new, however far it has grown since.
+                anew = "[the file was replaced or cut short since the last `read --new`: it was read from its first line again]";
             }
         }
         else if (grep == null && !between && head == null && tail == null && !hasRange && length > 2 * 1024 * 1024)
@@ -318,7 +522,7 @@ internal static partial class FileTools
             }
         }
 
-        if (isNew) ReadCursors[path] = consumed;
+        if (isNew) ReadCursors[path] = LogMark.At(fs, consumed);
         IEnumerable<(long no, string text)> result = head != null && tail == null ? listed : window;
         if (head != null && tail != null) result = window.Take(head.Value);
         var shown = result.ToList();
@@ -327,13 +531,19 @@ internal static partial class FileTools
         if (between && shown.Count == 0)
         {
             static string Clock(TimeSpan t) => t.ToString(@"hh\:mm\:ss", System.Globalization.CultureInfo.InvariantCulture);
-            var where = hasRange ? $"of lines {rangeFrom}-{rangeTo}" : "of this file";
+            var where = !hasRange ? "of this file" : rangeTo == long.MaxValue ? $"from line {rangeFrom} on" : $"of lines {rangeFrom}-{rangeTo}";
             note = timed == 0
                 ? $"[no line {where} has a time of day (HH:MM or HH:MM:SS) within its first 48 characters: --between has nothing to go by]"
                 : $"[no {(grep != null ? "matching " : "")}line from {Clock(betweenFrom)}{(betweenTo >= TimeSpan.FromDays(1) ? " on" : $" up to {Clock(betweenTo)}")}; the {timed} lines {where} that have a time run from {Clock(firstTime!.Value)} to {Clock(lastTime!.Value)}]";
         }
 
+        // Lines the file does not have: said with how many it has, not as "[empty]". (With --lines the file was read
+        // from its first line, so the count is the file's own.)
+        if (hasRange && !isNew && lineNo < rangeFrom)
+            note = $"[the file has {lineNo} line{(lineNo == 1 ? "" : "s")}: --lines {range} is past its end]";
+
         if (sinceNote.Length > 0 && shown.Count > 0) note = note.Length > 0 ? note + " [" + sinceNote + "]" : "[" + sinceNote + "]";
+        if (anew.Length > 0) note = note.Length > 0 ? anew + " " + note : anew;
 
         var sb = new StringBuilder();
         var printed = shown.Select(l => (numbered ? $"{l.no}: {l.text}" : l.text, l.text)).ToList();
@@ -351,14 +561,15 @@ internal static partial class FileTools
         return m.Success ? TimeFrom(m, null) : null;
     }
 
-    private static TimeSpan? TimeFrom(System.Text.RegularExpressions.Match m, string? half)
+    /// <param name="afternoon">A 12-hour clock's half of the day (PM), or null for a 24-hour time.</param>
+    private static TimeSpan? TimeFrom(System.Text.RegularExpressions.Match m, bool? afternoon)
     {
         int h = int.Parse(m.Groups[1].Value), min = int.Parse(m.Groups[2].Value), sec = m.Groups[3].Success ? int.Parse(m.Groups[3].Value) : 0;
-        if (half != null)
+        if (afternoon is { } pm)
         {
-            // A 12-hour clock: 12 AM is midnight, 1 PM is 13.
-            if (h is < 1 or > 12) return null;
-            h = (h % 12) + (half is "P" or "p" ? 12 : 0);
+            // A 12-hour clock: 12 AM is midnight, 1 PM is 13. Some programs write the half of the day next to a 24-hour
+            // time ("오후 13:05"): that hour is right as it is.
+            if (h <= 12) h = (h % 12) + (pm ? 12 : 0);
         }
 
         if (h > 23 || min > 59 || sec > 59) return null;
@@ -370,11 +581,14 @@ internal static partial class FileTools
     private static TimeSpan? TimeIn(string line)
     {
         var m = LineTime().Match(line.Length > 80 ? line[..80] : line); // the time has to START within the first 48 characters
-        if (!m.Success || m.Index >= 48) return null;
-        return TimeFrom(m, m.Groups[5].Success ? m.Groups[5].Value : null);
+        if (!m.Success || m.Groups[1].Index >= 48) return null;
+
+        // The half of the day stands after the time ("1:05:03 PM") or, as Korean Windows writes it, before ("오후 1:05:03").
+        var half = m.Groups["before"].Success ? m.Groups["before"].Value : m.Groups["after"].Success ? m.Groups["after"].Value : null;
+        return TimeFrom(m, half == null ? null : half == "오후" || half[0] is 'P' or 'p');
     }
 
-    [System.Text.RegularExpressions.GeneratedRegex(@"(?<![0-9:.])([0-9]{1,2}):([0-9]{2})(?::([0-9]{2})(?:[.,]([0-9]{1,3}))?)?(?![0-9:])(?: ?([AaPp])[Mm]\b)?")]
+    [System.Text.RegularExpressions.GeneratedRegex(@"(?:(?<before>오전|오후|(?<![A-Za-z])[AaPp][Mm]) ?)?(?<![0-9:.])([0-9]{1,2}):([0-9]{2})(?::([0-9]{2})(?:[.,]([0-9]{1,3}))?)?(?![0-9:])(?: ?(?<after>[AaPp][Mm]\b|오전|오후))?")]
     private static partial System.Text.RegularExpressions.Regex LineTime();
 
     /// <summary>UTF-16 (with a BOM, or recognisable by its zero bytes), or null for byte-oriented text (UTF-8 / ANSI).</summary>
@@ -399,7 +613,8 @@ internal static partial class FileTools
     }
 
     /// <summary>
-    /// Lines of a text file from a byte offset, with the offset just past each line and whether it ended in a newline.
+    /// Lines of a text file from a byte offset, with the offset just past each line and whether it is complete: it
+    /// ended in a newline, or it is a piece of a line of more than 1 MB. Only the last one can be incomplete.
     /// Each line is decoded on its own (strict UTF-8, else the ANSI code page), so a multi-byte character can never be
     /// cut by a buffer boundary and a file that mixes encodings still reads correctly.
     /// </summary>
@@ -463,7 +678,9 @@ internal static partial class FileTools
                     : (utf16 == Encoding.Unicode ? buffer[i] == 0x0A && buffer[i + 1] == 0 : buffer[i] == 0 && buffer[i + 1] == 0x0A);
                 if (newline || line.Count >= maxLine)
                 {
-                    yield return (Decode(line), position, newline);
+                    // A piece cut at the limit is whole as far as a reader goes that waits for lines to be complete
+                    // (`read --new`, `follow`): held back as "still being written", it was never got past.
+                    yield return (Decode(line), position, true);
                     line.Clear();
                 }
             }
@@ -506,8 +723,19 @@ internal static partial class FileTools
             var path = ctx.Runtime.ResolvePath(arg);
             if (Directory.Exists(path))
             {
-                var files = Directory.EnumerateFiles(path, "*", new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true }).Select(f => new FileInfo(f)).ToList();
-                ctx.Out.WriteLine($"{path}  folder, {files.Count} files, {Format.Bytes(files.Sum(f => f.Length))}");
+                var unreadable = new List<string>();
+                try
+                {
+                    var files = Walk(path, true, unreadable).OfType<FileInfo>().ToList();
+                    ctx.Out.WriteLine($"{path}  folder, {files.Count} files, {Format.Bytes(files.Sum(f => f.Length))}{Unread(path, unreadable)}");
+                }
+                catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
+                {
+                    // Not "0 files": a folder that may not be listed is not an empty one.
+                    ctx.Err.WriteLine($"stat: {path} is a folder that cannot be read: {ex.Message.Replace($" '{path}'", "")}");
+                    rc = 1;
+                }
+
                 continue;
             }
 
@@ -521,7 +749,7 @@ internal static partial class FileTools
             var fi = new FileInfo(path);
             ctx.Out.WriteLine(path);
             ctx.Out.WriteLine($"  size      {fi.Length} ({Format.Bytes(fi.Length)})");
-            ctx.Out.WriteLine($"  modified  {Format.Time(fi.LastWriteTimeUtc)}   created {Format.Time(fi.CreationTimeUtc)}   attrs {fi.Attributes}");
+            ctx.Out.WriteLine($"  modified  {Format.Dated(fi.LastWriteTimeUtc)}   created {Format.Dated(fi.CreationTimeUtc)}   attrs {fi.Attributes}");
             var vi = FileVersionInfo.GetVersionInfo(path);
             if (!string.IsNullOrEmpty(vi.FileVersion))
                 ctx.Out.WriteLine($"  version   file {vi.FileVersion}  product {vi.ProductVersion}  \"{Format.Clip(vi.FileDescription, 60)}\"  {Format.Clip(vi.CompanyName, 40)}");
@@ -644,16 +872,25 @@ internal static partial class FileTools
         if (a.Get("object") is { } objectName) return Task.FromResult(ObjectHolders(ctx, objectName));
         if (a.Has("object")) return Task.FromResult(ctx.Fail("locks: --object needs a name, e.g. Local\\MyApp.SingleInstance"));
         if (args.Length == 0) return Task.FromResult(ctx.Fail("locks: which file?"));
+        var rc = 0;
         foreach (var arg in args)
         {
             var path = ctx.Runtime.ResolvePath(arg);
+            if (!File.Exists(path) && !Directory.Exists(path))
+            {
+                // Restart Manager takes any path: "not held open" for a mistyped one read as an answer about the file.
+                ctx.Err.WriteLine($"locks: {path} does not exist.");
+                rc = 1;
+                continue;
+            }
+
             var holders = WhoLocks(path, out var error);
             if (error != null) ctx.Out.WriteLine($"{path}: {error}");
             else if (holders.Count == 0) ctx.Out.WriteLine($"{path}: not held open by any process");
             else ctx.Out.WriteLine($"{path}: held by " + string.Join(", ", holders.Select(h => $"{h.name} (pid {h.pid})")));
         }
 
-        return Task.FromResult(0);
+        return Task.FromResult(rc);
     }
 
     private static readonly HashSet<string> NamedObjectTypes = new(StringComparer.Ordinal) { "Mutant", "Event", "Semaphore", "Section", "Job", "Timer" };

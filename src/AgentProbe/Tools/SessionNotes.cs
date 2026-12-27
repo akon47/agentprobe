@@ -24,6 +24,8 @@ internal static class SessionNotes
               and an error the app logged while you did something else is not missed. Lines that differ only in
               their numbers count as one. A pattern (C:\\App\\Logs\\*.log) follows the files it matches, also ones
               made later (a log that starts a new file every day). Only what is written after `follow` is reported.
+              Of more than 200 files that match, the 200 written last are looked at (the answer says how many are
+              not). A log that was rotated meanwhile is reported from its first line.
             """, FollowAsync) { Quiet = true },
     ];
 
@@ -32,7 +34,14 @@ internal static class SessionNotes
         public required string Spec;
         public required Regex Pattern;
         public required string PatternText;
-        public readonly Dictionary<string, long> Cursors = new(StringComparer.OrdinalIgnoreCase);
+        public readonly Dictionary<string, FileTools.LogMark> Cursors = new(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>
+        /// How long each file was at `follow` that has no cursor yet: the ones of a pattern that are not among the
+        /// newest, and one that could not be opened. Written to again, such a file is reported from there on, not
+        /// from its first line as if it were new.
+        /// </summary>
+        public readonly Dictionary<string, long> Older = new(StringComparer.OrdinalIgnoreCase);
         public DateTime SinceUtc = DateTime.UtcNow;
         public long Reported, Seen;
     }
@@ -91,18 +100,23 @@ internal static class SessionNotes
         var entry = new Followed { Spec = path, Pattern = pattern, PatternText = patternText };
 
         // What is there now is the past: only what is written from here on is reported.
-        var existing = Files(entry);
-        foreach (var file in existing)
+        var (existing, more) = Files(entry);
+        foreach (var info in existing)
         {
             try
             {
-                entry.Cursors[file] = new FileInfo(file).Length;
+                using var fs = new FileStream(info.FullName, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                entry.Cursors[info.FullName] = FileTools.LogMark.At(fs, fs.Length);
             }
-            catch (IOException)
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
-                // it went away in between: then it has nothing to report either
+                // Not to be opened now (a program holds it alone): its length is known all the same. Or it went away in
+                // between: then it has nothing to report either.
+                if (info.Exists) entry.Older[info.FullName] = info.Length;
             }
         }
+
+        foreach (var info in more) entry.Older[info.FullName] = info.Length;
 
         lock (followed)
         {
@@ -110,22 +124,29 @@ internal static class SessionNotes
             followed.Add(entry);
         }
 
-        ctx.Out.WriteLine($"following {path}" + (wild ? $" ({existing.Count} file{(existing.Count == 1 ? "" : "s")} now; ones made later are followed too)" : existing.Count == 0 ? " (it does not exist yet: it is followed from its first line once it does)" : "") +
+        ctx.Out.WriteLine($"following {path}" + (wild ? $" ({existing.Count} file{(existing.Count == 1 ? "" : "s")} now{(more.Count > 0 ? $", the ones written last; {more.Count} more, written longer ago, are NOT followed unless they are written to again" : "")}; ones made later are followed too)" : existing.Count == 0 ? " (it does not exist yet: it is followed from its first line once it does)" : "") +
                           $": lines written from now on that match /{patternText}/ are added to the answers of your next commands. `follow --off` stops it.");
         return Task.FromResult(0);
     }
 
-    private static List<string> Files(Followed f)
+    private const int MostFiles = 200;
+
+    /// <summary>
+    /// The files a followed name or pattern stands for now. Of a pattern's, the ones written last are looked at after
+    /// each command (in a folder of date-named logs those are the ones that grow) and the others are returned apart.
+    /// </summary>
+    private static (List<FileInfo> files, List<FileInfo> more) Files(Followed f)
     {
         try
         {
             var name = Path.GetFileName(f.Spec);
-            if (name.IndexOfAny(['*', '?']) < 0) return File.Exists(f.Spec) ? [f.Spec] : [];
-            return Directory.EnumerateFiles(Path.GetDirectoryName(f.Spec)!, name).Take(200).ToList();
+            if (name.IndexOfAny(['*', '?']) < 0) return (File.Exists(f.Spec) ? [new FileInfo(f.Spec)] : [], []);
+            var all = new DirectoryInfo(Path.GetDirectoryName(f.Spec)!).EnumerateFiles(name).OrderByDescending(i => i.LastWriteTimeUtc).ToList();
+            return (all.Take(MostFiles).ToList(), all.Skip(MostFiles).ToList());
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            return [];
+            return ([], []);
         }
     }
 
@@ -158,14 +179,25 @@ internal static class SessionNotes
         lock (runtime.Followed) followed = [.. runtime.Followed];
         foreach (var f in followed)
         {
-            foreach (var file in Files(f))
+            foreach (var file in Files(f).files.Select(i => i.FullName))
             {
-                long length;
-                using var fs = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1 << 16);
-                length = fs.Length;
-                var known = f.Cursors.TryGetValue(file, out var cursor);
-                if (known && cursor == length) continue;
-                var start = known && cursor <= length ? cursor : 0; // a new file, or one that was truncated: from its first line
+                using var fs = TryOpen(file);
+                if (fs == null) continue; // held by a program alone, or gone: next time, and the other files now
+                var length = fs.Length;
+                long start = 0;   // a file made since `follow`: from its first line
+                var anew = false; // cut short, or another file that has the name now (a rotated log): from its first line too
+                if (f.Cursors.TryGetValue(file, out var mark))
+                {
+                    if (!mark.Holds(fs)) anew = true;
+                    else if (mark.Offset == length) continue;
+                    else start = mark.Offset;
+                }
+                else if (f.Older.Remove(file, out var was))
+                {
+                    if (was > length) anew = true;
+                    else start = was;
+                }
+
                 var utf16 = FileTools.DetectUtf16(fs);
                 if (utf16 != null && start % 2 != 0) start--;
                 var matches = new List<string>();
@@ -179,7 +211,7 @@ internal static class SessionNotes
                     if (lines > 200_000) break; // a flood: the rest is looked at next time
                 }
 
-                f.Cursors[file] = consumed;
+                f.Cursors[file] = FileTools.LogMark.At(fs, consumed);
                 f.Seen += lines;
                 if (matches.Count == 0) continue;
                 f.Reported += matches.Count;
@@ -188,9 +220,21 @@ internal static class SessionNotes
                 var folded = LineFold.Text(string.Join('\n', matches)).Split('\n', StringSplitOptions.RemoveEmptyEntries);
                 var shown = folded.Length <= 4 ? folded : [.. folded.Take(3), $"… {folded.Length - 4} more …", folded[^1]];
                 notes.WriteLine($"[{Path.GetFileName(file)} gained {lines} line{(lines == 1 ? "" : "s")} since the last command, {matches.Count} matching /{Format.Clip(f.PatternText, 40)}/" +
-                              (known && cursor > length ? " (the file was started anew)" : "") + $". `read \"{file}\" --tail {Math.Min(lines, 200)}` has them all]");
+                              (anew ? " (the file was started anew)" : "") + $". `read \"{file}\" --tail {Math.Min(lines, 200)}` has them all]");
                 foreach (var line in shown) notes.WriteLine("  " + Format.Clip(line, 300));
             }
+        }
+    }
+
+    private static FileStream? TryOpen(string file)
+    {
+        try
+        {
+            return new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1 << 16);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return null;
         }
     }
 

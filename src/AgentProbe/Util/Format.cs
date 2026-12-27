@@ -35,6 +35,16 @@ internal static class Format
 
     public static string Time(DateTime t) => t.ToLocalTime().ToString("MM-dd HH:mm:ss", CultureInfo.InvariantCulture);
 
+    /// <summary>
+    /// A time that may be years back (a file's date): as <see cref="Time"/>, with the year in front when it is not
+    /// this year. Without it a file from 2019 reads as written this year.
+    /// </summary>
+    public static string Dated(DateTime t)
+    {
+        var local = t.ToLocalTime();
+        return local.Year == DateTime.Now.Year ? Time(t) : local.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture);
+    }
+
     /// <summary>A time shown next to <paramref name="reference"/>: only the time of day when both are on the same day.</summary>
     public static string TimeAfter(DateTime t, DateTime reference)
         => t.ToLocalTime().Date == reference.ToLocalTime().Date ? t.ToLocalTime().ToString("HH:mm:ss", CultureInfo.InvariantCulture) : Time(t);

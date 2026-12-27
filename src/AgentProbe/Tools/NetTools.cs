@@ -106,9 +106,14 @@ internal static class NetTools
 
         var names = ProcessSnapshot.Take().ToDictionary(p => p.Pid, p => p.Name);
         IEnumerable<Conn> conns = Connections();
-        if (a.Get("pid") is { } pidText && int.TryParse(pidText, out var pid)) conns = conns.Where(c => c.Pid == pid);
+        // A --pid or --port that is not a number is refused: passed over, every process's connections were listed
+        // as if they were the answer.
+        int? Number(string option) => !a.Has(option) ? null
+            : a.Get(option) == null ? throw new UsageException($"--{option} wants a number. Nothing was listed.")
+            : a.GetInt(option, 0);
+        if (Number("pid") is { } pid) conns = conns.Where(c => c.Pid == pid);
         if (a.Get("name") is { } name) conns = conns.Where(c => names.GetValueOrDefault(c.Pid, "").Contains(name.Replace(".exe", ""), StringComparison.OrdinalIgnoreCase));
-        if (a.Get("port") is { } portText && int.TryParse(portText, out var port)) conns = conns.Where(c => c.LocalPort == port || c.RemotePort == port);
+        if (Number("port") is { } port) conns = conns.Where(c => c.LocalPort == port || c.RemotePort == port);
         var all = conns.ToList();
         // A connection that is closed and only waited out (time-wait) belongs to no process any more: Windows gives pid 0.
         string Owner(Conn c) => c.Pid == 0 ? "(closed, time-wait)" : $"{names.GetValueOrDefault(c.Pid, "?")}({c.Pid})";

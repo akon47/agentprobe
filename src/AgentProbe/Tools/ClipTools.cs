@@ -91,8 +91,9 @@ internal static unsafe partial class ClipTools
             if (other && !replace)
                 return ctx.Fail($"clip {verb}: the clipboard holds {string.Join(", ", formats)} that the person at the PC copied, which cannot be put back afterwards. Nothing was changed; --replace does it anyway.");
 
-            // What was there before agentprobe first touched it is what the end of the session puts back.
-            if (state.Ours == null || before != state.Ours) (state.Before, state.HadOther) = (before, other);
+            // What was there before agentprobe first touched it is what the end of the session puts back. A clipboard
+            // that is still as agentprobe left it is not that, and one it emptied reads as no text (null), not as "".
+            if (state.Ours == null || other || (before ?? "") != state.Ours) (state.Before, state.HadOther) = (before, other);
             if (!EmptyClipboard()) return ctx.Fail($"clip {verb}: the clipboard could not be emptied (0x{Marshal.GetLastPInvokeError():X}).");
             if (text != null && !WriteText(text)) return ctx.Fail($"clip set: the text could not be put on the clipboard (0x{Marshal.GetLastPInvokeError():X}). It is empty now.");
             state.Ours = text ?? "";
@@ -121,7 +122,9 @@ internal static unsafe partial class ClipTools
         if (!Open(out _)) return;
         try
         {
-            if ((ReadText() ?? "") != (state.Ours ?? "")) return; // the person copied something since: theirs stays
+            // The person copied something since (text, or a picture or files where agentprobe left it empty): theirs stays.
+            var now = ReadText();
+            if ((now ?? "") != (state.Ours ?? "") || (now == null && Formats().Count > 0)) return;
             EmptyClipboard();
             if (state.Before != null) WriteText(state.Before);
         }

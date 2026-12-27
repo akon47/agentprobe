@@ -30,7 +30,10 @@ internal static class HttpTools
               Windows' proxy settings are used, as a browser does (not for this PC itself).
               localhost is the target. "localhost:8080/health" without http:// is taken as http.
               The command with its headers and body is in the activity log there, like every command: no real passwords.
-              Exit code 0 for 2xx and 3xx, 1 for 4xx and 5xx, 7 when there was no answer (and why).
+              Exit code 0 for 2xx and 3xx, 1 for 4xx and 5xx, 7 when there was no answer (and why), 2 when the
+              answer came and its body could not be taken: more than 64 MB without --save, or the file of --save
+              cannot be written.
+              A body in a code page (charset=euc-kr, shift_jis, windows-1252) is read as that.
               `wait --http URL` waits until a service answers.
             """, HttpAsync) { Flags = HttpFlags },
     ];
@@ -147,10 +150,7 @@ internal static class HttpTools
             byte[] data = [];
             if (save != null)
             {
-                Directory.CreateDirectory(Path.GetDirectoryName(save)!);
-                await using var target = new FileStream(save, FileMode.Create, FileAccess.Write);
-                await response.Content.CopyToAsync(target, limit.Token);
-                size = target.Length;
+                size = await SaveAsync(response, save, limit.Token);
             }
             else
             {
@@ -195,14 +195,60 @@ internal static class HttpTools
             ctx.Err.WriteLine($"http: no complete answer from {uri.Host}:{uri.Port} within {Format.Duration(timeout)} (--timeout).");
             return 7;
         }
+        catch (BodyNotTaken ex)
+        {
+            // Not "no answer": the service answered, and what failed is on this side.
+            return ctx.Fail($"http: {uri.Host}:{uri.Port} answered {ex.Status}, but {ex.Message}{(ex.TooLong ? ": nothing of it was printed. --save PATH writes it to a file on the target" : "")}");
+        }
         catch (Exception ex) when (ex is HttpRequestException or IOException)
         {
             ctx.Err.WriteLine($"http: no answer from {uri.Host}:{uri.Port}: {Why(ex, certificate)}");
             return 7;
         }
-        catch (UnauthorizedAccessException ex) when (save != null)
+    }
+
+    /// <summary>The answer came, and its body could not be taken: too long to print, or the file for it cannot be written.</summary>
+    private sealed class BodyNotTaken(HttpResponseMessage response, string message) : Exception(message)
+    {
+        public string Status { get; } = $"{(int)response.StatusCode} {response.ReasonPhrase}".TrimEnd();
+
+        /// <summary>Longer than is read into memory (the other reason is a file that cannot be written).</summary>
+        public bool TooLong { get; init; }
+    }
+
+    /// <summary>Writes the body to a file; returns its size. What goes wrong with the file is told apart from what goes wrong with the connection.</summary>
+    private static async Task<long> SaveAsync(HttpResponseMessage response, string save, CancellationToken ct)
+    {
+        FileStream target;
+        try
         {
-            return ctx.Fail($"http: {save} cannot be written: {ex.Message}");
+            Directory.CreateDirectory(Path.GetDirectoryName(save)!);
+            target = new FileStream(save, FileMode.Create, FileAccess.Write);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
+        {
+            throw new BodyNotTaken(response, $"{save} cannot be written: {ex.Message} Nothing was saved.");
+        }
+
+        await using (target)
+        {
+            await using var source = await response.Content.ReadAsStreamAsync(ct);
+            var buffer = new byte[1 << 16];
+            int n;
+            while ((n = await source.ReadAsync(buffer, ct)) > 0)
+            {
+                try
+                {
+                    await target.WriteAsync(buffer.AsMemory(0, n), ct);
+                    await target.FlushAsync(ct); // here, where a full disk is still told apart from a lost connection
+                }
+                catch (IOException ex)
+                {
+                    throw new BodyNotTaken(response, $"{save} could not be written after its first {Format.Bytes(target.Length)}: {ex.Message} The file is incomplete.");
+                }
+            }
+
+            return target.Length;
         }
     }
 
@@ -226,6 +272,7 @@ internal static class HttpTools
         return ex.GetBaseException().Message;
     }
 
+    /// <exception cref="BodyNotTaken">The body is longer than <paramref name="most"/>.</exception>
     private static async Task<byte[]> ReadAsync(HttpResponseMessage response, int most, CancellationToken ct)
     {
         await using var source = await response.Content.ReadAsStreamAsync(ct);
@@ -235,7 +282,7 @@ internal static class HttpTools
         while ((n = await source.ReadAsync(buffer, ct)) > 0)
         {
             all.Write(buffer, 0, n);
-            if (all.Length > most) throw new IOException($"the body is more than {Format.Bytes(most)}: --save PATH writes it to a file on the target");
+            if (all.Length > most) throw new BodyNotTaken(response, $"its body is more than {Format.Bytes(most)}") { TooLong = true };
         }
 
         return all.ToArray();
@@ -246,15 +293,19 @@ internal static class HttpTools
     {
         if (data.Take(2000).Count(b => b == 0) > 0 && !(data.Length > 1 && data[0] is 0xFF or 0xFE)) return null;
         Encoding? said = null;
+        charset = charset?.Trim('"', '\'', ' ');
         if (charset is { Length: > 0 })
         {
             try
             {
-                said = Encoding.GetEncoding(charset.Trim('"', '\''));
+                // The code pages (euc-kr, shift_jis, windows-1252 ...) are not known to .NET until they are registered:
+                // without this every one of them was "unknown" and the body came out as Latin-1.
+                Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+                said = Encoding.GetEncoding(charset);
             }
             catch (ArgumentException)
             {
-                // one this build does not know: tried as UTF-8
+                // not the name of a character set: tried as UTF-8
             }
         }
 
@@ -267,7 +318,10 @@ internal static class HttpTools
         catch (DecoderFallbackException)
         {
             var text = Encoding.Latin1.GetString(data);
-            return text.Take(2000).Count(c => char.IsControl(c) && c is not ('\r' or '\n' or '\t')) > 4 ? null : text + "\n[not UTF-8 and it does not say what it is: letters outside ASCII may be shown wrongly]";
+            return text.Take(2000).Count(c => char.IsControl(c) && c is not ('\r' or '\n' or '\t')) > 4 ? null
+                : text + (charset is { Length: > 0 }
+                    ? $"\n[not UTF-8, and \"{Format.Clip(charset, 30)}\", which it says it is, is no character set agentprobe knows: letters outside ASCII may be shown wrongly]"
+                    : "\n[not UTF-8 and it does not say what it is: letters outside ASCII may be shown wrongly]");
         }
     }
 
@@ -292,6 +346,10 @@ internal static class HttpTools
         {
             ct.ThrowIfCancellationRequested();
             return (false, "it takes longer than 5s to answer");
+        }
+        catch (BodyNotTaken ex)
+        {
+            return (false, $"it answers {ex.Status}, but {ex.Message}: too long to look for the text in");
         }
         catch (Exception ex) when (ex is HttpRequestException or IOException)
         {

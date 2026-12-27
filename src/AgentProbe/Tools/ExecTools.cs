@@ -21,6 +21,10 @@ internal static class Shell
     /// <param name="onTempFile">Told about a script file this call wrote into the workspace, to be deleted when the command has ended.</param>
     public static ProcessStartInfo Build(string shell, string command, string cwd, TargetRuntime runtime, IReadOnlyList<string>? fileArgs = null, Action<string>? onTempFile = null)
     {
+        // Before anything is written: a shell that does not exist must not leave a script file in the workspace.
+        if (shell.ToLowerInvariant() is not ("cmd" or "powershell" or "ps" or "pwsh" or "ps32" or "powershell32"))
+            throw new ArgumentException($"Unknown shell '{shell}'. Use powershell, pwsh, ps32 or cmd.");
+
         if (fileArgs != null)
         {
             var cmd = shell.Equals("cmd", StringComparison.OrdinalIgnoreCase);
@@ -31,7 +35,7 @@ internal static class Shell
             // step failed does not come back as 0 (it follows the script's own text: the param block stays first and
             // its line numbers stay its own). cmd reads a batch file in the console's OEM code page.
             if (cmd) File.WriteAllText(file, command, LineDecoder.OemEncoding);
-            else File.WriteAllText(file, command.TrimEnd() + "\n" + PsSuffix + "\n", new UTF8Encoding(true));
+            else File.WriteAllText(file, WithExitRule(command), new UTF8Encoding(true));
             command = cmd
                 ? "\"" + file + "\"" + string.Concat(fileArgs.Select(x => " \"" + x.Replace("\"", "\"\"") + "\""))
                 : "& '" + file.Replace("'", "''") + "'" + string.Concat(fileArgs.Select(x => " " + PsArgument(x)));
@@ -82,6 +86,183 @@ internal static class Shell
         }
 
         return psi;
+    }
+
+    /// <summary>
+    /// A script file with the exit-code rule added: after its last line, or, in a script that is made of begin,
+    /// process and end blocks, inside the block that runs last, in front of its closing brace (a statement after such
+    /// blocks is a parse error, and the script would not run at all). Without a block to put it in (dynamicparam
+    /// only), the script stays as it is: its own `exit` still decides.
+    /// </summary>
+    internal static string WithExitRule(string script)
+    {
+        var (blocks, runsLast) = NamedBlocks(script);
+        if (!blocks) return script.TrimEnd() + "\n" + PsSuffix + "\n";
+        return runsLast is { } brace ? script[..brace] + ";" + PsSuffix.Trim() + " " + script[brace..] : script;
+    }
+
+    /// <summary>
+    /// Whether a PowerShell script is made of named blocks (begin, process, end, dynamicparam, clean) at its top level,
+    /// and the offset of the brace that closes the one that runs last when the script is run without pipeline input:
+    /// end, else process, else begin. It is read with only as much of PowerShell's syntax as tells code from strings
+    /// and comments. Where that does not come out even (a brace left open, code after the last block), the answer is
+    /// "no blocks", which is what every script was taken for before.
+    /// </summary>
+    internal static (bool blocks, int? runsLast) NamedBlocks(string script)
+    {
+        var closes = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        var i = 0;
+        var loose = false;
+        if (!SkipCode(script, ref i, false, closes, ref loose) || closes.Count == 0 || loose) return (false, null);
+        foreach (var name in new[] { "end", "process", "begin" })
+        {
+            if (closes.TryGetValue(name, out var at)) return (true, at);
+        }
+
+        return (true, null);
+    }
+
+    private static readonly string[] BlockNames = ["begin", "process", "end", "dynamicparam", "clean"];
+
+    /// <summary>
+    /// Goes over PowerShell code to its end, or (<paramref name="inner"/>) to the parenthesis that closes a $( ) inside
+    /// a string. False when it does not come out even.
+    /// </summary>
+    /// <param name="closes">Gets each top-level named block with the offset of its closing brace.</param>
+    /// <param name="loose">Set when code follows the last named block at the top level: then they are not the script's own blocks.</param>
+    private static bool SkipCode(string s, ref int i, bool inner, Dictionary<string, int> closes, ref bool loose)
+    {
+        var depth = 0;        // of { and ( together
+        string? block = null; // the named block that is open
+        var start = true;     // a statement can start here: nothing came yet, or a line break, a ; or a closing bracket came last
+        while (i < s.Length)
+        {
+            var c = s[i];
+            if (c is '\n' or ';')
+            {
+                start = true;
+                i++;
+                continue;
+            }
+
+            if (char.IsWhiteSpace(c))
+            {
+                i++;
+                continue;
+            }
+
+            if (c == '<' && i + 1 < s.Length && s[i + 1] == '#')
+            {
+                var end = s.IndexOf("#>", i + 2, StringComparison.Ordinal);
+                if (end < 0) return false;
+                i = end + 2;
+                continue;
+            }
+
+            // A # inside a word (a#b) is part of the word.
+            if (c == '#' && (i == 0 || char.IsWhiteSpace(s[i - 1]) || ";{}(),|".Contains(s[i - 1])))
+            {
+                var end = s.IndexOf('\n', i);
+                i = end < 0 ? s.Length : end;
+                continue;
+            }
+
+            if (inner && c == ')' && depth == 0)
+            {
+                i++;
+                return true;
+            }
+
+            var top = !inner && depth == 0;
+            if (top && start && char.IsAsciiLetter(c))
+            {
+                var end = i;
+                while (end < s.Length && (char.IsAsciiLetterOrDigit(s[end]) || s[end] is '_' or '-' or '.' or ':' or '\\')) end++;
+                var brace = end;
+                while (brace < s.Length && char.IsWhiteSpace(s[brace])) brace++;
+                if (brace < s.Length && s[brace] == '{' && BlockNames.Contains(s[i..end], StringComparer.OrdinalIgnoreCase))
+                {
+                    block = s[i..end];
+                    depth = 1;
+                    i = brace + 1;
+                    continue;
+                }
+            }
+
+            if (top) loose = true;
+            start = false;
+            switch (c)
+            {
+                case '`':
+                    i += 2; // the character after it is taken as it is
+                    continue;
+                case '@' when i + 1 < s.Length && s[i + 1] is '\'' or '"':
+                {
+                    // A here-string ends at a line that begins with its closing mark, whatever is in between.
+                    var end = s.IndexOf("\n" + s[i + 1] + "@", i + 2, StringComparison.Ordinal);
+                    if (end < 0) return false;
+                    i = end + 3;
+                    continue;
+                }
+
+                case '\'':
+                    for (i++; ; i++)
+                    {
+                        if (i >= s.Length) return false;
+                        if (s[i] != '\'') continue;
+                        if (i + 1 < s.Length && s[i + 1] == '\'') i++; // '' is a quote inside the string
+                        else break;
+                    }
+
+                    i++;
+                    continue;
+                case '"':
+                    for (i++; ; i++)
+                    {
+                        if (i >= s.Length) return false;
+                        if (s[i] == '`' || (s[i] == '"' && i + 1 < s.Length && s[i + 1] == '"'))
+                        {
+                            i++;
+                        }
+                        else if (s[i] == '$' && i + 1 < s.Length && s[i + 1] == '(')
+                        {
+                            // $( ) holds code again, with strings and braces of its own.
+                            i += 2;
+                            var ignored = false;
+                            if (!SkipCode(s, ref i, true, closes, ref ignored)) return false;
+                            i--;
+                        }
+                        else if (s[i] == '"')
+                        {
+                            break;
+                        }
+                    }
+
+                    i++;
+                    continue;
+                case '{' or '(':
+                    depth++;
+                    break;
+                case '}' or ')':
+                    if (--depth < 0) return false;
+                    start = true;
+                    if (depth == 0 && block != null && !inner)
+                    {
+                        closes[block] = i;
+                        block = null;
+                        loose = false;
+                    }
+
+                    break;
+                case ']':
+                    start = true; // an attribute in front of param or of a block
+                    break;
+            }
+
+            i++;
+        }
+
+        return !inner && depth == 0;
     }
 
     /// <summary>
@@ -400,8 +581,10 @@ internal sealed class JobManager(TargetRuntime runtime)
     /// </summary>
     private Job StartUnelevated(string exe, string arguments, string folder, string? name, IReadOnlyList<(string name, string value)>? env)
     {
+        // Only what --env sets: the rest is the person's own environment, which UnelevatedStart reads for the account
+        // it starts the program as. agentprobe's own is another account's (its profile, its %APPDATA%) when it was
+        // elevated with an administrator's password.
         var environment = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        foreach (System.Collections.DictionaryEntry e in Environment.GetEnvironmentVariables()) environment[(string)e.Key] = e.Value as string ?? "";
         if (env != null)
         {
             foreach (var (n, v) in env) environment[n] = v;
@@ -574,7 +757,9 @@ internal static class ExecTools
               (a game overlay, a sound or input tool's hook) stays out of an elevated one, and drag and drop
               from Explorer does not reach it. "It breaks for the person but not in the copy I started" is the
               sign. The program gets the desktop shell's rights, as from the Start menu; the answer says which
-              it got. What it writes is not captured (`logs` says so); everything else about the job works.
+              it got. Its environment is the one Windows gives that person's programs (their profile folders
+              and PATH, not agentprobe's own variables), with --env on top.
+              What it writes is not captured (`logs` says so); everything else about the job works.
               --replace IMAGE first closes the running instances of that program (MyApp.exe) the way a person
               does, by closing their windows, and waits for them to end (--replace-wait 15s): "swap the installed
               app for the build under test" in one command. When one does not close in time (an unsaved-changes
@@ -583,7 +768,8 @@ internal static class ExecTools
               the moment the process was created: its first window on the screen, the first time it waits for
               input, and its CPU use settling (under 5% of one core for a second). Numbers to compare between two
               builds or two PCs; each is measured to about 20 ms. It gives up after --timeout (default 60s) and says
-              which stages were not reached.
+              which stages were not reached. --timeout without --measure is refused (a job has no time limit), as
+              are --measure without --exe or --lnk and --replace-wait without --replace.
               --dismiss-firewall closes a Windows Firewall prompt that appears within a minute of the start, as
               its "Cancel" would (the program stays reachable on 127.0.0.1 only): for a target without
               administrator rights, where `firewall allow` cannot prevent the prompt. `logs <job>` says when it did.
@@ -597,13 +783,16 @@ internal static class ExecTools
             """
             logs <job> [--all] [--tail N] [--grep REGEX] [--no-fold]
               Without --all, returns only output produced since the previous `logs` call for that job.
+              --grep prints the lines that match; the new lines that do not match count as read all the same.
+              The last line says how many there were ("0 of 12 new lines match"), and --all still has them.
               Four or more lines in a row that differ only in their numbers (a retry loop, a progress counter)
               are printed as the first one and a line that says how many followed and gives the last, and so is
               the same PowerShell error from the same place of a script; --no-fold prints them all.
             """, LogsAsync) { Quiet = true },
         new("kill", "Run", "Stop a background job, or any process by pid/name",
             """
-            kill <job>                     stop a job started with `start` (its whole process tree)
+            kill <job>                     stop a job started with `start` (its whole process tree); for a job that
+                                           had ended already the answer says so, with its exit code
             kill --pid 1234 [--tree]       terminate one process (--tree: also everything it started)
             kill --name foo.exe [--tree]   terminate every process with that image name
             """, KillAsync),
@@ -635,6 +824,7 @@ internal static class ExecTools
         var a = ArgParser.Parse(args, "as-file", "no-fold");
         var command = a.Get("script") ?? string.Join(' ', a.Positionals);
         if (string.IsNullOrWhiteSpace(command)) return ctx.Fail("exec: no command given.");
+        if (a.Has("name")) throw new UsageException("--name names a background job, and exec waits for its command: it goes with `start`. Nothing was run.");
 
         var cwd = a.Get("cwd") is { } c ? ctx.Runtime.ResolvePath(c) : ctx.Runtime.WorkDir;
         ProcessStartInfo psi;
@@ -647,6 +837,7 @@ internal static class ExecTools
         }
         catch (Exception ex) when (ex is ArgumentException or IOException or UnauthorizedAccessException)
         {
+            Shell.DeleteScripts(scripts); // nothing runs from them
             return ctx.Fail("exec: " + ex.Message);
         }
 
@@ -791,6 +982,15 @@ internal static class ExecTools
         if (unelevated && !Native.UnelevatedStart.HasShell)
             return ctx.Fail("start: --unelevated: there is no desktop shell (explorer.exe) in this session to take the person's rights from. Nothing was started.");
         if (a.Has("replace-wait") && a.GetDuration("replace-wait") == null) return ctx.Fail($"start: --replace-wait wants a time like 15s, got '{a.Get("replace-wait")}'.");
+
+        // An option that does nothing without the one it belongs to is refused, not ignored: the answer would look
+        // like one to the command that was meant.
+        if (a.Flag("measure") && !(a.Has("exe") || a.Has("lnk")))
+            return ctx.Fail("start: --measure goes with --exe or --lnk (a program that is started itself). Nothing was started.");
+        if (a.Has("timeout") && !a.Flag("measure"))
+            return ctx.Fail("start: --timeout says how long --measure waits, and a job has no time limit of its own (`wait --job N --timeout ..` waits for one, `kill` ends it). Nothing was started.");
+        if (a.Has("replace-wait") && !a.Has("replace"))
+            return ctx.Fail("start: --replace-wait says how long --replace waits for the running program to close; there is no --replace. Nothing was started.");
         var measureFor = a.GetDuration("timeout") ?? TimeSpan.FromSeconds(60); // read before anything is started: a bad value refuses the whole command
 
         // Only once the program to start is known to be there: a mistyped path must not leave the app closed.
@@ -1064,13 +1264,51 @@ internal static class ExecTools
         var job = ctx.Runtime.Jobs.Find(a.Positionals[0]);
         if (job == null) return Task.FromResult(ctx.Fail($"logs: no job '{a.Positionals[0]}'."));
 
-        var text = job.Read(a.Flag("all") || a.Has("tail"));
-        text = TextFilter.Apply(text, a.Get("grep"), null, a.Has("tail") ? a.GetInt("tail", 50) : null, ctx.Err);
+        // The options are read before the output is: reading marks it as read, and a pattern or a number that is
+        // refused must not cost the lines it was meant for.
+        var all = a.Flag("all") || a.Has("tail");
+        int? tail = a.Has("tail") ? a.GetInt("tail", 50) : null;
+        System.Text.RegularExpressions.Regex? grep = null;
+        if (a.Get("grep") is { } pattern)
+        {
+            try
+            {
+                grep = new System.Text.RegularExpressions.Regex(pattern, System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+            }
+            catch (ArgumentException ex)
+            {
+                return Task.FromResult(ctx.Fail($"logs: bad --grep pattern: {ex.Message} Nothing was read."));
+            }
+        }
+
+        var text = job.Read(all);
+        int lines = 0, matching = 0;
+        if (grep != null)
+        {
+            var kept = new StringBuilder();
+            foreach (var line in text.Split('\n', StringSplitOptions.RemoveEmptyEntries))
+            {
+                lines++;
+                if (!grep.IsMatch(line)) continue;
+                matching++;
+                kept.Append(line).Append('\n');
+            }
+
+            text = kept.ToString();
+        }
+
+        text = TextFilter.Apply(text, null, null, tail, ctx.Err);
         if (!a.Flag("no-fold")) text = LineFold.Text(PsErrors.FoldRepeats(text));
         ctx.Out.Write(text);
         if (text.Length > 0 && !text.EndsWith('\n')) ctx.Out.WriteLine();
         var state = job.ExitCode is { } code ? "exited " + Native.ProcessDetails.ExitCodeName((uint)code) : "still running";
-        ctx.Out.WriteLine($"[job {job.Id} {state}{(!job.CapturesOutput ? ", its output is not captured (started with --unelevated)" : text.Length == 0 ? ", no new output" : "")}]");
+
+        // The lines --grep left out are read all the same: how many there were is said, so that "nothing matches"
+        // is not taken for "it wrote nothing".
+        var filtered = grep != null && lines > 0
+            ? $", {matching} of {lines} {(all ? "" : "new ")}lines match /{Format.Clip(grep.ToString(), 40)}/" + (matching < lines && !all ? $" (the others count as read; `logs {job.Id} --all` has them)" : "")
+            : null;
+        ctx.Out.WriteLine($"[job {job.Id} {state}{(!job.CapturesOutput ? ", its output is not captured (started with --unelevated)" : filtered ?? (text.Length == 0 ? ", no new output" : ""))}]");
         return Task.FromResult(0);
     }
 
@@ -1097,6 +1335,13 @@ internal static class ExecTools
         if (a.Positionals.Count == 0) return Task.FromResult(ctx.Fail("kill: give a job id, --pid or --name."));
         var job = ctx.Runtime.Jobs.Find(a.Positionals[0]);
         if (job == null) return Task.FromResult(ctx.Fail($"kill: no job '{a.Positionals[0]}'. For a process use --pid."));
+        if (job.Process.HasExited)
+        {
+            // Nothing was killed: said with how it ended, which "killed" would hide (a crash before the kill came).
+            ctx.Out.WriteLine($"job {job.Id} had already ended (exit {Native.ProcessDetails.ExitCodeName((uint)job.Process.ExitCode)}); nothing was killed");
+            return Task.FromResult(0);
+        }
+
         Shell.KillTree(job.Process);
         ctx.Out.WriteLine($"job {job.Id} killed");
         return Task.FromResult(0);

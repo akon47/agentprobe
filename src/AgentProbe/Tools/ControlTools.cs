@@ -248,8 +248,14 @@ internal static partial class ControlTools
             }
 
             if (hits.Count == 0) return Task.FromResult(ctx.Fail(a.Positionals.Count == 0 ? "freeze --off: this session has frozen nothing." : $"freeze --off: this session has not frozen '{a.Positionals[0]}'."));
-            foreach (var f in hits) ctx.Out.WriteLine(Thaw(ctx.Runtime, f, "resumed (freeze --off)"));
-            return Task.FromResult(0);
+            var left = 0;
+            foreach (var f in hits)
+            {
+                ctx.Out.WriteLine(Thaw(ctx.Runtime, f, "resumed (freeze --off)", out var resumed));
+                if (!resumed) left++;
+            }
+
+            return Task.FromResult(left > 0 ? 1 : 0);
         }
 
         var p = Pick(ctx, "freeze", a);
@@ -277,7 +283,11 @@ internal static partial class ControlTools
 
         var what = $"freeze of {p.Name} (pid {p.Pid})";
         ProcessControls.Frozen? entry = null;
-        Action undo = () => Resume(entry!);
+        Action undo = () =>
+        {
+            // Thrown, so that the end of the session says "could not revert" and not "reverted" for a process that stays frozen.
+            if (Resume(entry!, out _) is { } problem) throw new InvalidOperationException(problem);
+        };
         entry = new ProcessControls.Frozen { Pid = p.Pid, CreateTime = p.CreateTime, Name = p.Name, Undo = undo };
         lock (controls.Gate) controls.FrozenProcesses[key] = entry;
         ctx.Runtime.AddUndo(what, undo);
@@ -290,7 +300,7 @@ internal static partial class ControlTools
             var runtime = ctx.Runtime;
             _ = Task.Delay(duration.Value, token).ContinueWith(t =>
             {
-                if (!t.IsCanceled) Thaw(runtime, entry, $"resumed after {Format.Duration(duration.Value)}");
+                if (!t.IsCanceled) Thaw(runtime, entry, $"resumed after {Format.Duration(duration.Value)}", out _);
             }, TaskScheduler.Default);
         }
 
@@ -301,30 +311,43 @@ internal static partial class ControlTools
     }
 
     /// <summary>Resumes a process this session froze and forgets it; the text says what happened.</summary>
-    private static string Thaw(TargetRuntime runtime, ProcessControls.Frozen f, string how)
+    /// <param name="resumed">False when it is still frozen: Windows refused. It stays remembered, for another try and for the end of the session.</param>
+    private static string Thaw(TargetRuntime runtime, ProcessControls.Frozen f, string how, out bool resumed)
     {
+        resumed = true;
         lock (runtime.Controls.Gate)
         {
             if (!runtime.Controls.FrozenProcesses.Remove((f.Pid, f.CreateTime))) return $"{f.Name} ({f.Pid}) was already resumed";
         }
 
+        if (Resume(f, out var gone) is { } problem)
+        {
+            // Not "has ended while frozen": it is there and frozen. It is remembered again, with its undo.
+            lock (runtime.Controls.Gate) runtime.Controls.FrozenProcesses[(f.Pid, f.CreateTime)] = f;
+            resumed = false;
+            var failed = $"{f.Name} ({f.Pid}) could NOT be resumed and is still frozen: {problem}";
+            runtime.Audit.Write(failed);
+            return failed;
+        }
+
         f.Timer?.Cancel();
         runtime.RemoveUndo(f.Undo);
-        var gone = !Resume(f);
         var text = gone ? $"{f.Name} ({f.Pid}) has ended while frozen (nothing to resume)" : $"{f.Name} ({f.Pid}) {how}";
         runtime.Audit.Write(gone ? text : $"resumed {f.Name} (pid {f.Pid}) ({how})");
         return text;
     }
 
-    /// <summary>False when the process is gone (or is another process now that has its id).</summary>
-    private static bool Resume(ProcessControls.Frozen f)
+    /// <summary>Null when the process runs again or is gone (or is another process now that has its id); else why it is still frozen.</summary>
+    private static string? Resume(ProcessControls.Frozen f, out bool gone)
     {
-        if (!ProcessSnapshot.Take().Any(x => x.Pid == f.Pid && x.CreateTime == f.CreateTime)) return false;
+        gone = !ProcessSnapshot.Take().Any(x => x.Pid == f.Pid && x.CreateTime == f.CreateTime);
+        if (gone) return null;
         var h = Win32.OpenProcess(PROCESS_SUSPEND_RESUME, false, f.Pid);
-        if (h == 0) return false;
+        if (h == 0) return $"it could not be opened (0x{Marshal.GetLastPInvokeError():X})";
         try
         {
-            return NtResumeProcess(h) >= 0;
+            var status = NtResumeProcess(h);
+            return status >= 0 ? null : $"Windows refused to resume it (0x{status:X8})";
         }
         finally
         {
@@ -348,8 +371,14 @@ internal static partial class ControlTools
             }
 
             if (hits.Count == 0) return Task.FromResult(ctx.Fail(a.Positionals.Count == 0 ? "limit --off: this session has limited nothing." : $"limit --off: this session has not limited '{a.Positionals[0]}'."));
-            foreach (var l in hits) ctx.Out.WriteLine(Unlimit(ctx.Runtime, l));
-            return Task.FromResult(0);
+            var left = 0;
+            foreach (var l in hits)
+            {
+                ctx.Out.WriteLine(Unlimit(ctx.Runtime, l, out var complete));
+                if (!complete) left++;
+            }
+
+            return Task.FromResult(left > 0 ? 1 : 0);
         }
 
         if (!a.Has("cores") && !a.Has("cpus") && !a.Has("priority") && !a.Has("memory") && !a.Has("upload"))
@@ -422,7 +451,12 @@ internal static partial class ControlTools
             if (!controls.LimitedProcesses.TryGetValue(key, out entry))
             {
                 ProcessControls.Limited? created = null;
-                Action undo = () => Restore(created!);
+                Action undo = () =>
+                {
+                    // Thrown, so that the end of the session says "could not revert" and not "reverted" for a limit that stays.
+                    var text = Restore(created!, out var complete);
+                    if (!complete) throw new InvalidOperationException(text);
+                };
                 created = new ProcessControls.Limited { Pid = p.Pid, CreateTime = p.CreateTime, Name = p.Name, Undo = undo };
                 entry = created;
                 controls.LimitedProcesses[key] = entry;
@@ -517,22 +551,26 @@ internal static partial class ControlTools
         return Task.FromResult(0);
     }
 
-    private static string Unlimit(TargetRuntime runtime, ProcessControls.Limited l)
+    /// <param name="complete">False when a part of it could not be put back; the text says which.</param>
+    private static string Unlimit(TargetRuntime runtime, ProcessControls.Limited l, out bool complete)
     {
+        complete = true;
         lock (runtime.Controls.Gate)
         {
             if (!runtime.Controls.LimitedProcesses.Remove((l.Pid, l.CreateTime))) return $"{l.Name} ({l.Pid}) was already put back";
         }
 
         runtime.RemoveUndo(l.Undo);
-        var text = Restore(l);
-        runtime.Audit.Write($"limits on {l.Name} (pid {l.Pid}) put back: {text}");
+        var text = Restore(l, out complete);
+        runtime.Audit.Write($"limits on {l.Name} (pid {l.Pid}) {(complete ? "put back" : "NOT put back completely")}: {text}");
         return $"{l.Name} ({l.Pid}): {text}";
     }
 
     /// <summary>Puts back what this session changed; says what it did.</summary>
-    private static string Restore(ProcessControls.Limited l)
+    /// <param name="complete">False when a part of it could not be put back.</param>
+    private static string Restore(ProcessControls.Limited l, out bool complete)
     {
+        complete = true;
         if (!ProcessSnapshot.Take().Any(x => x.Pid == l.Pid && x.CreateTime == l.CreateTime))
         {
             if (l.Job != 0) Win32.CloseHandle(l.Job);
@@ -540,26 +578,34 @@ internal static partial class ControlTools
         }
 
         var parts = new List<string>();
+        var ok = true;
+        string Not(string what)
+        {
+            ok = false;
+            return what;
+        }
+
         var h = Win32.OpenProcess(Win32.PROCESS_QUERY_INFORMATION | PROCESS_SET_INFORMATION, false, l.Pid);
         if (h != 0)
         {
-            if (l.Affinity is { } mask) parts.Add(SetProcessAffinityMask(h, mask) ? $"CPU {Cpus(mask)} again" : "the CPU affinity could NOT be put back");
-            if (l.Priority is { } prio) parts.Add(SetPriorityClass(h, prio) ? $"priority {PriorityName(prio)} again" : "the priority could NOT be put back");
+            if (l.Affinity is { } mask) parts.Add(SetProcessAffinityMask(h, mask) ? $"CPU {Cpus(mask)} again" : Not("the CPU affinity could NOT be put back"));
+            if (l.Priority is { } prio) parts.Add(SetPriorityClass(h, prio) ? $"priority {PriorityName(prio)} again" : Not("the priority could NOT be put back"));
             Win32.CloseHandle(h);
         }
         else if (l.Affinity != null || l.Priority != null)
         {
-            parts.Add("could not be opened to put its CPU affinity and priority back");
+            parts.Add(Not("could NOT be opened to put its CPU affinity and priority back"));
         }
 
         if (l.Job != 0)
         {
-            if (l.Upload) parts.Add(SetUploadLimit(l.Job, 0) ? "no upload limit" : "the upload limit could NOT be lifted");
-            parts.Add(SetMemoryLimit(l.Job, 0) ? "no memory limit (it stays in an unlimited job)" : "the memory limit could NOT be lifted");
+            if (l.Upload) parts.Add(SetUploadLimit(l.Job, 0) ? "no upload limit" : Not("the upload limit could NOT be lifted"));
+            parts.Add(SetMemoryLimit(l.Job, 0) ? "no memory limit (it stays in an unlimited job)" : Not("the memory limit could NOT be lifted"));
             Win32.CloseHandle(l.Job);
             l.Job = 0;
         }
 
+        complete = ok;
         return string.Join("; ", parts);
     }
 

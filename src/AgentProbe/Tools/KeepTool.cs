@@ -11,7 +11,7 @@ namespace AgentProbe.Tools;
 /// A test that changes an app's settings otherwise begins with a script that copies them away and ends, when nobody
 /// forgets, with one that copies them back.
 /// </summary>
-internal static class KeepTools
+internal static partial class KeepTools
 {
     private static string[] KeepFlags => ["restore", "forget"];
 
@@ -28,7 +28,8 @@ internal static class KeepTools
               your own: it may hold its files open, or write its settings again when it ends.
               "As it was" includes what did not exist: a file or value made since is DELETED at the restore, also one the
               person at that PC made in a kept folder. Hence no folder that holds other things: a drive, a user profile,
-              the Windows and Program Files folders and a hive's top keys are refused, as is more than 1 GB or 20,000 files.
+              the Windows and Program Files folders and a hive's top keys are refused, as is more than 1 GB or 20,000 files,
+              and a folder that holds the session workspace (the copies are kept there).
               File permissions, and links to other folders, are not followed or put back.
               A reboot or an update of agentprobe puts them back first; keep them again afterwards if needed. If agentprobe
               is killed, nothing is put back: the copies stay in its folder in %TEMP%\agentprobe for two weeks.
@@ -136,6 +137,12 @@ internal static class KeepTools
 
     private static string Some(List<string> list) => string.Join(", ", list.Take(8)) + (list.Count > 8 ? $" and {list.Count - 8} more" : "");
 
+    [System.Runtime.InteropServices.LibraryImport("advapi32.dll", StringMarshalling = System.Runtime.InteropServices.StringMarshalling.Utf16)]
+    private static unsafe partial int RegQueryValueExW(nint key, string name, nint reserved, out uint type, byte* data, ref uint size);
+
+    [System.Runtime.InteropServices.LibraryImport("advapi32.dll", StringMarshalling = System.Runtime.InteropServices.StringMarshalling.Utf16)]
+    private static unsafe partial int RegSetValueExW(nint key, string name, uint reserved, uint type, byte* data, uint size);
+
     private static int List(ToolContext ctx)
     {
         List<Item> items;
@@ -160,9 +167,12 @@ internal static class KeepTools
         List<Item> items;
         lock (Items) items = [.. Items];
         if (items.Count == 0) return ctx.Fail("keep: nothing is remembered.");
-        if (a.Positionals.Count > 0)
+        // The number comes as a word of its own (--restore 2) or in the option (--restore=2), which was read as "all".
+        var which = a.Positionals.ToList();
+        if (a.Get(restore ? "restore" : "forget") is { } inOption) which.Insert(0, inOption);
+        if (which.Count > 0)
         {
-            if (a.Positionals.Count > 1 || !int.TryParse(a.Positionals[0], out var n) || n < 1 || n > items.Count) return ctx.Fail($"keep: which one? A number from 1 to {items.Count}, as `keep` lists them. Nothing was changed.");
+            if (which.Count > 1 || !int.TryParse(which[0], out var n) || n < 1 || n > items.Count) return ctx.Fail($"keep: which one? A number from 1 to {items.Count}, as `keep` lists them. Nothing was changed.");
             items = [items[n - 1]];
         }
 
@@ -217,6 +227,12 @@ internal static class KeepTools
         {
             path = path.TrimEnd('\\');
             if (Refused(path) is { } why) return (null, $"{path} {why}.");
+
+            // The copy is made in the session workspace. Kept as a part of what it is a copy of, it would count as
+            // "made since" at the restore and be deleted first, with nothing left to put the changed files back from.
+            var copies = Path.Combine(runtime.WorkDir, "kept");
+            if (Overlap(path, copies))
+                return (null, $"{path} is, or holds, the folder of agentprobe's session workspace where these copies are kept ({copies}): name the app's own folder, or another folder of the workspace.");
             var folder = Directory.Exists(path);
             var item = new KeptPath(path, Path.Combine(runtime.WorkDir, "kept", Guid.NewGuid().ToString("N")[..8]), folder, folder || File.Exists(path));
             try
@@ -483,13 +499,49 @@ internal static class KeepTools
             }
         }
 
+        /// <summary>
+        /// A value as its type number and its bytes: for the types .NET's registry classes do not read (a resource
+        /// list, a link, a program's own type number: they come back as nothing) or would not write back as they were
+        /// (REG_NONE with data would become REG_BINARY).
+        /// </summary>
+        private sealed record Raw(uint Type, byte[] Data);
+
+        private static (object value, RegistryValueKind kind) ReadValue(RegistryKey key, string name)
+        {
+            var kind = key.GetValueKind(name);
+            if (kind is not (RegistryValueKind.Unknown or RegistryValueKind.None) && key.GetValue(name, null, RegistryValueOptions.DoNotExpandEnvironmentNames) is { } value) return (value, kind);
+            return (RawValue(key, name), RegistryValueKind.Unknown);
+        }
+
+        private static unsafe Raw RawValue(RegistryKey key, string name)
+        {
+            var handle = key.Handle.DangerousGetHandle();
+            uint size = 0;
+            var rc = RegQueryValueExW(handle, name, 0, out var type, null, ref size);
+            var data = new byte[size];
+            if (rc == 0 && size > 0)
+            {
+                fixed (byte* p = data) rc = RegQueryValueExW(handle, name, 0, out type, p, ref size);
+            }
+
+            if (rc != 0) throw new IOException($"the value {(name.Length > 0 ? name : "(default)")} could not be read (error {rc})");
+            return new Raw(type, data[..(int)size]);
+        }
+
+        private static unsafe void WriteRaw(RegistryKey key, string name, Raw raw)
+        {
+            int rc;
+            fixed (byte* p = raw.Data) rc = RegSetValueExW(key.Handle.DangerousGetHandle(), name, 0, raw.Type, p, (uint)raw.Data.Length);
+            if (rc != 0) throw new IOException($"the value {(name.Length > 0 ? name : "(default)")} could not be written (error {rc})");
+        }
+
         private static Node Read(RegistryKey key, ref int count)
         {
             var node = new Node();
             foreach (var v in key.GetValueNames())
             {
                 count++;
-                node.Values[v] = (key.GetValue(v, null, RegistryValueOptions.DoNotExpandEnvironmentNames)!, key.GetValueKind(v));
+                node.Values[v] = ReadValue(key, v);
             }
 
             foreach (var s in key.GetSubKeyNames())
@@ -506,6 +558,7 @@ internal static class KeepTools
         {
             (byte[] a, byte[] b) => a.AsSpan().SequenceEqual(b),
             (string[] a, string[] b) => a.AsSpan().SequenceEqual(b),
+            (Raw a, Raw b) => a.Type == b.Type && a.Data.AsSpan().SequenceEqual(b.Data),
             _ => Equals(x, y),
         };
 
@@ -578,11 +631,13 @@ internal static class KeepTools
 
         private static void Put(Node was, RegistryKey key, string at, List<string> left)
         {
-            foreach (var v in key.GetValueNames().Where(v => !was.Values.ContainsKey(v))) key.DeleteValue(v, false);
+            var there = key.GetValueNames().ToHashSet(StringComparer.OrdinalIgnoreCase);
+            foreach (var v in there.Where(v => !was.Values.ContainsKey(v))) key.DeleteValue(v, false);
             foreach (var (name, v) in was.Values)
             {
-                if (key.GetValue(name, null, RegistryValueOptions.DoNotExpandEnvironmentNames) is { } now && key.GetValueKind(name) == v.kind && Equal(now, v.value)) continue;
-                key.SetValue(name, v.value, v.kind is RegistryValueKind.Unknown or RegistryValueKind.None ? RegistryValueKind.Binary : v.kind);
+                if (there.Contains(name) && ReadValue(key, name) is var now && now.kind == v.kind && Equal(now.value, v.value)) continue;
+                if (v.value is Raw raw) WriteRaw(key, name, raw);
+                else key.SetValue(name, v.value, v.kind);
             }
 
             foreach (var s in key.GetSubKeyNames().Where(s => !was.Keys.ContainsKey(s))) key.DeleteSubKeyTree(s, false);

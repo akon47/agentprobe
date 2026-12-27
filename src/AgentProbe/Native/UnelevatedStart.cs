@@ -36,7 +36,7 @@ internal static unsafe partial class UnelevatedStart
     /// <param name="exe">Full path of the program.</param>
     /// <param name="arguments">Its arguments as one command-line string (already quoted), or empty.</param>
     /// <param name="cwd">The folder it starts in.</param>
-    /// <param name="environment">Its whole environment.</param>
+    /// <param name="environment">Variables to set for it (--env), on top of the environment of the person it runs as.</param>
     /// <param name="beforeRun">
     /// Called with the pid while the program is still suspended: the place to open it, so that even a program that
     /// ends at once is not gone before somebody holds it. When it throws, the program is ended and nothing was started.
@@ -63,7 +63,12 @@ internal static unsafe partial class UnelevatedStart
 
             // CreateProcess may write to the command line, so it gets a buffer of its own.
             var commandLine = (Quote(exe) + (arguments.Length > 0 ? " " + arguments : "") + "\0").ToCharArray();
-            var block = EnvironmentBlock(environment).ToCharArray();
+
+            // The environment of the account the program runs as, not agentprobe's own: that is another account's
+            // (its profile, its %APPDATA%, its %TEMP%) when agentprobe was elevated with an administrator's password.
+            var all = PersonEnvironment(token);
+            foreach (var (name, value) in environment) all[name] = value;
+            var block = EnvironmentBlock(all).ToCharArray();
             var desktop = "winsta0\\default\0".ToCharArray();
             fixed (char* pCommandLine = commandLine, pBlock = block, pDesktop = desktop)
             {
@@ -99,6 +104,32 @@ internal static unsafe partial class UnelevatedStart
             if (token != 0) CloseHandle(token);
             if (shellToken != 0) CloseHandle(shellToken);
             if (shellProcess != 0) CloseHandle(shellProcess);
+        }
+    }
+
+    /// <summary>
+    /// The environment Windows gives the programs of the account a token is of, as at its logon: its profile folders,
+    /// its PATH, its own variables. Nothing of the process that asks is in it.
+    /// </summary>
+    internal static Dictionary<string, string> PersonEnvironment(nint token)
+    {
+        if (!CreateEnvironmentBlock(out var block, token, false)) throw Failed("the environment of the person at the PC could not be read");
+        try
+        {
+            var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            for (var p = (char*)block; *p != '\0';)
+            {
+                var entry = new string(p);
+                p += entry.Length + 1;
+                var eq = entry.IndexOf('=', 1); // from the second character: "=C:=C:\folder" is a name that begins with the sign
+                if (eq > 0) result[entry[..eq]] = entry[(eq + 1)..];
+            }
+
+            return result;
+        }
+        finally
+        {
+            DestroyEnvironmentBlock(block);
         }
     }
 
@@ -183,6 +214,14 @@ internal static unsafe partial class UnelevatedStart
     [LibraryImport("advapi32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static partial bool DuplicateTokenEx(nint token, uint access, nint attributes, int impersonationLevel, int tokenType, out nint duplicate);
+
+    [LibraryImport("userenv.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool CreateEnvironmentBlock(out nint environment, nint token, [MarshalAs(UnmanagedType.Bool)] bool inherit);
+
+    [LibraryImport("userenv.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool DestroyEnvironmentBlock(nint environment);
 
     [LibraryImport("advapi32.dll", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
     [return: MarshalAs(UnmanagedType.Bool)]
