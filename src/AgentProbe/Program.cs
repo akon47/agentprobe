@@ -42,6 +42,7 @@ internal static partial class Program
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             Console.Error.WriteLine($"agentprobe: {ex.GetType().Name}: {ex.Message}");
+            if (args.Length == 0 || args[0].Equals("share", StringComparison.OrdinalIgnoreCase)) HoldWindow();
             return 1;
         }
         finally
@@ -144,6 +145,28 @@ internal static partial class Program
         var code = await ShareHost.RunAsync(args);
         return code == ShareHost.SwitchToDeveloper ? await Home.ShowAsync(openBrowser: false, interactive: true, ownWindow: OwnsConsole()) : code;
     }
+
+    /// <summary>
+    /// A window of our own (a double-click, a shortcut) closes with the process: what was just said there is left to
+    /// be read until Enter, for two minutes at most. Not in a window that was started hidden: nobody could press it.
+    /// </summary>
+    internal static void HoldWindow()
+    {
+        if (Console.IsInputRedirected || Console.IsOutputRedirected || !OwnsConsole() || StartedHidden()) return;
+        Console.WriteLine();
+        Console.Write(Util.Lang.T("Press Enter to close.", "Enter를 누르면 닫힙니다."));
+        Task.Run(Console.ReadLine).Wait(TimeSpan.FromMinutes(2));
+    }
+
+    private static unsafe bool StartedHidden()
+    {
+        var info = stackalloc byte[104]; // STARTUPINFOW
+        GetStartupInfoW(info);
+        return (*(uint*)(info + 60) & 1) != 0 && *(ushort*)(info + 64) == 0; // STARTF_USESHOWWINDOW with SW_HIDE
+    }
+
+    [LibraryImport("kernel32.dll")]
+    private static unsafe partial void GetStartupInfoW(byte* info);
 
     /// <summary>True when this process is the only one attached to its console, i.e. it was started by a double-click.</summary>
     private static unsafe bool OwnsConsole()

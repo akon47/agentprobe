@@ -19,7 +19,7 @@ internal static partial class InspectTools
             """
             stacks <pid|name> [--tid N] [--frames 14] [--top 12] [--native] [--symbols DIR-ON-THE-DEVELOPER-PC] [--ms-symbols]
             stacks <pid|name> --sample 10s [--tid N] [--top 15] [--native]
-              --sample: where its processor time goes, by function, from many looks at the threads that run: the
+              --sample (1s to 2m): where its processor time goes, by function, from many looks at the threads that run: the
               function itself (SELF) and with what it called (WITHIN), the program's own functions behind a hot
               library call, and the stack seen most. .NET Core 3 and later: sampled by the runtime itself, about every
               millisecond, .NET methods only (--native looks at the native stacks instead). No administrator rights.

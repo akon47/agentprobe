@@ -91,6 +91,7 @@ internal static partial class Home
                     }
 
                     Console.WriteLine(Lang.T("agentprobe was updated. Start it again to use the new version.", "agentprobe를 업데이트했습니다. 다시 실행하면 새 버전입니다."));
+                    Program.HoldWindow();
                     return 0;
                 case Closed.NotSupported:
                     break;
@@ -929,7 +930,7 @@ internal static partial class Home
             Append(new Block("> " + line, 0, Sgr: "1"));
             switch (name)
             {
-                case "dashboard":
+                case "dashboard" when !words.Any(w => w is "--help" or "-h" or "/?"):
                     OpenBrowser(_c.Url);
                     Append(new Block(Lang.T("opened in the browser: ", "브라우저에서 열었습니다: ") + _c.Url));
                     OfferBack();

@@ -159,7 +159,8 @@ with the evidence of that moment; `--keep-going` counts how often; `--watch MyAp
 
 The remote command's own exit code for `exec`; `0` success; `1` a tool's "no" (`expect` failed); `2` wrong
 usage, or it could not be done (no such window, no rights: the text says which); `3` no such target, or several and
-none named; `4` held back because something is running (`update`, `elevate`: `--force`); `5` paused, or `elevate`
+none named; `4` held back because something is running, or `update` would put an older version there (`update`, `elevate`:
+`--force`); `5` paused, or `elevate`
 refused, by the person at the target (ask the user); `6` refused: the PC is shared read-only; `7` `http` got no answer; `75` connection
 lost (the command may still be running: see `history`; `exec --reattach 5m` waits for it instead); `124` timeout; `130` cancelled. Crash codes are decoded,
 e.g. `0xC0000005 access violation`, `0xC0000135 DLL not found`, `0xE0434352 .NET exception`; `0x80008081` to
@@ -542,7 +543,8 @@ Settings this session changed (`crashdumps on`, `keep`, a firewall rule) are put
 answer names them: turn them on again afterwards if you still need them.
 History also survives a reboot of the target and an update of agentprobe there (those entries have no output any
 more). `orphaned` runs finished after the connection dropped; `agentprobe result <#>` returns their output.
-`history` keeps the last 300 commands, and `result` the last 256K of each one's output.
+`history` keeps the last 300 commands (60 of them across a reboot or an update), and `result` the end of each one's
+output, at least the last 192K.
 
 <!-- topic: trust | how far to trust an answer: what each tool measures, estimates or cannot see -->
 ## How far to trust an answer

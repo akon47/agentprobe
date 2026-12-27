@@ -765,7 +765,7 @@ Start-Sleep 7200
     $r = AP -t local wait --port $port --timeout 5s
     Check 'wait --port succeeds' ($r.Code -eq 0) $r.Out
     $r = AP -t local expect --port $port --port 1 --timeout 1s; $r2 = AP -t local expect --port $port --window --timeout 1s; $r3 = AP -t local expect --port $port --grep
-    Check 'expect: a condition given twice or without its value is refused, not left out' ($r.Code -eq 2 -and $r.Out -match '--port is there 2 times' -and $r2.Code -ne 0 -and $r3.Code -eq 2 -and $r3.Out -match '--grep needs a value') "$($r.Out)`n$($r2.Out)`n$($r3.Out)"
+    Check 'expect: a condition given twice or without its value is refused, not left out' ($r.Code -eq 2 -and $r.Out -match '--port is there 2 times' -and $r2.Code -eq 2 -and $r2.Out -match '--window needs a value' -and $r3.Code -eq 2 -and $r3.Out -match '--grep needs a value') "$($r.Out)`n$($r2.Out)`n$($r3.Out)"
     # All must hold at the same time: the file is there at first, and gone by the time the port is open.
     $soon = Join-Path $work 'only-at-first.txt'; Set-Content $soon 'x'
     $later = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0); $later.Start(); $laterPort = $later.LocalEndpoint.Port; $later.Stop()
@@ -1128,6 +1128,9 @@ while (-not (Test-Path '__WORK__\tone-go.txt')) { Start-Sleep -Milliseconds 20 }
     $r = AP -t local exec 'Write-Output must-not-run' --full
     Check 'exec: an agentprobe option after the command is refused, not sent along as part of the command' ($r.Code -eq 2 -and $r.Out -match "'--full' comes after the command" -and $r.Out -notmatch '(?m)^must-not-run') "$($r.Code) $($r.Out)"
     Check 'exec: the same text inside the quotes is the command''s own business' ((AP -t local exec 'Write-Output ok --full').Out -match '(?m)^ok$') ''
+
+    $refused = @('allow', 'block', 'unblock' | Where-Object { $r = AP -t local firewall $_ "$env:WINDIR\System32\where.exe"; $r.Code -ne 2 -or $r.Out -notmatch 'needs a real session' })
+    Check 'firewall allow, block and unblock are refused for -t local, where nothing would take the rule back' ($refused.Count -eq 0) "not refused: $refused"
 
     # The firewall rules Windows keeps for programs of agentprobe workspaces, against what Windows has stored.
     $stored = @((Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\FirewallRules').PSObject.Properties | Where-Object { $_.Value -is [string] -and $_.Value -match '\|App=[^|]*\\agentprobe\\work-' })
@@ -3847,6 +3850,9 @@ $t.Add_Tick({ if (Test-Path '__WORK__\rec-go.txt') { $script:t.Stop(); $script:l
                 Check 'record: a window that changes all over is a change of 100% of the picture, not a new size' ($r.Out -match '(?m)s  changed.*: 100(\.0)?% of the picture' -and $r.Out -notmatch 'changed its size') $r.Out
 
                 # ------------------------------------------------------------------ history --as-steps and report
+                [void](AP -t verify start --name stepjob -f $blocks -Code 0)
+                $r = AP -t verify history --as-steps --last 1
+                Check 'history --as-steps: a script sent with start -f is a start line with the script''s place in it' ($r.Out -match '(?m)^start --name stepjob -f SCRIPT-OF-RUN-\d+\.ps1 -- -Code 0\s*$') $r.Out
                 $stepFile = Join-Path $work 'step-made.txt'
                 [void](AP -t verify exec "Set-Content '$stepFile' 'step-$nguid'")
                 [void](AP -t verify expect --file $stepFile)

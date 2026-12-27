@@ -153,7 +153,7 @@ internal static partial class Cli
                                 start screen shows, as 3F9A-21C4-88D0-B7E1)
                   --yes         accept the first developer PC that answers, without asking: only on an isolated network
                   --read-only   it may look, not run or change anything
-                  --minimized   the window starts minimized
+                  --minimized   the window goes to the taskbar once a developer PC is connected
                   --controller HOST[,HOST] is the same as giving the addresses
                   --dry-run     only shows where it looks and which developer PCs answer; nothing is shared
                 """,
@@ -167,7 +167,7 @@ internal static partial class Cli
                                 예: 3F9A-21C4-88D0-B7E1)
                   --yes         처음 응답하는 개발 PC를 묻지 않고 승인합니다: 격리된 네트워크에서만 쓰세요
                   --read-only   볼 수만 있고 실행하거나 바꿀 수 없습니다
-                  --minimized   창을 최소화한 채 시작합니다
+                  --minimized   개발 PC가 연결되면 창을 작업 표시줄로 내립니다
                   --controller 주소[,주소]는 주소를 그냥 적는 것과 같습니다
                   --dry-run     어디를 찾는지, 어떤 개발 PC가 응답하는지만 보여 줍니다. 공유하지 않습니다
                 """)),
@@ -186,13 +186,13 @@ internal static partial class Cli
                 """
                 home
                   The start screen: the texts to give an AI agent with keys and clicks to copy them, the connected PCs,
-                  and a line to type commands in. Also what agentprobe shows when a developer PC starts it without
-                  arguments.
+                  and a line to type commands in. Also what "Use as developer PC" shows when agentprobe is started
+                  without arguments.
                 """,
                 """
                 home
                   시작 화면: AI 에이전트에게 줄 문구(숫자 키나 클릭으로 복사), 연결된 PC, 명령을 입력하는 줄.
-                  개발 PC에서 인수 없이 agentprobe를 실행했을 때 나오는 화면이기도 합니다.
+                  인수 없이 agentprobe를 실행하고 "개발 PC로 사용"을 고르면 나오는 화면이기도 합니다.
                 """)),
             ["name"] = new([], true, T(
                 """
@@ -475,9 +475,19 @@ internal static partial class Cli
                 return result;
             }
             case "stop":
-                return await TryConnectAsync() is { } p
-                    ? await RequestAsync(p, new PipeMsg { Op = args.Contains("--if-idle") ? "stop-idle" : "stop" }, "stop", true)
-                    : Say(Util.Lang.P("daemon is not running", "백그라운드 프로세스가 실행 중이 아닙니다"));
+            {
+                if (await TryConnectAsync() is { } p) return await RequestAsync(p, new PipeMsg { Op = args.Contains("--if-idle") ? "stop-idle" : "stop" }, "stop", true);
+                if (!Mutex.TryOpenExisting($"Local\\{AppInfo.PipeName}-daemon", out var there) && !_otherRights) return Say(Util.Lang.P("daemon is not running", "백그라운드 프로세스가 실행 중이 아닙니다"));
+                there?.Dispose();
+                if (!_otherRights && await TryConnectAsync(3000) is { } slow) return await RequestAsync(slow, new PipeMsg { Op = args.Contains("--if-idle") ? "stop-idle" : "stop" }, "stop", true);
+                return Fail(_otherRights
+                    ? Util.Lang.P(
+                        "NOT stopped: agentprobe's background process is running with different rights (started from an administrator terminal, or the other way round). Run `agentprobe stop` from that kind of terminal.",
+                        "멈추지 못했습니다: agentprobe의 백그라운드 프로세스가 다른 권한으로 실행 중입니다 (관리자 터미널에서 시작했거나 그 반대). 그쪽 종류의 터미널에서 `agentprobe stop`을 실행하세요.")
+                    : Util.Lang.P(
+                        "NOT stopped: agentprobe's background process is running but did not answer. Try again.",
+                        "멈추지 못했습니다: agentprobe의 백그라운드 프로세스가 실행 중이지만 응답하지 않습니다. 다시 시도하세요."));
+            }
             case "update":
             {
                 // With -t: bring connected PCs to this PC's version. Without: update this PC from the newest release.
@@ -1306,7 +1316,7 @@ internal static partial class Cli
               dashboard          the same as a live web page, for people; also prints what to give an AI agent
                                  (an instructions line, the MCP command)
               home               the start screen for people: those texts with keys/clicks to copy them, and a
-                                 command line (also shown when agentprobe starts without arguments in a console)
+                                 command line (also behind "Use as developer PC" when agentprobe starts without arguments)
               name <new-name>    give a target a short name; -t accepts that name from then on
               setup [--remove]   one-time setup of the developer PC: adds this folder to your PATH and opens the
                                  firewall port (asks for admin once). Until then, call the exe by its full path.
@@ -1436,7 +1446,7 @@ internal static class LocalRunner
                        || (tool.Name is "envsnap" or "heap" && (args.Contains("--save") || args.Contains("--diff")))
                        || (tool.Name is "ui" or "screenshot" && args.Contains("--diff"))
                        || tool.IsLoudForm(args)
-                       || (tool.Name == "firewall" && args.Contains("--auto"))
+                       || (tool.Name == "firewall" && (args.Contains("--auto") || args.Any(x => x.ToLowerInvariant() is "allow" or "block" or "unblock"))) // nothing would take the rule back
                        || (tool.Name == "clip" && tool.Verb(args) is "set" or "clear")
                        || (tool.Name == "kill" && args.Length > 0 && !args[0].StartsWith('-'));
         if (stateful)
@@ -1533,6 +1543,14 @@ internal static partial class Setup
             }
         }
 
+        if (code != 0 && remove)
+        {
+            Console.Error.WriteLine(Util.Lang.P(
+                "The firewall rule is still there (administrator rights were declined, or Windows did not delete it): the port stays open. Run `agentprobe setup --remove` again to remove it.",
+                "방화벽 규칙이 그대로 있습니다 (관리자 권한을 거절했거나 Windows가 지우지 않았습니다). 포트는 계속 열려 있습니다. 지우려면 `agentprobe setup --remove`를 다시 실행하세요."));
+            return 1;
+        }
+
         if (code != 0)
         {
             Console.Error.WriteLine(Util.Lang.P(
@@ -1573,7 +1591,7 @@ internal static partial class Setup
     private static int Firewall(bool remove)
     {
         Netsh($"advfirewall firewall delete rule name=\"{RuleName}\"");
-        if (remove) return 0;
+        if (remove) return Netsh($"advfirewall firewall show rule name=\"{RuleName}\"") ? 1 : 0; // it answers with a failure when there is none
         var ok = Netsh($"advfirewall firewall add rule name=\"{RuleName}\" dir=in action=allow protocol=TCP localport={AppInfo.Port} profile=any") &
                  Netsh($"advfirewall firewall add rule name=\"{RuleName}\" dir=in action=allow protocol=UDP localport={AppInfo.Port} profile=any");
         return ok ? 0 : 1;

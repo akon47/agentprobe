@@ -19,6 +19,7 @@ namespace AgentProbe.Target;
 internal sealed partial class ShareHost
 {
     private readonly ConcurrentDictionary<string, ControllerInfo> _seen = new();
+    private string? _firstAnswer; // the key of the developer PC that answered first: the one `--yes` takes
     private readonly HashSet<string> _rejected = [];
     private readonly CancellationTokenSource _stop = new();
     private readonly List<string> _extraHosts = [];
@@ -77,11 +78,12 @@ internal sealed partial class ShareHost
     {
         var args = ArgParser.Parse(argv, Switches);
         if (OptionWithoutValue(argv)?.TrimStart('-') is not { } bare || !bare.Equals("lang", StringComparison.OrdinalIgnoreCase))
-            if (args.Get("lang") is { } lang) Lang.Set(lang); // a refusal is in the language asked for too
+            if (argv is not [.., "--lang"] && args.Get("lang") is { } lang) Lang.Set(lang); // a refusal is in the language asked for too
         if (Refused(argv) is { } refused)
         {
             Console.OutputEncoding = Encoding.UTF8; // read through a pipe, Korean in the console's code page is not text
             Console.WriteLine(refused);
+            Program.HoldWindow();
             return 2;
         }
 
@@ -351,7 +353,8 @@ internal sealed partial class ShareHost
             () => Lang.T($"agentprobe {AppInfo.Version}  -  sharing this PC: {name}, user {Environment.UserName} ({who})", $"agentprobe {AppInfo.Version}  -  이 PC 공유 중: {name}, 사용자 {Environment.UserName} ({who})"),
             _runtime.Audit.FilePath ?? Lang.T("(log file unavailable)", "(로그 파일을 만들 수 없음)"),
             () => new TargetScreen.State(_connected, _runtime.Paused, _controllerName),
-            SetPaused);
+            SetPaused,
+            () => _ = Task.Run(() => End(false))); // not on the screen's own thread, which ending waits for
     }
 
     private int _screenTried;
@@ -444,6 +447,7 @@ internal sealed partial class ShareHost
 
     private void OnControllerSeen(ControllerInfo info)
     {
+        _firstAnswer ??= info.Fingerprint;
         _seen[info.Fingerprint] = info;
     }
 
@@ -451,6 +455,7 @@ internal sealed partial class ShareHost
     {
         var ct = _stop.Token;
         var announcedWaiting = false;
+        var wasConnected = false;
         while (!ct.IsCancellationRequested)
         {
             if (_trustedFingerprint == null)
@@ -487,7 +492,7 @@ internal sealed partial class ShareHost
                 _trustedKey = channel.PeerPublicKey;
                 _lastEndpoint = endpoint;
                 if (liveName != null) _controllerName = liveName;
-                announcedWaiting = false;
+                (announcedWaiting, wasConnected) = (false, true);
 
                 _runtime.Audit.Write($"connected to {_controllerName} at {endpoint.Address}  key {channel.PeerFingerprint}");
                 Badge.Show(
@@ -527,7 +532,10 @@ internal sealed partial class ShareHost
                 _seen.TryRemove(_trustedFingerprint, out _);
                 if (!announcedWaiting)
                 {
-                    Console.WriteLine(Lang.T($"  Waiting for {_controllerName} to come back...", $"  {_controllerName}이(가) 다시 연결되기를 기다리는 중..."));
+                    var why = ex is OperationCanceledException ? Lang.T("it did not answer in time", "제때 응답하지 않음") : ex.GetBaseException().Message.TrimEnd('.');
+                    Console.WriteLine(wasConnected
+                        ? Lang.T($"  Waiting for {_controllerName} to come back... ({why})", $"  {_controllerName}이(가) 다시 연결되기를 기다리는 중... ({why})")
+                        : Lang.T($"  Cannot connect to {_controllerName}: {why}. Trying again...", $"  {_controllerName}에 연결할 수 없습니다: {why}. 다시 시도하는 중..."));
                     announcedWaiting = true;
                 }
             }
@@ -591,6 +599,7 @@ internal sealed partial class ShareHost
             }
         }
 
+        if (_autoYes && candidates.FirstOrDefault(c => c.Fingerprint == _firstAnswer) is { } first) return first;
         await Task.Delay(1200, ct); // give other developer PCs a moment to answer too
         candidates = _seen.Values.Where(c => !_rejected.Contains(c.Fingerprint)).OrderBy(c => c.Name).ToList();
 
@@ -598,7 +607,12 @@ internal sealed partial class ShareHost
         if (preTrusted != null) return preTrusted;
         if (_trustPrefix != null)
         {
-            foreach (var c in candidates) _rejected.Add(c.Fingerprint); // not the pinned key: never ask about it
+            foreach (var c in candidates)
+            {
+                _rejected.Add(c.Fingerprint); // not the pinned key: never ask about it
+                Console.WriteLine(Lang.T($"  {c.Name} answered with key {c.Fingerprint}, which is not the one given with --trust: it is not allowed.", $"  {c.Name}이(가) 응답했지만 키({c.Fingerprint})가 --trust로 준 키와 달라 허용하지 않습니다."));
+            }
+
             return null;
         }
 
@@ -694,7 +708,7 @@ internal sealed partial class ShareHost
             .Select(c => new Controller.MenuOption(
                 Lang.T($"Allow key {c.Fingerprint}: {c.Name}", $"키 {c.Fingerprint} 허용: {c.Name}"),
                 Lang.T($"user {c.User}   {c.Endpoint.Address}", $"사용자 {c.User}   {c.Endpoint.Address}")))
-            .Append(new Controller.MenuOption(Lang.T("Allow none", "허용 안 함")))
+            .Append(new Controller.MenuOption(Lang.T("Allow none", "허용 안 함"), Key: '0'))
             .ToList();
         var title = Lang.T($"agentprobe - sharing this PC ({Environment.MachineName})", $"agentprobe - 이 PC 공유 ({Environment.MachineName})");
 

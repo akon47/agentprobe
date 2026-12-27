@@ -347,12 +347,19 @@ internal static class TraceTools
             Settings.AddRange(found);
         }
 
+        foreach (var s in found) runtime.AddUndo(s.What, s.Undo); // also when it is put back now: if that fails, the end tries again
+        if (resumed) return;
         foreach (var s in found)
         {
-            runtime.AddUndo(s.What, s.Undo); // also when it is put back now: if that fails, the end tries again
-            if (resumed) continue;
-            s.Undo();
-            runtime.Audit.Write($"reverted: {s.What}, set by an earlier session that ended with a reset");
+            try
+            {
+                s.Undo();
+                runtime.Audit.Write($"reverted: {s.What}, set by an earlier session that ended with a reset");
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException or InvalidOperationException)
+            {
+                runtime.Audit.Write($"could not put back {s.What} of an earlier session: {ex.Message}");
+            }
         }
     }
 
@@ -531,9 +538,9 @@ internal static class TraceTools
                 ForgetWpr(ctx.Runtime); // of one that somebody else has ended: Windows records one at a time
                 var undo = () =>
                 {
-                    Interlocked.Exchange(ref _wprUndo, null);
                     var (rc, said) = RunWpr("-cancel", 30000);
                     if (rc != 0 && rc != WprNothingRuns) throw new InvalidOperationException($"wpr -cancel: {Format.Clip(said.Trim(), 160)} (exit 0x{rc:X})");
+                    Interlocked.Exchange(ref _wprUndo, null); // only now: `wpr stop` takes one that failed off the list
                 };
                 _wprUndo = undo;
                 ctx.Runtime.AddUndo("WPR recording", undo);

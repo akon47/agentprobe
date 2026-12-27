@@ -5,7 +5,8 @@ using AgentProbe.Util;
 namespace AgentProbe.Controller;
 
 /// <summary>One line of a <see cref="ConsoleMenu"/>: what it does, and a few grey words about it.</summary>
-internal sealed record MenuOption(string Label, string Detail = "");
+/// <param name="Key">The key that picks it; '\0' for its number (from the tenth on a line has none: a number of two digits would pick the first).</param>
+internal sealed record MenuOption(string Label, string Detail = "", char Key = '\0');
 
 /// <summary>
 /// A short question answered with a click. Each option is one line that works as a button: it highlights under the
@@ -58,6 +59,11 @@ internal static partial class ConsoleMenu
         private int _width, _height;
         private int? _result;
 
+        private char KeyOf(int i) => options[i].Key != '\0' ? options[i].Key : i < 9 ? (char)('1' + i) : '\0';
+
+        /// <summary>An option below the window's edge cannot be read, so it cannot be picked either.</summary>
+        private bool Shown(int i) => _firstRow + i < _height;
+
         // Nobody answers a question in the instant it appears: what arrives then was typed or clicked for something else.
         private readonly long _armedAt = Environment.TickCount64 + 400;
 
@@ -94,7 +100,7 @@ internal static partial class ConsoleMenu
             Line("");
             Line(" \u001b[1m" + Home.Clip(title, room));
             Line("");
-            Line(" " + Home.Clip(question, room));
+            foreach (var part in Target.TargetScreen.Wrap(question, room)) Line(" " + part); // with whose rights stands at its end
             Line("");
             _firstRow = row - 1;
             var labelCells = options.Max(o => Home.Cells(o.Label));
@@ -103,13 +109,16 @@ internal static partial class ConsoleMenu
                 var o = options[i];
                 var label = Home.Clip(o.Label, Math.Max(4, room - 9));
                 var pad = new string(' ', Math.Max(0, labelCells - Home.Cells(label)));
+                var key = KeyOf(i) == '\0' ? "   " : $"[{KeyOf(i)}]";
                 var button = i == _selected
-                    ? $"\u001b[7m [{i + 1}] {label}{pad} \u001b[27m"
-                    : $" \u001b[36m[{i + 1}]\u001b[39m {label}{pad} ";
+                    ? $"\u001b[7m {key} {label}{pad} \u001b[27m"
+                    : $" \u001b[36m{key}\u001b[39m {label}{pad} ";
                 var left = room - 9 - Home.Cells(label) - pad.Length - 2;
-                Line("   " + button + (o.Detail.Length > 0 && left > 4 ? "  \u001b[90m" + Home.Clip(o.Detail, left) : ""));
+                Line("   " + button + (o.Detail.Length > 0 && left > 4 ? "  \u001b[90m" + (Home.Cells(o.Detail) > left ? Home.Clip(o.Detail, left - 3) + "..." : o.Detail) : ""));
             }
 
+            if (!Shown(options.Count - 1) && _height > 0)
+                sb.Append("\u001b[").Append(_height).Append(";1H\u001b[0m\u001b[33m ").Append(Home.Clip(Lang.T("More below: make this window taller.", "아래에 더 있습니다: 창을 세로로 키워 주세요."), room)).Append("\u001b[0m\u001b[K");
             Line("");
             Line(" \u001b[90m" + Home.Clip(Lang.T($"Click one, or press its number   |   Esc: {escape}", $"클릭하거나 숫자 키를 누르세요   |   Esc: {escape}"), room));
 
@@ -150,7 +159,7 @@ internal static partial class ConsoleMenu
         {
             switch (vk)
             {
-                case 0x0D when _selected >= 0:
+                case 0x0D when _selected >= 0 && Shown(_selected):
                     _result = _selected;
                     return;
                 case 0x1B:
@@ -165,12 +174,12 @@ internal static partial class ConsoleMenu
             }
 
             if (ch == 3) _result = -1; // Ctrl+C
-            else if (ch >= '1' && ch < '1' + Math.Min(9, options.Count)) _result = ch - '1';
+            else if (ch != '\0' && Enumerable.Range(0, options.Count).Where(i => KeyOf(i) == ch && Shown(i)).Select(i => (int?)i).FirstOrDefault() is { } picked) _result = picked;
         }
 
         private void Mouse(int y, bool left)
         {
-            var over = y >= _firstRow && y < _firstRow + options.Count ? y - _firstRow : -1;
+            var over = y >= _firstRow && y < _firstRow + options.Count && Shown(y - _firstRow) ? y - _firstRow : -1;
             if (over >= 0) _selected = over;
 
             // The pick happens when the button comes up again, so the screen that follows never sees it held down.

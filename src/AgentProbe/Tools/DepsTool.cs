@@ -38,7 +38,7 @@ internal static partial class DepsTool
               chose, what it wrote when it gave up, the exit code. No administrator rights are needed. The app is
               started for real, as a job, in --cwd (default: its own folder, as a double-click does); when the
               host succeeds the app keeps running as that job (`kill <job>`). --wait is how long to wait for the
-              host's verdict.
+              host's verdict (1s to 5m).
             """, DepsAsync) { Quiet = true, LoudWhen = args => ArgParser.Parse(args, DepsFlags).Has("run"), Flags = DepsFlags },
     ];
 
@@ -265,7 +265,7 @@ internal static partial class DepsTool
 
         // A framework-dependent .NET app starts through a small native host (MyApp.exe) next to MyApp.runtimeconfig.json.
         if (root.Managed || File.Exists(Path.ChangeExtension(path, ".runtimeconfig.json"))) CheckDotnet(path, root, problems, o);
-        else if (HostIsBoundTo(path, Path.GetFileNameWithoutExtension(path) + ".dll") && IsLooseAppHost(path))
+        else if (HostIsBoundTo(path, Path.GetFileNameWithoutExtension(path) + ".dll") && IsLooseAppHost(path) && !File.Exists(Path.Combine(Path.GetDirectoryName(path)!, "hostpolicy.dll"))) // with a runtime of its own next to it nothing is claimed
             problems.Add($"NO CONFIG   {Path.GetFileNameWithoutExtension(path)}.runtimeconfig.json is not next to the exe: it is only the .NET host for {Path.GetFileNameWithoutExtension(path)}.dll and does not start without it (copied without the rest of its folder?)");
 
         // Loader search order for this image's bitness. This tool is a 64-bit process, so System32 is the real one.

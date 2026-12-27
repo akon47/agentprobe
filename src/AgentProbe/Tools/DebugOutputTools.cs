@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
 using AgentProbe.Native;
@@ -40,6 +41,7 @@ internal sealed unsafe partial class DebugCapture : IDisposable
     public bool AddGlobal()
     {
         if (Global) return true;
+        if (Process.GetCurrentProcess().SessionId == 0) return Global = true; // the session of the services: its own channel is the global one
         if (Win32.EnablePrivilege("SeCreateGlobalPrivilege") || Environment.IsPrivilegedProcess) Global = StartListener("Global\\");
         else Warning = "--global (services / other sessions) needs agentprobe elevated on the target; capturing this session only.";
         return Global;

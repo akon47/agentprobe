@@ -85,7 +85,7 @@ internal static class FirewallTools
 
         Action remove = () =>
         {
-            RunBlocking("netsh.exe", $"advfirewall firewall delete rule name=\"{name}\"");
+            DeleteRule(name);
             lock (Blocks) Blocks.Remove(name);
         };
         lock (Blocks) Blocks[name] = remove;
@@ -159,7 +159,7 @@ internal static class FirewallTools
             var runtime = ctx.Runtime;
             runtime.AddUndo($"firewall rule for {Path.GetFileName(path)}", () =>
             {
-                RunBlocking("netsh.exe", $"advfirewall firewall delete rule name=\"{name}\"");
+                DeleteRule(name);
                 lock (runtime.SessionFirewallRules) runtime.SessionFirewallRules.Remove(name); // the session can go on after this (a reboot that did not happen)
             });
             runtime.Audit.Write($"firewall: allowed inbound connections to {path} for this session");
@@ -537,6 +537,20 @@ internal static class FirewallTools
         catch (System.ComponentModel.Win32Exception ex)
         {
             return (1, "", $"cannot start {file}: {ex.Message}");
+        }
+    }
+
+    /// <summary>Takes a rule of this session away. One that is gone already (somebody deleted it in Windows' own window) is no failure.</summary>
+    private static void DeleteRule(string name)
+    {
+        try
+        {
+            RunBlocking("netsh.exe", $"advfirewall firewall delete rule name=\"{name}\"");
+        }
+        catch (InvalidOperationException)
+        {
+            using var show = Process.Start(new ProcessStartInfo("netsh.exe", $"advfirewall firewall show rule name=\"{name}\"") { UseShellExecute = false, CreateNoWindow = true });
+            if (show == null || !show.WaitForExit(30000) || show.ExitCode != 1) throw; // 1: no rule of that name
         }
     }
 

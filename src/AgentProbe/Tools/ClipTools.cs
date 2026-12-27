@@ -130,7 +130,9 @@ internal static unsafe partial class ClipTools
             // The person copied something since (text, or a picture or files where agentprobe left it empty): theirs stays.
             var now = ReadText();
             if ((now ?? "") != (state.Ours ?? "") || (now == null && Formats().Count > 0)) return;
-            if (!EmptyClipboard() || (state.Before != null && !WriteText(state.Before))) throw new InvalidOperationException($"the clipboard could not be written (0x{Marshal.GetLastPInvokeError():X})");
+            var emptied = EmptyClipboard();
+            if (emptied) state.Ours = ""; // should the text not go in now, a second try still knows this clipboard as its own
+            if (!emptied || (state.Before != null && !WriteText(state.Before))) throw new InvalidOperationException($"the clipboard could not be written (0x{Marshal.GetLastPInvokeError():X})");
         }
         finally
         {

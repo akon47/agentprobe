@@ -17,8 +17,14 @@ internal static partial class DisplayTools
     }
 
     private static readonly List<Changed> Changes = [];
+    private static readonly object OneAtATime = new(); // a display is changed or put back, never both at once; taken before Changes
 
     private static int Set(ToolContext ctx, ArgParser a)
+    {
+        lock (OneAtATime) return SetNow(ctx, a);
+    }
+
+    private static int SetNow(ToolContext ctx, ArgParser a)
     {
         var displays = DisplayInfo.GdiDisplays();
         if (displays.Count == 0) return ctx.Fail("display set: no display (no interactive desktop?).");
@@ -70,6 +76,7 @@ internal static partial class DisplayTools
             // A second change keeps what the display had before the first.
             change = Changes.FirstOrDefault(c => c.Gdi == d.Name) ?? new Changed { Gdi = d.Name };
             change.Timer?.Dispose();
+            change.Timer = null;
             if (change.Mode == null && mode != before) change.Mode = before;
             change.Scale ??= scaleBefore;
             if (!Changes.Contains(change))
@@ -104,8 +111,11 @@ internal static partial class DisplayTools
         if (time is { } wait)
         {
             var runtime = ctx.Runtime;
-            change.Timer = new Timer(_ =>
+            Timer? mine = null;
+            mine = change.Timer = new Timer(_ =>
             {
+                lock (OneAtATime)
+                    if (change.Timer != mine) return; // a later `display set` came first: its time counts
                 // Nobody reads an answer here: the activity log is the only place that can say it did not work.
                 var left = Back(change, runtime);
                 runtime.Audit.Write(left == null ? $"display {d.Number}: back as it was" : $"display {d.Number}: {left}");
@@ -170,7 +180,7 @@ internal static partial class DisplayTools
     /// <summary>Puts a display back, once. Returns what did not work, or null.</summary>
     private static string? Back(Changed c, TargetRuntime runtime)
     {
-        lock (c) return BackNow(c, runtime);
+        lock (OneAtATime) return BackNow(c, runtime);
     }
 
     private static string? BackNow(Changed c, TargetRuntime runtime)

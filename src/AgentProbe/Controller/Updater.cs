@@ -184,7 +184,7 @@ internal static partial class Updater
         var buffer = new byte[64 * 1024];
         var total = 0;
         int n;
-        while (total < buffer.Length && (n = await source.ReadAsync(buffer.AsMemory(total), ct)) > 0) total += n;
+        while (total < buffer.Length && (n = await ReadAsync(source, buffer.AsMemory(total), ct)) > 0) total += n;
         return total < buffer.Length ? buffer[..total] : throw new InvalidDataException($"{Path.GetFileName(url)} of the release is implausibly large");
     }
 

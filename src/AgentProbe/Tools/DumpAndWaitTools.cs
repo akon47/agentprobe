@@ -200,7 +200,16 @@ internal static class WaitTool
         Func<string>? idleNote = null; // what --idle last measured, for the timeout message
 
         // A condition that is left out without a word would let the others alone answer "ok".
-        foreach (var option in new[] { "ui", "has", "in", "no-ui", "exit", "restart", "start", "window", "no-window", "port", "http", "status", "says", "job", "file", "grep", "idle", "below" })
+        string[] options = ["ui", "has", "in", "no-ui", "exit", "restart", "start", "window", "no-window", "port", "http", "status", "says", "job", "file", "grep", "idle", "below"];
+        bool IsOption(string word, params string[] others) => word.StartsWith("--", StringComparison.Ordinal) && options.Concat(others).Contains(word[2..], StringComparer.OrdinalIgnoreCase);
+        for (var i = 0; i + 1 < args.Length && args[i] != "--"; i++)
+        {
+            if (!IsOption(args[i], "timeout")) continue;
+            if (IsOption(args[i + 1], "timeout")) return ctx.Fail($"{tool}: {args[i]} needs a value after it; {args[i + 1]} is an option ({args[i]}={args[i + 1]} if it is meant as text). Nothing was waited for.");
+            i++;
+        }
+
+        foreach (var option in options)
         {
             if (a.Has(option) && string.IsNullOrEmpty(a.Get(option))) return ctx.Fail($"{tool}: --{option} needs a value after it. Nothing was waited for.");
             if (a.Has(option) && a.GetAll(option).Count > 1) return ctx.Fail($"{tool}: --{option} is there {a.GetAll(option).Count} times, and only one is looked at: give each a `{tool}` of its own. Nothing was waited for.");
@@ -477,9 +486,8 @@ internal static class WaitTool
             }
         }
 
-        // What happened once stays so (a process ended, a job is done, an app was started); all else has to hold still
-        // when the last condition is met.
-        bool Happened(string name) => outcomes.ContainsKey(name) || name.StartsWith("job ", StringComparison.Ordinal) || (!expect && name.StartsWith("start of ", StringComparison.Ordinal));
+        // How busy a program is has to be measured all the time: once met, --idle is looked at on every round.
+        static bool Measured(string name) => name.Contains("% of a core", StringComparison.Ordinal);
         string Missing(List<(string name, Func<bool> met)> pending) => string.Join(", ", pending.Select(c => c.name + (failed.TryGetValue(c.name, out var broke) ? $" (could not be checked: {broke})" : notes.TryGetValue(c.name, out var why) && why() is { Length: > 0 } text ? $" ({text})" : outcomes.TryGetValue(c.name, out var what) ? $" ({what()})" : "")));
         string Met() => string.Join(", ", checks.Select(c => c.name + (outcomes.TryGetValue(c.name, out var what) ? $" ({what()})" : "")));
 
@@ -487,9 +495,9 @@ internal static class WaitTool
         var pending = checks.ToList();
         while (true)
         {
-            var looked = pending;
-            pending = pending.Where(c => !Holds(c)).ToList();
-            if (pending.Count == 0) pending = checks.Where(c => !looked.Contains(c) && !Happened(c.name) && !Holds(c)).ToList();
+            var looked = checks.Where(c => pending.Contains(c) || Measured(c.name)).ToList();
+            pending = looked.Where(c => !Holds(c)).ToList();
+            if (pending.Count == 0) pending = checks.Where(c => !looked.Contains(c) && !Holds(c)).ToList(); // all must hold at the same time
             if (pending.Count == 0)
             {
                 ctx.Out.WriteLine(expect
@@ -506,7 +514,7 @@ internal static class WaitTool
 
             if (sw.Elapsed >= timeout)
             {
-                var note = idleNote != null && pending.Any(c => c.name.Contains("% of a core", StringComparison.Ordinal)) ? idleNote() : "";
+                var note = idleNote != null && pending.Any(c => Measured(c.name)) ? idleNote() : "";
                 ctx.Out.WriteLine(expect
                     ? $"FAILED after {Format.Duration(timeout)}: {Missing(pending)}{note}"
                     : $"timed out after {Format.Duration(timeout)}; still waiting for: {Missing(pending)}{note}");

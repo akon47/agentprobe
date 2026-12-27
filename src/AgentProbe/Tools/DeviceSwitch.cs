@@ -132,7 +132,14 @@ internal static unsafe partial class DeviceTools
     {
         lock (entry)
         {
-            if (entry.Done) return entry.Outcome;
+            if (entry.Done)
+            {
+                // It was switched on, but had not started then: asked again later, what counts is how it is now.
+                fixed (char* id = entry.Id)
+                    if (entry.Outcome != null && CM_Locate_DevNode(out var again, id, 0) == 0) entry.Outcome = Started(again);
+                return entry.Outcome;
+            }
+
             entry.Timer?.Dispose();
             uint node, rc = 0;
             bool gone;

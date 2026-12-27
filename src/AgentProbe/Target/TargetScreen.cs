@@ -44,6 +44,7 @@ internal static partial class TargetScreen
     private static Thread? _thread;
     private static Func<State>? _state;
     private static Action<bool>? _pause;
+    private static Action? _endSharing;
     private static Func<string>? _title;
     private static string _logPath = "";
     private static List<Row> _header = [];
@@ -68,7 +69,7 @@ internal static partial class TargetScreen
     }
 
     /// <summary>Takes the console over. False, and nothing changed, when this console cannot show the screen.</summary>
-    public static bool Start(Func<string> title, string logPath, Func<State> state, Action<bool> pause)
+    public static bool Start(Func<string> title, string logPath, Func<State> state, Action<bool> pause, Action stop)
     {
         if (_active || Console.IsInputRedirected || Console.IsOutputRedirected) return _active;
         var input = Home.GetStdHandle(-10);
@@ -81,7 +82,7 @@ internal static partial class TargetScreen
             return false;
         }
 
-        (_title, _logPath, _state, _pause) = (title, logPath, state, pause);
+        (_title, _logPath, _state, _pause, _endSharing) = (title, logPath, state, pause, stop);
         _out = new StreamWriter(Console.OpenStandardOutput(), new UTF8Encoding(false), 16384);
 
         // What the program still prints by itself ("waiting for ... to come back") becomes lines of the list.
@@ -200,7 +201,7 @@ internal static partial class TargetScreen
         _header.Add(state.Paused
             ? new Row(Lang.T(" [Enter] Resume ", " [Enter] 다시 받기 "), 0, -1, ButtonResume, "")
             : new Row(Lang.T(" [Space] Pause remote commands ", " [스페이스] 원격 명령 잠깐 멈추기 "), 0, -1, ButtonPause, ""));
-        _header.Add(new Row(Lang.T(" [Click] Open the log file ", " [클릭] 로그 파일 열기 "), 0, -1, ButtonLog, ""));
+        if (File.Exists(_logPath)) _header.Add(new Row(Lang.T(" [Click] Open the log file ", " [클릭] 로그 파일 열기 "), 0, -1, ButtonLog, ""));
         _header.Add(new Row(Lang.T("Close this window to stop sharing. Nothing is installed.", "공유를 끝내려면 이 창을 닫으세요. 설치되는 것은 없습니다."), 0, -1, 0, "90"));
 
         // The list: one row per line, or all of it for a line that was clicked open.
@@ -401,6 +402,7 @@ internal static partial class TargetScreen
                 break;
             default:
                 if (ch == ' ') _pause?.Invoke(true);
+                else if (ch == 3) _endSharing?.Invoke(); // Ctrl+C: this screen gets it as a key, and it ends sharing as it does before one is connected
                 break;
         }
     }
@@ -467,7 +469,7 @@ internal static partial class TargetScreen
                 }
                 catch (System.ComponentModel.Win32Exception)
                 {
-                    // no program for .log files
+                    Record(DateTime.Now.ToString("HH:mm:ss", System.Globalization.CultureInfo.InvariantCulture), Lang.T("no program on this PC opens .log files; the path is shown above", "이 PC에는 .log 파일을 여는 프로그램이 없습니다. 경로는 위에 있습니다"), null);
                 }
 
                 break;
@@ -497,7 +499,7 @@ internal static partial class TargetScreen
     }
 
     /// <summary>Rows of at most this many columns, broken at a space where there is one.</summary>
-    private static List<string> Wrap(string text, int cells)
+    internal static List<string> Wrap(string text, int cells)
     {
         cells = Math.Max(8, cells);
         var rows = new List<string>();

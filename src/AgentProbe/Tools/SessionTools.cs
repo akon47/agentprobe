@@ -45,6 +45,7 @@ internal static class SessionTools
             reboot [--wait] [--timeout 10m] [--delay 5]
               Registers a one-shot autostart, reboots, and reconnects when the same user logs on again.
               --wait blocks until the target is back (or the timeout passes) and reports how long it took.
+              --delay is the seconds until Windows restarts, from 3 to 600.
               Unattended PCs need Windows auto-logon, otherwise someone has to log on after the reboot.
               Background jobs do not survive a reboot; the session workspace and trust do.
             """, RebootAsync),
@@ -152,12 +153,12 @@ internal static class SessionTools
 
             string? line;
             var script = Array.IndexOf(r.Args, "--as-file");
-            if (r.Tool == "exec" && script >= 0)
+            if (r.Tool is "exec" or "start" && script >= 0)
             {
-                // exec -f: the script came from a file on the developer PC, whose path this PC never saw.
+                // exec -f, start -f: the script came from a file on the developer PC, whose path this PC never saw.
                 var rest = r.Args.Skip(script + 1).SkipWhile(x => x == "--script").Skip(1).SkipWhile(x => x == "--").Select(StepWord).ToList(); // --as-file --script <text> -- <its arguments>
                 var before = r.Args.Take(script).Where(x => x != "--script").Select(StepWord).ToList();
-                line = rest.Concat(before).Any(w => w == null) ? null : $"exec {string.Join(' ', before.Concat(["-f", $"SCRIPT-OF-RUN-{r.No}.ps1"]).Concat(rest.Count > 0 ? ["--"] : []).Concat(rest))}".Replace("  ", " ");
+                line = rest.Concat(before).Any(w => w == null) ? null : $"{r.Tool} {string.Join(' ', before.Concat(["-f", $"SCRIPT-OF-RUN-{r.No}.ps1"]).Concat(rest.Count > 0 ? ["--"] : []).Concat(rest))}".Replace("  ", " ");
                 if (line != null) lines.Add($"# run #{r.No} sent a script file: put its path in place of SCRIPT-OF-RUN-{r.No}.ps1 (`result {r.No}` has what it printed)");
             }
             else if (r.Tool is "exec" or "start" && r.Args.Length > 0 && !(r.Tool == "start" && r.Args.Any(x => x is "--exe" or "--lnk")))
@@ -223,7 +224,7 @@ internal static class SessionTools
         var a = ArgParser.Parse(args);
         if (a.Positionals.Count == 0 || !int.TryParse(a.Positionals[0].TrimStart('#'), out var no)) return ctx.Fail("result: which run number? (see `history`)");
         var run = ctx.Runtime.FindRun(no);
-        if (run == null) return ctx.Fail($"result: no run #{no} in this session (history keeps the last 300).");
+        if (run == null) return ctx.Fail($"result: no run #{no} in this session (history keeps the last 300, and of those from before a reboot or an update 60).");
 
         if (run.BeforeReboot)
         {
@@ -243,7 +244,7 @@ internal static class SessionTools
         ctx.Out.Write(text);
         if (text.Length > 0 && !text.EndsWith('\n')) ctx.Out.WriteLine();
         var state = run.ExitCode is { } code ? $"exit {code} after {Format.Duration(run.EndUtc!.Value - run.StartUtc)}" : $"still running ({Format.Duration(DateTime.UtcNow - run.StartUtc)})";
-        ctx.Out.WriteLine($"[run #{run.No}: {state}{(run.OutputChars > 256 * 1024 ? "; only the last 256K of output is kept" : "")}]");
+        ctx.Out.WriteLine($"[run #{run.No}: {state}{(run.OutputChars > 256 * 1024 ? "; only the end of its output is kept, at least the last 192K" : "")}]");
         return run.ExitCode ?? 0;
     }
 

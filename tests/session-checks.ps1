@@ -365,7 +365,8 @@ while ($true) {
         $l = (AP list).Out
         Check 'a PC that connects again keeps its name although another PC with the same machine name got one of its own' ($r.Code -eq 0 -and $l -match "(?m)^$pc\s" -and $l -match '(?m)^back\s' -and $l -notmatch "(?m)^$pc-2\s") "$($r.Out)`n$l"
         # And one that is new here does not get the name by which -t reaches the PC that was renamed.
-        [void](AP -t $env:COMPUTERNAME end); [void]$third.WaitForExit(8000)
+        # (The one that has the name now gives it up first, or its record alone would keep the name taken.)
+        [void](AP -t $env:COMPUTERNAME name front); [void](AP -t front end); [void]$third.WaitForExit(8000)
         $moreStates += "$env:LOCALAPPDATA\agentprobe-verifymored"
         $third = Start-MoreShare 'verifymored' @(); Wait-Until { MoreLine "^$pc-\d+\s.*\s(idle|busy)\s" } 40
         Check 'a new PC does not get the machine name that leads to a PC with a name of its own' ([bool](MoreLine "^$pc-\d+\s.*\s(idle|busy)\s") -and -not (MoreLine "^$pc\s.*\s(idle|busy)\s")) (AP list).Out
