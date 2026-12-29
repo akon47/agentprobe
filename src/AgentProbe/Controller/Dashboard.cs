@@ -67,6 +67,11 @@ internal sealed class Dashboard(Daemon daemon)
                 {
                     break;
                 }
+                catch (SocketException)
+                {
+                    // One connection went away before it was taken. The page has to be served to the next one all the same.
+                    await Task.Delay(50, CancellationToken.None);
+                }
             }
 
             listener.Stop();
@@ -283,7 +288,7 @@ internal sealed class Dashboard(Daemon daemon)
     private static async Task RespondAsync(NetworkStream stream, int status, string contentType, byte[] body)
     {
         var head = $"HTTP/1.1 {status} {(status is 200 or 202 ? "OK" : "Error")}\r\nContent-Type: {contentType}\r\nContent-Length: {body.Length}\r\n" +
-                   "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n";
+                   "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nX-Frame-Options: DENY\r\nConnection: close\r\n\r\n";
         await stream.WriteAsync(Encoding.ASCII.GetBytes(head));
         await stream.WriteAsync(body);
     }

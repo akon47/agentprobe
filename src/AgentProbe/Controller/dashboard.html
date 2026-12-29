@@ -15,7 +15,7 @@
 
 :root{
   --bg:#fafafa;--surface:#fff;--subtle:#f4f4f5;--hover:#f4f4f5;--border:#e4e4e7;--border-strong:#d4d4d8;
-  --fg:#09090b;--fg2:#3f3f46;--muted:#71717a;--faint:#a1a1aa;
+  --fg:#09090b;--fg2:#3f3f46;--muted:#676770;--faint:#a1a1aa;
   --accent:#2563eb;--accent-soft:#eff4ff;--ring:rgba(37,99,235,.28);
   --ok:#10b981;--busy:#f59e0b;--off:#a1a1aa;--bad:#dc2626;
   --shadow-sm:0 1px 2px rgba(9,9,11,.05);--shadow-md:0 4px 14px rgba(9,9,11,.08),0 1px 3px rgba(9,9,11,.06);--shadow-lg:0 24px 64px rgba(9,9,11,.22);
@@ -35,7 +35,7 @@
 }
 *{box-sizing:border-box}
 html,body{height:100%}
-body{margin:0;background:var(--bg);color:var(--fg);font:400 13.5px/1.5 var(--ui);letter-spacing:-.003em;overflow:hidden;-webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility;font-feature-settings:"tnum" 0,"ss01","cv11"}
+body{margin:0;background:var(--bg);color:var(--fg);font:400 13.5px/1.5 var(--ui);letter-spacing:-.003em;word-break:keep-all;overflow-wrap:anywhere;overflow:hidden;-webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility;font-feature-settings:"tnum" 0,"ss01","cv11"}
 button,input,select{font:inherit;color:inherit;letter-spacing:inherit}
 button{cursor:pointer}
 ::selection{background:var(--ring)}
@@ -77,7 +77,7 @@ input[type=checkbox]:checked::after{content:"";width:8px;height:4px;border:solid
 .tag{display:inline-flex;align-items:center;height:18px;padding:0 6px;border-radius:5px;font-size:11px;font-weight:500;color:var(--muted);background:var(--subtle);border:1px solid var(--border);white-space:nowrap}
 .tag.admin{color:#b45309;background:color-mix(in srgb,var(--busy) 12%,var(--surface));border-color:color-mix(in srgb,var(--busy) 35%,var(--border))}
 :root[data-theme=dark] .tag.admin{color:var(--busy)}
-kbd{font:500 11px var(--ui);color:var(--faint);border:1px solid var(--border);border-radius:4px;padding:0 5px;background:var(--subtle)}
+kbd{font:500 11px var(--ui);color:var(--muted);border:1px solid var(--border);border-radius:4px;padding:0 5px;background:var(--subtle)}
 /* ---------- frame */
 .app{display:grid;grid-template-rows:auto auto 1fr;height:100%}
 .top{display:flex;align-items:center;gap:10px;height:56px;padding:0 20px;background:var(--surface);border-bottom:1px solid var(--border)}
@@ -124,6 +124,8 @@ kbd{font:500 11px var(--ui);color:var(--faint);border:1px solid var(--border);bo
 .shot{position:relative;aspect-ratio:16/10;background:var(--subtle);border-bottom:1px solid var(--border);display:grid;place-items:center;color:var(--muted);font-size:12px;overflow:hidden}
 .shot img{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:#000}
 .tile.offline .shot img{filter:grayscale(1) brightness(.55)}
+/* only while there is no picture: its icon would show through the middle of one */
+.shot img~.ph{display:none}
 .ph{display:flex;flex-direction:column;align-items:center;gap:8px}.ph svg{width:26px;height:26px;opacity:.6}
 .badge{position:absolute;left:10px;top:10px;display:flex;align-items:center;gap:6px;height:22px;padding:0 9px;border-radius:11px;font-size:11.5px;font-weight:500;color:var(--fg2);background:color-mix(in srgb,var(--surface) 86%,transparent);backdrop-filter:blur(8px);border:1px solid var(--border);font-variant-numeric:tabular-nums}
 .age{position:absolute;right:10px;bottom:10px;height:20px;padding:0 8px;border-radius:10px;font-size:11px;line-height:20px;background:rgba(9,9,11,.6);color:#fff;font-variant-numeric:tabular-nums}
@@ -167,7 +169,7 @@ table.list{width:100%;border-collapse:separate;border-spacing:0}
 .list td.num{text-align:right;font-variant-numeric:tabular-nums;color:var(--fg2)}
 .list td.cmdc{font:12px var(--mono);color:var(--muted);max-width:340px;overflow:hidden;text-overflow:ellipsis}
 .list tr.offline td{color:var(--muted)}
-.list td b{font-weight:600;margin-right:6px}
+.list td b{display:inline-block;max-width:240px;overflow:hidden;text-overflow:ellipsis;vertical-align:middle;font-weight:600;margin-right:6px}
 .st{display:inline-flex;align-items:center;gap:8px;font-variant-numeric:tabular-nums}
 
 /* ---------- detail panel */
@@ -236,6 +238,15 @@ a.btn{text-decoration:none}
 .toast{position:fixed;left:50%;bottom:24px;transform:translate(-50%,6px);background:var(--fg);color:var(--bg);height:34px;padding:0 14px;border-radius:17px;font-size:12.5px;font-weight:500;display:flex;align-items:center;opacity:0;pointer-events:none;transition:opacity .18s,transform .18s;z-index:9;box-shadow:var(--shadow-md)}
 .toast.show{opacity:1;transform:translate(-50%,0)}
 @media(max-width:1000px){.drawer.open{position:fixed;inset:0;width:100%;z-index:5}.filters{display:none}}
+/* a window beside another one, or a phone: the controls go under each other instead of off the right edge */
+@media(max-width:700px){
+  .top{height:auto;flex-wrap:wrap;gap:8px;padding:10px 14px}.brand{margin-right:0}
+  .bar{padding:10px 14px}.search{flex:1 1 100%}.search kbd{display:none}
+  .content{padding:14px 14px 24px}.wall{grid-template-columns:repeat(auto-fill,minmax(min(var(--tile),100%),1fr))}
+  .dh{padding:14px 14px 0}
+  .tabs{overflow-x:auto;padding:10px 10px 0}.tabs button{flex:none}.pane{padding:14px}
+  .modal{padding:10px}.copy{flex-wrap:wrap}.copy code{flex:1 1 100%}
+}
 </style>
 </head>
 <body>
@@ -518,7 +529,7 @@ function render() {
     // CPU and RAM start with the largest at the top: their arrow says what the column shows, not the internal order.
     const th = (k, label) => `<th data-k="${k}" class="${sortKey === k ? 'sorted' : ''}">${label}${sortKey === k ? (asc !== (k === 'cpu' || k === 'mem') ? ' ↑' : ' ↓') : ''}</th>`;
     const html = `<div class="listwrap"><table class="list"><thead><tr>${th('name', T('h_name'))}${th('state', T('h_state'))}<th>${T('h_machine')}</th><th>${T('h_user')}</th><th>${T('h_address')}</th><th>${T('h_os')}</th>${th('cpu', 'CPU')}${th('mem', 'RAM')}${th('recent', T('h_last'))}<th>${T('h_ver')}</th></tr></thead><tbody>` +
-      r.map(t => `<tr data-id="${esc(t.id)}" tabindex="0" class="${t.state}${sel === t.id ? ' sel' : ''}"><td><b>${esc(t.name)}</b> ${t.admin === '1' ? `<span class="tag admin">${T('admin')}</span>` : ''}</td>
+      r.map(t => `<tr data-id="${esc(t.id)}" tabindex="0" class="${t.state}${sel === t.id ? ' sel' : ''}"><td><b title="${esc(t.name)}">${esc(t.name)}</b> ${t.admin === '1' ? `<span class="tag admin">${T('admin')}</span>` : ''}</td>
         <td><span class="st"><span class="dot"></span>${stateText(t)}</span></td><td>${esc(t.machine)}</td><td>${esc(t.user)}</td><td>${esc(t.address)}</td><td>${esc(t.os)}</td>
         <td class="num">${pct(t.cpu) === null ? '' : pct(t.cpu) + '%'}</td><td class="num">${pct(t.mem) === null ? '' : pct(t.mem) + '%'}</td>
         <td class="cmdc">${esc(t.last)}${t.last && t.lastAge !== '' ? ` <span class="ago">· ${T('ago', dur(t.lastAge))}</span>` : ''}</td><td>${esc(t.version)}</td></tr>`).join('') + '</tbody></table></div>';

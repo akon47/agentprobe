@@ -14,7 +14,7 @@ namespace AgentProbe.Target;
 /// </summary>
 internal static unsafe partial class Badge
 {
-    private const uint WmPaint = 0x000F, WmTimer = 0x0113, WmDestroy = 0x0002, WmClose = 0x0010, WmEndSession = 0x0016, WmAppShow = 0x8001, WmAppHide = 0x8002;
+    private const uint WmPaint = 0x000F, WmTimer = 0x0113, WmDestroy = 0x0002, WmClose = 0x0010, WmEndSession = 0x0016, WmDpiChanged = 0x02E0, WmAppShow = 0x8001, WmAppHide = 0x8002;
     private static readonly object Gate = new();
     private static nint _hwnd;
     private static bool _threadRuns;     // under Gate
@@ -120,6 +120,20 @@ internal static unsafe partial class Badge
         }
     }
 
+    /// <summary>
+    /// The scale of the screen the banner is on. The one asked for at the start is the scale of the sign-in: when the
+    /// person changes the scale, or connects another main screen, the banner would stay too small or too large.
+    /// </summary>
+    private static void Rescale(nint hwnd)
+    {
+        var dpi = GetDpiForWindow(hwnd);
+        var scale = (int)(dpi * 100 / 96);
+        if (dpi == 0 || scale == _scale) return;
+        _scale = scale;
+        SetWindowPos(hwnd, 0, Px(12), Px(12), Px(470), Px(48), 0x0004 | 0x0010); // nozorder, noactivate
+        InvalidateRect(hwnd, 0, 1);
+    }
+
     private static int Px(int v) => v * _scale / 100;
 
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
@@ -127,7 +141,11 @@ internal static unsafe partial class Badge
     {
         switch (msg)
         {
+            case WmDpiChanged:
+                Rescale(hwnd);
+                return 0;
             case WmAppShow:
+                Rescale(hwnd);
                 SetWindowPos(hwnd, -1, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010 | 0x0040); // topmost, nosize, nomove, noactivate, show
                 InvalidateRect(hwnd, 0, 1);
                 return 0;
@@ -138,6 +156,7 @@ internal static unsafe partial class Badge
                 // Other topmost windows (full-screen apps, the taskbar) can cover the badge: put it back on top. And
                 // while a developer PC is connected, back where it belongs: any program may hide or move the window
                 // of another, and the person at this PC must see the banner whatever a program does to it.
+                Rescale(hwnd);
                 if (_wanted) SetWindowPos(hwnd, -1, Px(12), Px(12), Px(470), Px(48), 0x0010 | 0x0040); // topmost, noactivate, show
                 else if (Win32.IsWindowVisible(hwnd)) SetWindowPos(hwnd, -1, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010);
                 return 0;
@@ -306,6 +325,9 @@ internal static unsafe partial class Badge
 
     [LibraryImport("user32.dll")]
     private static partial uint GetDpiForSystem();
+
+    [LibraryImport("user32.dll")]
+    private static partial uint GetDpiForWindow(nint hwnd);
 
     [LibraryImport("kernel32.dll")]
     private static partial nint GetModuleHandleW(nint name);

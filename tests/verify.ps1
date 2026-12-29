@@ -2552,6 +2552,12 @@ public static class DpiScale {
                 # The start screen as text (piped): the link, the MCP command with this exe's path, the connected PC.
                 $homeText = (AP home).Out
                 Check 'home: prints the dashboard link, the MCP command for this exe and the connected PC' ($homeText -match 'http://127\.0\.0\.1:\d+/\?k=[0-9A-F]{16,}' -and $homeText.Contains("claude mcp add agentprobe -- `"$Exe`" mcp") -and $homeText -match '(?m):\s.*\bverify\b.*$') $homeText
+                # The page itself: it needs the key of its link, and no other page may show it in a frame.
+                $link = if ($homeText -match 'http://127\.0\.0\.1:\d+/\?k=[0-9A-F]{16,}') { $Matches[0] } else { '' }
+                $page = try { Invoke-WebRequest $link -UseBasicParsing -TimeoutSec 30 } catch { $null }
+                Check 'dashboard: the link of the start screen opens the page, which no other page can put in a frame' ($page -and $page.StatusCode -eq 200 -and $page.Content -match 'id="content"' -and "$($page.Headers['X-Frame-Options'])" -eq 'DENY') "$link $($page.StatusCode) $($page.Headers['X-Frame-Options'])"
+                $refused = try { (Invoke-WebRequest ($link -replace 'k=.*', 'k=0123456789ABCDEF') -UseBasicParsing -TimeoutSec 30).StatusCode } catch { [int]$_.Exception.Response.StatusCode }
+                Check 'dashboard: without the key nothing is shown' ($refused -eq 403) "answered $refused"
                 Check 'home: the first thing to give an agent is the prompt for the chat; no line for an instructions file' ($homeText -match '(?m)^\s+1\. .*\n\s+.*guide.*list' -and $homeText -notmatch 'CLAUDE\.md|AGENTS\.md') $homeText
                 $bare = AP
                 Check 'no arguments, piped: prints the command list instead of opening a screen' ($bare.Code -eq 0 -and $bare.Out -match 'ON THE PC TO TEST') (($bare.Out -split "`n" | Select-Object -First 2) -join ' / ')
