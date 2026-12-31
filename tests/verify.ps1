@@ -18,7 +18,9 @@ param(
     [string]$Exe = (Join-Path $PSScriptRoot '..\publish\agentprobe.exe'),
     [switch]$Session,
     # Skip the checks that send real mouse and keyboard input (use this on a PC someone is working on).
-    [switch]$SkipInput
+    [switch]$SkipInput,
+    # Run only the check files of tests\checks whose name matches (a wildcard, for example "files" or "*"), not the rest.
+    [string]$Only
 )
 
 $ErrorActionPreference = 'Stop'
@@ -173,7 +175,18 @@ function Near([double]$a, [double]$b, [double]$relative, [double]$absolute) { [M
 Write-Host "agentprobe $((AP version).Out) - $Exe"
 Write-Host "work folder: $work`n"
 
+function Write-Summary {
+    Write-Host ""
+    Write-Host "$script:pass passed, $script:fail failed" -ForegroundColor $(if ($script:fail) { 'Red' } else { 'Green' })
+    if ($script:fail) { $script:failed | ForEach-Object { Write-Host "  - $_" -ForegroundColor Red; if ($env:GITHUB_ACTIONS) { Write-Host "::error title=verify.ps1::$_" } } }
+}
+
 try {
+    if ($Only) {
+        Get-ChildItem (Join-Path $PSScriptRoot 'checks') -Filter "$Only.ps1" | ForEach-Object { Write-Host "`nchecks: $($_.BaseName)"; . $_.FullName }
+        Write-Summary
+        exit $script:fail   # the finally below still runs
+    }
     # ------------------------------------------------------------------ numbers vs Windows
     Write-Host "process numbers (compared with Get-Process / CIM)"
     $helper = Start-Process powershell -ArgumentList '-NoProfile', '-Command', 'Start-Sleep 7200' -WindowStyle Hidden -PassThru   # longer than the suite can take: checks at its very end use it
@@ -4134,6 +4147,9 @@ $t.Add_Tick({ if (Test-Path '__WORK__\rec-go.txt') { $script:t.Stop(); $script:l
             }
         }
     }
+
+    # One file per area. Each starts and stops what it needs itself, with an instance and ports of its own.
+    if ($Session) { Get-ChildItem (Join-Path $PSScriptRoot 'checks') -Filter *.ps1 | ForEach-Object { Write-Host "`nchecks: $($_.BaseName)"; . $_.FullName } }
 }
 finally {
     foreach ($p in @($helper, $foreign, $leak, $form, $leak2, $watchParent) + $script:extra) { if ($p -and -not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } }
@@ -4141,7 +4157,5 @@ finally {
     Remove-Item $work -Recurse -Force -ErrorAction SilentlyContinue
 }
 
-Write-Host ""
-Write-Host "$script:pass passed, $script:fail failed" -ForegroundColor $(if ($script:fail) { 'Red' } else { 'Green' })
-if ($script:fail) { $script:failed | ForEach-Object { Write-Host "  - $_" -ForegroundColor Red; if ($env:GITHUB_ACTIONS) { Write-Host "::error title=verify.ps1::$_" } } }
+Write-Summary
 exit $script:fail
