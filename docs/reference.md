@@ -181,7 +181,7 @@ If agentprobe itself is killed, `freeze` and `limit` have no chance to be put ba
 - **`threads`**: CPU per thread, wait reason, name, creation time, start module; threads per name
 - **`stacks`**: call stacks of a live process, identical ones grouped; .NET frames read from the runtime; who waits for whom, from Windows' wait chains and the .NET locks, and a DEADLOCK line when threads wait for each other; `--sample 10s`: the share of CPU time of each function
 - **`hangs`**: takes the stacks and a dump the moment a window stops responding
-- **`blackbox`**: a flight recorder: load, windows, starts, exits and errors of the last minutes, kept by itself when something crashes or hangs
+- **`blackbox`**: a flight recorder: load, windows, starts, exits and errors of the last minutes, kept by itself when something crashes or hangs; `blackbox show --at 14:03` shows what was around that time
 - **`modules`**: loaded DLLs, versions, paths; `--diff <other pid>`: what two processes do not have in common
 - **`handles`**: by type, and what grew; `--names` what they refer to: files, registry keys, named objects, pipes, sockets, ended child processes still held; `--gdi` GDI objects by kind
 - **`vmmap`**: which kind of memory grows: heaps, stacks, images, mapped files; `--strings` the text in a process's memory that matches a pattern
@@ -224,7 +224,7 @@ If agentprobe itself is killed, `freeze` and `limit` have no chance to be put ba
 
 ### Capture
 
-- **`trace`**: which file and registry accesses, DNS lookups and TCP connects FAIL for a process, counted and grouped: Process Monitor's most useful view as a short table; and every .NET exception thrown, for .NET Core 3 and later without administrator rights
+- **`trace`**: which file and registry accesses, DNS lookups and TCP connects FAIL for a process, counted and grouped: Process Monitor's most useful view as a short table; and every .NET exception thrown, for .NET Core 3 and later without administrator rights (the rest needs them)
 - **`crashdumps on`**: Windows saves a dump whenever the app crashes; `--no-autoreboot` keeps a blue screen on the screen
 - **`wpr start/stop`**: Windows Performance Recorder traces: CPU, disk, file, registry, heap
 - **`trace --exceptions`** lists every .NET exception a process throws, also the ones it catches and says nothing about
@@ -235,7 +235,7 @@ If agentprobe itself is killed, `freeze` and `limit` have no chance to be put ba
 
 - **`ui`**: a window's controls as text with their state: selected, checked, expanded, scroll position, slider value; click, tap, read and fill them by name, scrolling a control into view first when the mouse has to reach it, and each action says what changed on the screen; `--diff` for what changed since the last look, `--pos` for coordinates; `ui --at @x,y` for what is at a point; a control without a name by kind and number, `Edit:1`, or by position
 - **`windows`**: also windows without a title, such as a WPF dialog or login screen, by their class; `--grep` and `--pid` to filter; flags a Windows prompt waiting for the person: firewall, UAC, credentials; open menus; full-screen windows; the display scale, and windows that Windows enlarges for it
-- **`fps`**: how many pictures a second a window really shows, and each time it stood still
+- **`fps`**: how many pictures a second a window really shows, and each time it stood still; it says when the window moved away meanwhile
 - **`audio`**: which program plays a sound, how loud, and every break in it
 - **`display`**: `display set` changes resolution or scale for a test and puts it back; each display's monitor by its EDID name and connection, refresh rate, HDR; a PC without a monitor; whether screen capture gets frames; what the full-screen window in front does
 - **`screenshot`**: screen, display, or one window drawn by itself so that nothing in front hides it, scaled; one control or a region; only what changed; or numbers instead of a picture
@@ -445,7 +445,7 @@ show what a 32-bit process sees, and `dump` notes the extra step WinDbg needs fo
   so the tested PC must be able to reach the developer PC directly (LAN or VPN).
 - Commands run with the rights of the user who started agentprobe on the tested PC. A few tools need
   administrator rights (`elevate` asks the person there for them): `wpr`, `crashdumps on` and `--no-autoreboot`,
-  `trace` of files and registry, `firewall allow`/`block`/`cleanup`, `devices off`, `fps --presents` (or membership in
+  `trace` of files, registry, DNS lookups and TCP connects (Windows lets some accounts trace the last two without), `firewall allow`/`block`/`cleanup`, `devices off`, `fps --presents` (or membership in
   Performance Log Users), `dbg --global`, memory page lists, other users' processes, a few event logs.
 - The secure desktop (UAC prompts, the lock screen) cannot be captured or clicked.
 - Language: the dashboard and everything a person reads on the tested PC (approval prompt, banner) come in English

@@ -46,12 +46,13 @@ internal static class ClientSide
     }
 
     /// <summary>Runs a tool on the target and returns what it wrote; files it sends land at <paramref name="localPath"/>.</summary>
-    internal static async Task<(int code, string text)> RemoteAsync(string? target, string tool, string[] args, string localPath)
+    /// <param name="by">See <see cref="Msg.By"/>; null: this process's own.</param>
+    internal static async Task<(int code, string text)> RemoteAsync(string? target, string tool, string[] args, string localPath, string[]? by = null)
     {
         var text = new StringWriter();
         if (Target.LocalSession.IsName(target) && !Target.LocalSession.Takes(ToolRegistry.Find(tool)!, args))
             return (await LocalRunner.RunAsync(ToolRegistry.Find(tool)!, args, text, text, localPath), text.ToString());
-        var code = await Cli.DaemonAsync(new PipeMsg { Op = "run", Target = target, Tool = tool, Args = args, LocalPath = localPath }, tool, true, text);
+        var code = await Cli.DaemonAsync(new PipeMsg { Op = "run", Target = target, Tool = tool, Args = args, LocalPath = localPath, By = by }, tool, true, text);
         return (code, text.ToString());
     }
 
@@ -398,7 +399,7 @@ internal static class ClientSide
         Directory.CreateDirectory(folder);
         var stamp = $"{DateTime.Now:yyyyMMdd-HHmmss-fff}-{Environment.ProcessId}";
         var shot = Path.Combine(folder, $"looks-{stamp}.png");
-        var (code, text) = await RemoteAsync(target, "screenshot", [.. shotArgs], shot);
+        var (code, text) = await RemoteAsync(target, "screenshot", [.. shotArgs], shot, ToolContext.ForComparisonOnly); // the agent's own latest screenshot stays what its click coordinates refer to
         if (code == 0 && !File.Exists(shot) && Directory.GetFiles(folder, $"*-looks-{stamp}.png") is { Length: > 0 } several)
         {
             // Several PCs: each sent its picture, under its own name.

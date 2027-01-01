@@ -95,9 +95,15 @@ internal sealed unsafe partial class AccessTracer : IDisposable
 
     private static uint _lastTdhError;
 
+    private long _kept;   // characters of the distinct texts
+    private int _unnamed; // failures whose path could not be read
     private long LostEvents;
     private long LostBuffers;
     private const int MostPlaces = 50000;
+    private const long MostCharacters = 32L << 20; // a message can be 32,000 characters long
+
+    /// <summary>Enough to report (which says so): it must not grow without bound.</summary>
+    private bool Full => _failures.Count > MostPlaces || Interlocked.Read(ref _kept) > MostCharacters;
 
     public string Description => (_filter.Count > 0 ? string.Join(", ", _filter) : "all processes") +
                                  (Files && Registry && Network && Exceptions ? "" : " (" + string.Join(", ", new[] { Files ? "files" : null, Registry ? "registry" : null, Network ? "network" : null, Exceptions ? ".NET exceptions" : null }.Where(x => x != null)) + " only)");
@@ -119,7 +125,7 @@ internal sealed unsafe partial class AccessTracer : IDisposable
                 rc = StartTraceW(out _session, SessionName, props);
             }
 
-            foreach (var p in ProcessSnapshot.Take()) _names[p.Pid] = p.Name;
+            foreach (var p in ProcessSnapshot.Take()) (_names[p.Pid], _created[p.Pid]) = (p.Name, p.CreateTime);
             if (rc == 5 && Exceptions)
             {
                 // No trace session without administrator rights; but a .NET process tells its own user's programs
@@ -127,8 +133,8 @@ internal sealed unsafe partial class AccessTracer : IDisposable
                 foreach (var (asked, what) in new[] { (Files, "files"), (Registry, "registry"), (Network, "DNS lookups"), (Network, "TCP connects") })
                     if (asked) Refused[what] = 5;
                 Ports = true;
-                LookForPorts();
-                _ports = new Timer(_ => LookForPorts(), null, 1000, 1000);
+                LookForPorts(wait: true);
+                _ports = new Timer(_ => LookForPorts(wait: false), null, 1000, 1000);
                 return null;
             }
 
@@ -219,32 +225,128 @@ internal sealed unsafe partial class AccessTracer : IDisposable
     private bool PortsOnly { get; }
 
     private Timer? _ports;
-    private readonly ConcurrentDictionary<int, EventPipe?> _portSessions = new(); // null: it refused, not asked again
+    private readonly object _portGate = new();
+    private readonly Dictionary<int, Port> _portOf = []; // the watched processes that offer the port, by pid
+    private readonly List<EventPipe> _sessions = [];     // also the ended ones: what they lost belongs to the report
+    private bool _disposed;
+    private int _looking;
+
+    private sealed class Port
+    {
+        public long Created; // a pid is given to another process once its own has ended
+        public long TriedAt;
+        public bool Waiting, Answered, Over;
+        public string? Problem;
+    }
 
     /// <summary>The watched processes that have no such port (.NET Framework, or no .NET at all), by name.</summary>
-    public List<string> WithoutPort() => WatchedRunning().Where(p => !_answered.ContainsKey(p.pid)).Select(p => $"{p.name} ({p.pid})").ToList();
-
-    /// <summary>Connects to every watched process that offers its diagnostics port and is not connected yet (also ones started since).</summary>
-    private readonly ConcurrentDictionary<int, bool> _answered = new(); // had a session, also when it is closed by now
-
-    private void LookForPorts()
+    public List<string> WithoutPort()
     {
-        foreach (var pid in EventPipe.Available())
+        var offered = EventPipe.Available();
+        lock (_portGate) return WatchedRunning().Where(p => !_portOf.ContainsKey(p.pid) && !offered.Contains(p.pid)).Select(p => $"{p.name} ({p.pid})").ToList();
+    }
+
+    /// <summary>The watched processes that have one and whose exceptions are not received all the same, each with the reason.</summary>
+    public List<string> PortProblems()
+    {
+        lock (_portGate) return WatchedRunning().Where(p => _portOf.TryGetValue(p.pid, out var port) && port.Problem != null).Select(p => $"{p.name} ({p.pid}): {_portOf[p.pid].Problem}").ToList();
+    }
+
+    private bool HasPort(int pid)
+    {
+        lock (_portGate) return _portOf.TryGetValue(pid, out var port) && port.Answered;
+    }
+
+    /// <summary>
+    /// Connects to every watched process that offers its diagnostics port and is not connected yet: also ones started
+    /// since, and every few seconds again ones that refused. Each on a thread of its own: one that stands still holds
+    /// up neither the others nor the command.
+    /// </summary>
+    private void LookForPorts(bool wait)
+    {
+        if (Interlocked.Exchange(ref _looking, 1) != 0) return;
+        var asked = new List<Thread>();
+        try
         {
-            if (pid == Environment.ProcessId || _portSessions.ContainsKey(pid) || !Watched(pid)) continue;
-            if (!_portSessions.TryAdd(pid, null)) continue;
-            try
+            var offered = EventPipe.Available();
+            var now = Environment.TickCount64;
+            lock (_portGate)
             {
-                // Keyword Exception (with the stack of the throw, which the runtime always adds), level error.
-                _portSessions[pid] = EventPipe.Start(pid, [("Microsoft-Windows-DotNETRuntime", 0x8000, 2)], e => PortEvent(pid, e), why => Stat("port: " + why));
-                _answered[pid] = true;
+                if (_disposed) return;
+                foreach (var p in ProcessSnapshot.Take())
+                {
+                    Belongs(p.Pid, p.CreateTime, p.Name);
+                    if (!offered.Contains(p.Pid) || p.Pid == Environment.ProcessId || !Watched(p.Pid)) continue;
+                    if (_portOf.TryGetValue(p.Pid, out var known) && known.Created == p.CreateTime && (known.Waiting || known.Answered || now - known.TriedAt < 5000)) continue;
+                    var port = _portOf[p.Pid] = new Port { Created = p.CreateTime, TriedAt = now, Waiting = true, Problem = known?.Created == p.CreateTime ? known.Problem : null };
+                    var thread = new Thread(() => Ask(p.Pid, port)) { IsBackground = true, Name = "eventpipe-ask" };
+                    thread.Start();
+                    asked.Add(thread);
+                }
             }
-            catch (IOException ex)
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            Stat("port: " + ex.Message); // the next look goes on: an exception on a timer's thread would end agentprobe
+        }
+        finally
+        {
+            Volatile.Write(ref _looking, 0);
+        }
+
+        if (wait) asked.ForEach(t => t.Join(7000)); // longer than the two limits of EventPipe.Start together
+    }
+
+    private void Ask(int pid, Port port)
+    {
+        try
+        {
+            // Keyword Exception (with the stack of the throw, which the runtime always adds), level error.
+            Connected(port, EventPipe.Start(pid, [("Microsoft-Windows-DotNETRuntime", 0x8000, 2)], e => PortEvent(pid, e), why =>
             {
-                Stat("port refused: " + ex.Message);
+                Stat("port: " + why);
+                lock (_portGate) (port.Waiting, port.Over, port.Problem) = (false, true, port.Answered && why == "the process ended" ? null : why);
+            }, late: session => Connected(port, session)));
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            Stat("port refused: " + ex.Message);
+            lock (_portGate)
+            {
+                port.Waiting = ex is EventPipe.NoAnswerException && !port.Answered && !port.Over; // its answer is still waited for
+                if (!port.Answered) port.Problem = ex.Message.TrimEnd('.') + (ex.InnerException is UnauthorizedAccessException && !Environment.IsPrivilegedProcess ? " (one that runs as another user or elevated needs an elevated target)" : "");
             }
         }
     }
+
+    private void Connected(Port port, EventPipe session)
+    {
+        lock (_portGate)
+        {
+            if (!_disposed)
+            {
+                _sessions.Add(session);
+                (port.Waiting, port.Answered, port.Problem) = (false, true, null);
+                return;
+            }
+        }
+
+        ThreadPool.QueueUserWorkItem(_ => session.Dispose()); // the trace was stopped while this process was asked
+    }
+
+    /// <summary>Notes which process a pid belongs to now; what was known of the one before is no longer said of it.</summary>
+    private void Belongs(int pid, long created, string name)
+    {
+        if (_created.TryGetValue(pid, out var before) && before == created) return;
+        if (before != 0) _passedOn[pid] = true;
+        _created[pid] = created;
+        _names[pid] = name;
+        _processes.TryRemove(pid, out _);
+        FirstException.TryRemove(pid, out _);
+    }
+
+    private readonly ConcurrentDictionary<int, long> _created = new();  // pid -> when its process was created
+    private readonly ConcurrentDictionary<int, bool> _passedOn = new(); // pids that another process has by now: not the one that was named
 
     private void PortEvent(int pid, EventPipe.Event e)
     {
@@ -321,8 +423,17 @@ internal sealed unsafe partial class AccessTracer : IDisposable
     public void Dispose()
     {
         _ports?.Dispose();
-        foreach (var p in _portSessions.Values) p?.Dispose();
-        _portSessions.Clear();
+        List<EventPipe> sessions;
+        lock (_portGate)
+        {
+            _disposed = true;
+            sessions = [.. _sessions];
+        }
+
+        // Side by side: one that stands still takes a moment to give up on.
+        var ending = sessions.Select(s => new Thread(s.Dispose) { IsBackground = true, Name = "eventpipe-end" }).ToList();
+        ending.ForEach(t => t.Start());
+        ending.ForEach(t => t.Join(4000));
         if (_session == 0) return;
         Stop();
         _session = 0;
@@ -361,9 +472,11 @@ internal sealed unsafe partial class AccessTracer : IDisposable
                 var image = Text(record, "ImageName");
                 if (started != 0 && image.Length > 0)
                 {
-                    _names[started] = Path.GetFileName(image);
-                    _processes.TryRemove(started, out _); // the pid may have belonged to another program before
-                    FirstException.TryRemove(started, out _);
+                    // The pid may have belonged to another program before; the start of one that was there when the
+                    // trace began can come too. This event is written when the process is created.
+                    var at = EventTime(record).ToFileTimeUtc();
+                    if (_created.TryGetValue(started, out var before) && Math.Abs(at - before) < TimeSpan.TicksPerSecond / 10) at = before;
+                    Belongs(started, at, Path.GetFileName(image));
                 }
             }
 
@@ -459,7 +572,7 @@ internal sealed unsafe partial class AccessTracer : IDisposable
                 Stat("file create from watched pid");
                 var path = Text(record, "FileName");
                 if (path.Length == 0) Stat("file create without name, tdh error " + _lastTdhError);
-                if (path.Length == 0 || userLength < 8) return;
+                if (userLength < 8 || (path.Length == 0 && _lastTdhError == 0)) return;
                 if (_pendingCreates.Count > 20000) _pendingCreates.Clear();
                 _pendingCreates[*(ulong*)userData] = (pid, path);
             }
@@ -467,7 +580,8 @@ internal sealed unsafe partial class AccessTracer : IDisposable
             {
                 var status = Number(record, "Status");
                 Stat("file end matched, status 0x" + status.ToString("X8"));
-                if (status >= 0xC0000000) Count(create.pid, "file", FilePath(create.path), status);
+                if (status >= 0xC0000000 && create.path.Length == 0) _unnamed++;
+                else if (status >= 0xC0000000) Count(create.pid, "file", FilePath(create.path), status);
             }
 
             return;
@@ -545,7 +659,7 @@ internal sealed unsafe partial class AccessTracer : IDisposable
 
     private void Burst(int pid, string what, DateTime at)
     {
-        if (_failures.Count > MostPlaces) return; // as Count: enough to report
+        if (Full) return; // as Count
         var process = _processes.TryGetValue(pid, out var p) ? p.name : pid.ToString();
         var times = _throwTimes.GetOrAdd((process, what), _ => []);
         lock (times)
@@ -555,11 +669,20 @@ internal sealed unsafe partial class AccessTracer : IDisposable
     }
 
     /// <summary>The bursts of one row: throws within 0.1 s of the first throw of a burst count once. Null when not known; "5000+" style when cut.</summary>
-    private string? Bursts(string process, string what, int count)
+    private string? Bursts(Row row)
     {
-        if (!_throwTimes.TryGetValue((process, what), out var list)) return null;
-        DateTime[] times;
-        lock (list) times = [.. list];
+        var (all, cut) = (new List<DateTime>(), false);
+        foreach (var text in row.Texts)
+        {
+            if (!_throwTimes.TryGetValue((row.Process, text), out var list)) continue;
+            lock (list)
+            {
+                all.AddRange(list);
+                cut |= list.Count >= MaxThrowTimes;
+            }
+        }
+
+        DateTime[] times = [.. all];
         if (times.Length == 0) return null;
         Array.Sort(times);
         var bursts = 1;
@@ -571,15 +694,15 @@ internal sealed unsafe partial class AccessTracer : IDisposable
             start = t;
         }
 
-        bursts = Math.Min(bursts, count); // the throws were counted a moment before: never more bursts than throws
-        return times.Length >= MaxThrowTimes ? $"{bursts}+" : bursts.ToString();
+        bursts = Math.Min(bursts, row.Count); // the throws were counted a moment before: never more bursts than throws
+        return cut ? $"{bursts}+" : bursts.ToString();
     }
 
     private void Count(int pid, string kind, string path, uint status)
     {
-        if (_failures.Count > MostPlaces) return; // enough to report (which says so); do not grow without bound
+        if (Full) return;
         var process = _processes.TryGetValue(pid, out var p) ? p.name : pid.ToString();
-        _failures.AddOrUpdate((process, kind, path, status), 1, (_, n) => n + 1);
+        if (_failures.AddOrUpdate((process, kind, path, status), 1, (_, n) => n + 1) == 1) Interlocked.Add(ref _kept, path.Length);
     }
 
     /// <summary>
@@ -603,7 +726,7 @@ internal sealed unsafe partial class AccessTracer : IDisposable
 
         name ??= pid.ToString();
         var watched = pid != Environment.ProcessId
-                      && (_filter.Count == 0 || _filter.Any(f => int.TryParse(f, out var n) ? pid == n : name.Contains(f.Replace(".exe", ""), StringComparison.OrdinalIgnoreCase)));
+                      && (_filter.Count == 0 || _filter.Any(f => int.TryParse(f, out var n) ? pid == n && !_passedOn.ContainsKey(pid) : name.Contains(f.Replace(".exe", ""), StringComparison.OrdinalIgnoreCase)));
 
         // A resolved name stays valid until a process-start event replaces it; an unresolved one is retried soon.
         _processes[pid] = (name, watched, resolved ? long.MaxValue / 2 : now);
@@ -654,7 +777,11 @@ internal sealed unsafe partial class AccessTracer : IDisposable
         var lost = new[] { LostEvents > 0 ? $"{LostEvents} events" : "", LostBuffers > 0 ? $"{LostBuffers} buffers of events" : "" }.Where(x => x.Length > 0).ToList();
         var why = new List<string>();
         if (lost.Count > 0) why.Add($"{string.Join(" and ", lost)} were dropped under load");
-        if (_failures.Count > MostPlaces) why.Add($"counting stopped at {MostPlaces} distinct places");
+        long dropped;
+        lock (_portGate) dropped = _sessions.Sum(s => s.Lost);
+        if (dropped > 0) why.Add($"at least {dropped} exceptions were dropped by the .NET runtime that threw them, which was faster than they could be read");
+        if (_unnamed > 0) why.Add($"the path of {_unnamed} failed file opens could not be read");
+        if (Full) why.Add($"counting stopped at {_failures.Count} distinct places or messages");
         return why.Count > 0 ? $"; ! INCOMPLETE: {string.Join(", and ", why)}, so failures may be missing below (trace one process, or fewer kinds)" : "";
     }
 
@@ -694,7 +821,17 @@ internal sealed unsafe partial class AccessTracer : IDisposable
     private static string Text(byte* record, string property)
     {
         var buffer = stackalloc byte[2048];
-        return Property(record, property, buffer, 2048, out var size) && size >= 2 ? new string((char*)buffer).TrimEnd('\0') : "";
+        if (Property(record, property, buffer, 2048, out var size)) return size >= 2 ? new string((char*)buffer) : "";
+        if (_lastTdhError != 0 || size == 0) return "";
+        var larger = (byte*)NativeMemory.Alloc(size + 2); // an event, and so a text in it, is at most 64 KB
+        try
+        {
+            return Property(record, property, larger, size + 2, out size) ? new string((char*)larger) : "";
+        }
+        finally
+        {
+            NativeMemory.Free(larger);
+        }
     }
 
     internal static uint Number(byte* record, string property)
@@ -714,7 +851,7 @@ internal sealed unsafe partial class AccessTracer : IDisposable
             _lastTdhError = TdhGetPropertySize(record, 0, 0, 1, descriptor, out size);
             if (_lastTdhError != 0 || size == 0 || size > capacity - 2) return false;
             new Span<byte>(buffer, (int)capacity).Clear();
-            return TdhGetProperty(record, 0, 0, 1, descriptor, size, buffer) == 0;
+            return (_lastTdhError = TdhGetProperty(record, 0, 0, 1, descriptor, size, buffer)) == 0;
         }
     }
 
@@ -795,16 +932,17 @@ internal sealed unsafe partial class AccessTracer : IDisposable
 
     public string Report(System.Text.RegularExpressions.Regex? re, string? statusFilter, int max)
     {
-        var all = _failures.Select(kv => (kv.Key.process, kv.Key.kind, kv.Key.path, kv.Key.status, count: kv.Value)).ToList();
+        var each = _failures.Select(kv => (kv.Key.process, kv.Key.kind, kv.Key.path, kv.Key.status, count: kv.Value)).ToList();
+        var all = Rows(each);
         var sb = new StringBuilder();
         var age = DateTime.UtcNow - StartedUtc;
-        sb.Append($"tracing {Description} for {Format.Duration(age)}: {Events} events seen, {all.Sum(f => f.count)} failures in {all.Count} distinct places" + Incomplete() +
+        sb.Append($"tracing {Description} for {Format.Duration(age)}: {Events} events seen, {all.Sum(f => f.Count)} failures in {all.Count} distinct places{(all.Any(f => f.Status == 0xE0434352) ? " or messages" : "")}" + Incomplete() +
                   (age < TimeSpan.FromSeconds(5) ? " (events come about a second after they happen: the last second may be missing)" : "") + "\n");
         if (NotTraced.Length > 0) sb.Append($"NOT traced: {NotTraced}. Failures of those kinds are missing from this report, not absent.\n");
         // From when on each watched process's exceptions were seen: one thrown before its runtime took the trace is not.
         if (Exceptions && !Refused.ContainsKey(".NET exceptions") && _filter.Count > 0)
         {
-            var watched = WatchedRunning();
+            var watched = WatchedRunning().Where(p => !Ports || HasPort(p.pid) || FirstException.ContainsKey(p.pid)).ToList(); // the others are named below
             var parts = watched.Take(6).Select(p => FirstException.TryGetValue(p.pid, out var first)
                 ? $"{p.name} ({p.pid}) thrown {Format.Duration(first - StartedUtc)} after the start"
                 : $"{p.name} ({p.pid}) none yet (it threw none, or its runtime has not taken the trace yet)").ToList();
@@ -814,16 +952,18 @@ internal sealed unsafe partial class AccessTracer : IDisposable
         }
 
         if (Ports && WithoutPort() is { Count: > 0 } none && _filter.Count > 0)
-            sb.Append($"no exceptions can be seen of {string.Join(", ", none.Take(6))}{(none.Count > 6 ? $" and {none.Count - 6} more" : "")}: not .NET Core 3 or later (.NET Framework needs agentprobe elevated on the target)\n");
+            sb.Append($"no exceptions can be seen of {string.Join(", ", none.Take(6))}{(none.Count > 6 ? $" and {none.Count - 6} more" : "")}: {(none.Count == 1 ? "it offers" : "they offer")} no .NET diagnostics port: not .NET Core 3 or later, or the port is switched off (.NET Framework needs agentprobe elevated on the target)\n");
+        if (Ports && PortProblems() is { Count: > 0 } problems)
+            sb.Append($"no exceptions are received from {string.Join("; ", problems.Take(6))}{(problems.Count > 6 ? $"; and {problems.Count - 6} more" : "")}\n");
         if (all.Count == 0)
         {
             sb.Append(Events == 0 ? "no events yet: is the process running, and did it do anything since `trace start`?\n" : $"no failure of what was traced ({Traced}) by the watched processes was seen\n");
             return sb.ToString();
         }
 
-        sb.Append("by result: " + string.Join(", ", all.GroupBy(f => f.status).OrderByDescending(g => g.Sum(f => f.count)).Select(g => $"{StatusName(g.Key)} x{g.Sum(f => f.count)}")) + "\n");
+        sb.Append("by result: " + string.Join(", ", all.GroupBy(f => f.Status).OrderByDescending(g => g.Sum(f => f.Count)).Select(g => $"{StatusName(g.Key)} x{g.Sum(f => f.Count)}")) + "\n");
 
-        IEnumerable<(string process, string kind, string path, uint status, int count)> rows = all;
+        IEnumerable<(string process, string kind, string path, uint status, int count)> rows = each;
         if (statusFilter != null) rows = rows.Where(f => StatusName(f.status).Contains(statusFilter.Replace("notfound", "NOT FOUND").Replace("denied", "DENIED"), StringComparison.OrdinalIgnoreCase));
         if (re != null) rows = rows.Where(f => re.IsMatch(f.path) || re.IsMatch(f.process));
 
@@ -831,7 +971,7 @@ internal sealed unsafe partial class AccessTracer : IDisposable
         // A connection that cannot be made is a blocker too; "no AAAA record" is as harmless as a probe for a file.
         static int Rank(uint s) => s is 0xC0000022 or 0xC0000043 or 0xC0000061 or 0xC000007F or 0xC00000A2 or 0xC0000054 or 0xC0000236 or 0xC00000B5 or 0xC000023C or 0xC000023D or 0xC000023F ? 0
             : s is 0xC0000034 or 0xC000003A or 0xC000000F or 9501 ? 2 : 1;
-        var ordered = rows.OrderBy(f => Rank(f.status)).ThenBy(f => f.kind.StartsWith("reg", StringComparison.Ordinal)).ThenByDescending(f => f.count).ToList();
+        var ordered = Rows(rows).OrderBy(f => Rank(f.Status)).ThenBy(f => f.Kind.StartsWith("reg", StringComparison.Ordinal)).ThenByDescending(f => f.Count).ToList();
         if (ordered.Count == 0)
         {
             sb.Append($"none of the {all.Count} places matches {string.Join(" and ", new[] { re != null ? $"--grep {re}" : "", statusFilter != null ? $"--status {statusFilter}" : "" }.Where(x => x.Length > 0))}\n");
@@ -840,22 +980,37 @@ internal sealed unsafe partial class AccessTracer : IDisposable
 
         // Exceptions an async method threw again on its way up: their throws, and in how many bursts they came.
         var shown = ordered.Take(max).ToList();
-        var bursts = shown.ToDictionary(f => f, f => f.status == 0xE0434352 ? Bursts(f.process, f.path, f.count) : null);
-        var anyRethrown = shown.Any(f => bursts[f] is { } b && int.TryParse(b.TrimEnd('+'), out var n) && n < f.count);
+        var bursts = shown.ToDictionary(f => f, f => f.Status == 0xE0434352 ? Bursts(f) : null);
+        var anyRethrown = shown.Any(f => bursts[f] is { } b && int.TryParse(b.TrimEnd('+'), out var n) && n < f.Count);
         var t = anyRethrown ? new Table("RESULT", ">N", ">BURSTS", "PROCESS", "WHAT", "PATH") : new Table("RESULT", ">N", "PROCESS", "WHAT", "PATH");
         foreach (var f in shown)
         {
-            if (anyRethrown) t.Add(StatusName(f.status), f.count, bursts[f] ?? "", f.process, f.kind, Format.Clip(f.path, 150));
-            else t.Add(StatusName(f.status), f.count, f.process, f.kind, Format.Clip(f.path, 150));
+            if (anyRethrown) t.Add(StatusName(f.Status), f.Count, bursts[f] ?? "", f.Process, f.Kind, f.Shown);
+            else t.Add(StatusName(f.Status), f.Count, f.Process, f.Kind, f.Shown);
         }
 
         sb.Append(t.ToString());
         if (anyRethrown)
             sb.Append("BURSTS: throws of the same exception within 0.1 s of a burst's first count once. An async method throws an exception again at each await it passes on its way up, within milliseconds: then each burst is likely one failure thrown about N/BURSTS times. BURSTS is an estimate of the failures: ones less than 0.1 s apart count together, and one whose throws take longer than 0.1 s counts more than once.\n");
         if (ordered.Count > max) sb.Append($"… {ordered.Count - max} more places (--grep <text>, --status denied|notfound, or --max N)\n");
-        if (Stacks) sb.Append(ThrowSites(ordered.Take(max).Where(f => f.status == 0xE0434352).Select(f => (f.process, f.path)).ToList()));
+        if (Stacks) sb.Append(ThrowSites(ordered.Take(max).Where(f => f.Status == 0xE0434352).Select(FirstThrown).ToList()));
         return sb.ToString();
     }
+
+    /// <summary>One line of the report: a place, or the messages of an exception that differ only in numbers.</summary>
+    private sealed record Row(string Process, string Kind, uint Status, int Count, List<string> Texts)
+    {
+        public string Shown => Format.Clip(Texts[0], 150) + (Texts.Count > 1 ? $" [and {Texts.Count - 1} more message{(Texts.Count == 2 ? "" : "s")} that differ{(Texts.Count == 2 ? "s" : "")} only in numbers]" : "");
+    }
+
+    /// <summary>A message with a number in it is another text at each throw, and still the same exception: one row, its most frequent text first.</summary>
+    private static List<Row> Rows(IEnumerable<(string process, string kind, string path, uint status, int count)> each) =>
+        each.GroupBy(f => (f.process, f.kind, f.status, text: f.status == 0xE0434352 ? LineFold.Shape(f.path) : f.path))
+            .Select(g => new Row(g.Key.process, g.Key.kind, g.Key.status, g.Sum(f => f.count), g.OrderByDescending(f => f.count).ThenBy(f => f.path, StringComparer.Ordinal).Select(f => f.path).ToList())).ToList();
+
+    /// <summary>The text of a row whose stack was recorded first.</summary>
+    private (string process, string what) FirstThrown(Row row) =>
+        (row.Process, row.Texts.Where(t => _throwStacks.ContainsKey((row.Process, t))).MinBy(t => _throwStacks[(row.Process, t)].at) ?? row.Texts[0]);
 
     /// <summary>
     /// `trace --stacks`: where each listed exception was first thrown, as the top frames of its stack, named by
@@ -1034,13 +1189,17 @@ internal static class AccessTraceTools
               Without --files/--registry/--network/--exceptions all four are traced.
               Without administrator rights the exceptions of .NET Core 3 and later still come, from the diagnostics
               port each such process offers to programs of its own user (--ports uses it in any case); .NET
-              Framework needs an elevated target.
+              Framework needs an elevated target. A process that does not answer there is named, with the reason.
+              Messages of one exception that differ only in numbers are one line, which says so.
               Files and registry need agentprobe elevated on the target; Windows may allow the DNS and TCP part
               without. What Windows refused is named in every answer ("NOT traced: ..."): failures of those kinds
               are missing, not absent. The trace session is stopped when the agentprobe session ends.
               For timing/CPU questions use `wpr` instead; this command only reports failures.
             """, TraceAsync),
     ];
+
+    /// <summary>One start or stop at a time: of two at once, one trace would run on with nobody to stop it.</summary>
+    private static readonly SemaphoreSlim One = new(1, 1);
 
     private static async Task<int> TraceAsync(ToolContext ctx, string[] args)
     {
@@ -1062,25 +1221,29 @@ internal static class AccessTraceTools
 
                 foreach (var name in a.Positionals.Skip(1)) ProcessTools.NeedName(name);
 
-                // Only now, with nothing left to refuse: there is one trace at a time, so the running one ends here.
-                if (tracer != null)
+                await One.WaitAsync(ctx.Ct);
+                try
                 {
-                    tracer.Dispose();
-                    ctx.Runtime.Tracer = null;
-                    ctx.Runtime.Audit.Write("access trace stopped for a new one: " + tracer.Description);
-                    ctx.Out.WriteLine($"[the trace of {tracer.Description} that was running was stopped, its report is gone]");
-                }
+                    // Only now, with nothing left to refuse: there is one trace at a time, so the running one ends here.
+                    if (ctx.Runtime.Tracer is { } old)
+                    {
+                        ctx.Runtime.Tracer = null;
+                        old.Dispose();
+                        ctx.Runtime.Audit.Write("access trace stopped for a new one: " + old.Description);
+                        ctx.Out.WriteLine($"[the trace of {old.Description} that was running was stopped, its report is gone]");
+                    }
 
-                tracer = new AccessTracer(a.Positionals.Skip(1).ToList(), everything || a.Flag("files"), everything || a.Flag("registry"), everything || a.Flag("network"), everything || a.Flag("exceptions"), a.Flag("stacks"), a.Flag("ports"));
-                var error = tracer.Start();
-                if (error != null)
+                    tracer = new AccessTracer(a.Positionals.Skip(1).ToList(), everything || a.Flag("files"), everything || a.Flag("registry"), everything || a.Flag("network"), everything || a.Flag("exceptions"), a.Flag("stacks"), a.Flag("ports"));
+                    if (tracer.Start() is { } error) return ctx.Fail("trace: " + error);
+                    if (ctx.Ct.IsCancellationRequested) tracer.Dispose(); // whoever asked is gone
+                    ctx.Ct.ThrowIfCancellationRequested();
+                    ctx.Runtime.Tracer = tracer;
+                    ctx.Runtime.Audit.Write("access trace started: " + tracer.Description);
+                }
+                finally
                 {
-                    ctx.Runtime.Tracer = null;
-                    return ctx.Fail("trace: " + error);
+                    One.Release();
                 }
-
-                ctx.Runtime.Tracer = tracer;
-                ctx.Runtime.Audit.Write("access trace started: " + tracer.Description);
 
                 // A .NET runtime takes the trace a moment after it is started (in the field: seconds, for a big app
                 // with --stacks); exceptions thrown before that are not seen, and a runtime does not say when it has
@@ -1089,7 +1252,18 @@ internal static class AccessTraceTools
                 var ready = "";
                 if (tracer.Exceptions && !tracer.Refused.ContainsKey(".NET exceptions"))
                 {
-                    await Task.Delay(1000, ctx.Ct);
+                    try
+                    {
+                        await Task.Delay(1000, ctx.Ct);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        // Broken off: a trace nobody was told of must not run on.
+                        if (ctx.Runtime.Tracer == tracer) ctx.Runtime.Tracer = null;
+                        tracer.Dispose();
+                        throw;
+                    }
+
                     ready = "\n.NET exceptions: a runtime takes the trace a moment after this, and one thrown before is not seen; for the processes named here, `trace` says when the first exception of each was thrown. " +
                             "Events come about a second after they happen: give `trace` that second after reproducing.";
                 }
@@ -1097,16 +1271,27 @@ internal static class AccessTraceTools
                 ctx.Out.WriteLine($"tracing what fails ({tracer.Traced}) for {tracer.Description}. Reproduce the problem, then run `agentprobe trace`." +
                                   (tracer.Ports ? "\n.NET exceptions come from the diagnostics port of each process (agentprobe is not elevated there): .NET Core 3 and later only" +
                                                   (tracer.WithoutPort() is { Count: > 0 } none && a.Positionals.Count > 1 ? $"; none from {string.Join(", ", none.Take(6))}, which {(none.Count == 1 ? "has" : "have")} no such port" : "") + "." : "") +
+                                  (tracer.PortProblems() is { Count: > 0 } problems ? $"\n! no exceptions are received from {string.Join("; ", problems.Take(6))}{(problems.Count > 6 ? $"; and {problems.Count - 6} more" : "")}" : "") +
                                   (tracer.NotTraced.Length > 0 ? $"\nNOT traced: {tracer.NotTraced}." : "") + ready);
                 return 0;
             }
 
             case "stop":
+                await One.WaitAsync(ctx.Ct);
+                try
+                {
+                    tracer = ctx.Runtime.Tracer;
+                    ctx.Runtime.Tracer = null;
+                    tracer?.Dispose();
+                }
+                finally
+                {
+                    One.Release();
+                }
+
                 if (tracer == null) return ctx.Fail("trace: not running.");
-                tracer.Dispose();
                 ctx.Out.Write(tracer.Report(re, a.Get("status"), max));
                 ctx.Out.WriteLine("trace stopped");
-                ctx.Runtime.Tracer = null;
                 return 0;
 
             case "report" or "status":

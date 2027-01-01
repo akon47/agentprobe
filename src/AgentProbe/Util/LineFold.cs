@@ -16,7 +16,7 @@ internal static partial class LineFold
     [GeneratedRegex("0[xX][0-9a-fA-F]+|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|[0-9]+")]
     private static partial Regex Numbers();
 
-    private static string Shape(string text) => Numbers().Replace(text, "#");
+    internal static string Shape(string text) => Numbers().Replace(text, "#");
 
     /// <param name="lines">Each line as it is printed, and the text it is compared by.</param>
     /// <param name="eligible">Which lines may be folded at all, by their text (null: every line).</param>

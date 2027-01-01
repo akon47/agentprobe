@@ -57,7 +57,7 @@ This is the short guide. Topics to read when you need them are listed at the end
 | What is using the CPU? The GPU? Which thread? | `top` (`--gpu`), `threads <pid>` (`--grep <name>`, `--by-name`) |
 | Is it frozen? Where is it stuck? | `windows` (NOT RESPONDING), `stacks <pid>` (what each thread waits for and who holds it; `! DEADLOCK`; .NET frames), then `dump <pid>` |
 | It hangs sometimes, when nobody looks? | `hangs on MyApp` (stacks and a dump, taken while it hangs; not for a UI thread that waits in a .NET lock or Task: `stacks`), `hangs show 1` |
-| What happened just before it went wrong? | `blackbox on MyApp` (keeps the last 10 minutes; a crash or a hang saves them), `blackbox --at "14:32"`, `blackbox show 1` |
+| What happened just before it went wrong? | `blackbox on MyApp` (keeps the last 10 minutes; a crash or a hang saves them), `blackbox --at "14:32"`, `blackbox show 1` (`--at` there too) |
 | Does it make a sound? Does the picture stutter? | `audio MyApp --for 5s` (level, every break), `fps --window MyApp` (new pictures a second, every standstill), `fps --presents MyApp` (does the program itself draw evenly?) |
 | The person there can show how it happens | `learn on MyApp`, they do it, `learn off > steps.txt`, `run steps.txt --repeat 50` |
 | Somebody else has to look at it, or later | `bundle MyApp --logs <folder> --since 2h` (specs, crashes, logs, dumps, stacks, screens in one zip) |
@@ -84,7 +84,7 @@ This is the short guide. Topics to read when you need them are listed at the end
 | Can this installed build write that log line? | `stat <exe or dll> --strings <regex>` |
 | Who holds this file open? "Already running"? | `locks <file>`, `locks --object Local\MyApp.SingleInstance` |
 | Does the service answer, and what does it say? | `http localhost:8080/health` (status, time, body, also of a 500; `--json`), `wait --http <url> --says Healthy` |
-| Can it reach the server? Who listens on the port? | `net check host:port`, `net --listen`, `net --name <app>`; `trace start <app>` (failed DNS lookups and connects) |
+| Can it reach the server? Who listens on the port? | `net check host:port`, `net --listen`, `net --name <app>`; `trace start <app>` (failed DNS lookups and connects; needs an elevated target unless Windows lets the account trace) |
 | What does the app do when its server hangs, its device is unplugged, the disk is full, the line is slow, the file is in use, on a weak PC or a small screen? | `freeze`, `devices off`, `fill`, `limit`, `hold`, `firewall block`, `display set`: each is put back by itself (`guide conditions`) |
 | How long does it take to start? | `start --measure --exe <path>` (first window, ready for input, CPU settled) |
 | The test changes the app's settings? | `keep "%APPDATA%\MyApp" "HKCU\Software\MyApp"` first: put back at `end`, or with `keep --restore` |
@@ -179,10 +179,12 @@ Prefer names over pixels. `ui "<window title>"` lists the controls; `ui click "S
 `(checked)`/`(unchecked)`, `(expanded)`/`(collapsed)`, and `(maximized)`/`(minimized)`/`(normal)` on the window's
 line, which also has the window's position and size; a list says `(scroll v=52.8%)`, a slider `=0.739 (0..1)`.
 `ui --grep` searches the whole tree. When several controls have the same name the first is taken and the answer says
-so: `--nth 2` picks (the text inside a button or list item that is its own label is not counted). A control with neither name nor id is named by its kind and number (`Edit:1` is the first edit
+so: `--nth 2` picks (the text inside a button or list item that is its own label is not counted, nor are controls
+scrolled out of sight while one of that name is in sight). One control per command: a name of several words goes in
+quotes. A control with neither name nor id is named by its kind and number (`Edit:1` is the first edit
 field `ui` lists, `Button:2` the second button) or by where it is (`ui get '@512,294'`, the innermost control at
 that point). `ui get` gives a control's name and value as long as they are; a listing cuts long ones with `…` and
-its first line says so.
+its first line says so; `--grep`, `--diff` and `expect --has` go by the whole text all the same.
 
 A window is named by its title or part of it, or by its handle (`0x403A6`). Many dialogs, login and splash screens
 of WPF apps have no title: `windows` lists such a window by its class in brackets
@@ -227,7 +229,9 @@ paging its list, and the answer says so ("it was scrolled into view first"). `ui
 the control kept its old value, and for a combo box it writes into the edit field inside.
 
 Fall back to `screenshot` then `click <x> <y>` (coordinates of that image; `--hover` only moves the pointer, for
-tooltips and hover states). The `@x,y` that `ui --pos` prints are SCREEN coordinates, not screenshot pixels: pass
+tooltips and hover states). That is your own latest screenshot: another agent's, told by the program it runs in, does
+not change it. (Subagents inside one program are not told apart: let only one of them click by coordinates, or use
+`ui` and `--screen`.) The `@x,y` that `ui --pos` prints are SCREEN coordinates, not screenshot pixels: pass
 them as `click @x,y`, never as two plain numbers after a scaled screenshot (a point outside the desktop is refused).
 Positions and sizes from `windows` and `ui` are screen pixels too. When a display is not at 100%, `windows` says the
 scale in its first line: an app's own sizes (its code, settings or log) are then usually smaller by that scale, and a
@@ -281,6 +285,7 @@ names every such window in the area it captured and says whether it came out bla
 those windows all the same. agentprobe's own "remote control" banner on the target is left out of screenshots too.
 
 The answer says how the picture was made: "a GDI copy of the screen", or "the window drew itself (PrintWindow)".
+A window that does not answer (hung, or its program is suspended) is cut out of the screen, and the answer says so.
 A full-screen game can bypass the desktop composer, and a GDI copy then shows it black or stale: `windows` marks
 such a window `fullscreen` (`exclusive` when Windows reports exclusive Direct3D full screen), and a mostly black
 picture says when a full-screen window or a missing monitor may be the reason. A black picture is then not proof
@@ -570,7 +575,8 @@ nothing leaks. `top --gpu` gives what each card really holds (all processes) and
 growth and says "too early" before that. With named processes its event list holds those processes, what they
 started, any other process that ended with a crash code and any hang; starts and exits of unrelated processes are
 counted, and `watch --all-events` lists them. A crash shows by the exit code, which can only be read for processes
-the target may open: the report says how many exits it could not judge.
+the target may open: the report says how many exits it could not judge. A program that lived shorter than `--interval`
+may not have been seen at all: a report that saw nothing says so.
 
 What an action says changed is what was different about a second after it: the top-level windows, and the controls
 of the window acted on (the first 400; with more, only controls that read differently are reported, and the answer
@@ -610,7 +616,9 @@ With `--stacks` the report gives the top frames of the first throw of each: the 
 the .NET runtime when the exception is thrown, and named when you ask for the report, by reading the live process
 (paused for the time the answer gives). A process that has ended by then can no longer have its frames named.
 When the first line of the report says INCOMPLETE, events were dropped and failures may be missing: trace one process
-or fewer kinds. A new `trace start` ends the running trace.
+or fewer kinds. A new `trace start` ends the running trace. Messages of one exception that differ only in numbers are one
+line, which says how many there are (`--grep` finds each). Without administrator rights a .NET process that does not answer
+(frozen, stopped by a debugger, another user's) is named with the reason: its exceptions are missing, not absent.
 Trace events come about a second after they happen, and a .NET runtime takes the trace a moment after `trace start`:
 for the processes named in `trace start`, the report says when the first exception of each was thrown. An exception
 you caused before that time may not have been seen: cause it again. An async method throws an exception again at

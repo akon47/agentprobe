@@ -39,6 +39,12 @@ internal static class PngReader
             var data = file.AsSpan(at + 8, length);
             if (type == "IHDR")
             {
+                if (length != 13)
+                {
+                    problem = "its header is damaged";
+                    return null;
+                }
+
                 width = BinaryPrimitives.ReadInt32BigEndian(data);
                 height = BinaryPrimitives.ReadInt32BigEndian(data[4..]);
                 channels = data[9] switch { 2 => 3, 6 => 4, _ => 0 };

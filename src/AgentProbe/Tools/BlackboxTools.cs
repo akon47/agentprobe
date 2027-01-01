@@ -22,20 +22,31 @@ internal sealed class Blackbox : IDisposable
     {
         public int No;
         public DateTime AtUtc;
-        public string What = "";
+        public List<string> Whats = [];
+        public List<DateTime> When = []; // the look that saw each of them
         public List<Look> Looks = [];
         public List<Happening> Events = [];
+        public (DateTime own, DateTime others) Lost;
+        public List<string> Untold = []; // went wrong since the last command's answer
         public bool Told;
+
+        public string What => string.Join("; ", Whats);
+
+        /// <summary>What went wrong, each thing with its program's name, also when there are many.</summary>
+        public string Short => string.Join("; ", Whats.Take(4).Select(w => Format.Clip(w, 120))) + (Whats.Count > 4 ? $"; and {Whats.Count - 4} more" : "");
     }
 
     private static readonly TimeSpan After = TimeSpan.FromSeconds(30); // what still belongs to an incident
-    private const int MostIncidents = 10, MostEvents = 20000;
+    private const int MostIncidents = 10;
+    internal const int MostEvents = 20000;
 
     private readonly TargetRuntime _runtime;
     private readonly CancellationTokenSource _stop = new();
     private readonly object _gate = new();
     private readonly Queue<Look> _looks = new();
-    private readonly Queue<Happening> _events = new();
+    private readonly Queue<Happening> _events = new(), _others = new(); // Own, and the rest: that one must not push out the first
+    private (DateTime own, DateTime others) _lost; // what happened until then is not complete any more
+    private readonly Dictionary<int, long> _named = []; // a pid that was given -> when its process was created
     private readonly List<Incident> _incidents = [];
     private readonly Dictionary<(int, long), (string name, nint handle, long cpu, long io, bool own)> _processes = [];
     private readonly Dictionary<nint, (string title, int pid, bool hung)> _windows = [];
@@ -53,6 +64,8 @@ internal sealed class Blackbox : IDisposable
         new Thread(Loop) { IsBackground = true, Name = "blackbox" }.Start();
     }
 
+    internal object Gate => _gate;
+
     public List<string> Names { get; }
 
     public TimeSpan Keep { get; }
@@ -63,9 +76,9 @@ internal sealed class Blackbox : IDisposable
 
     public int NotKept { get; private set; }
 
-    public (List<Look> looks, List<Happening> events) Window(DateTime from, DateTime to)
+    public (List<Look> looks, List<Happening> events, (DateTime own, DateTime others) lost) Window(DateTime from, DateTime to)
     {
-        lock (_gate) return (_looks.Where(l => l.At >= from && l.At <= to).ToList(), _events.Where(e => e.At >= from && e.At <= to).ToList());
+        lock (_gate) return (_looks.Where(l => l.At >= from && l.At <= to).ToList(), _events.Concat(_others).Where(e => e.At >= from && e.At <= to).ToList(), _lost);
     }
 
     public List<Incident> Incidents()
@@ -94,14 +107,17 @@ internal sealed class Blackbox : IDisposable
         _gpu?.Dispose();
     }
 
-    private bool IsNamed(ProcessEntry p) => Names.Any(n => int.TryParse(n, out var pid) ? p.Pid == pid : p.Name.Contains(n.Replace(".exe", "", StringComparison.OrdinalIgnoreCase), StringComparison.OrdinalIgnoreCase));
+    private bool IsNamed(ProcessEntry p) => Names.Any(n => int.TryParse(n, out var pid) ? p.Pid == pid && Same(p) : p.Name.Contains(n.Replace(".exe", "", StringComparison.OrdinalIgnoreCase), StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>Is it still the process whose pid was given? Windows gives the pid of an ended one to another.</summary>
+    private bool Same(ProcessEntry p) => _named.TryAdd(p.Pid, p.CreateTime) || _named[p.Pid] == p.CreateTime;
 
     private void Take(bool first)
     {
         var now = DateTime.UtcNow;
         var seconds = Math.Max(0.001, (now - _last).TotalSeconds);
         var events = new List<Happening>();
-        var wrong = new List<string>();
+        var wrong = new List<(string what, int pid)>(); // pid 0: from Windows' log, which every answer gives anyway (CrashNotes)
         void Say(string text, bool own = true) => events.Add(new Happening(now, text, own));
         if (!first && seconds > Math.Max(10, Interval.TotalSeconds * 4)) Say($"no look for {Format.Duration(now - _last)}: the PC slept, or stood still");
 
@@ -154,7 +170,7 @@ internal sealed class Blackbox : IDisposable
             }
 
             Say($"exit  {p.name}({key.Item1}){code}", p.own || crashed);
-            if (crashed) wrong.Add($"{p.name}({key.Item1}) ended with{code[5..]}");
+            if (crashed) wrong.Add(($"{p.name}({key.Item1}) ended with{code[5..]}", key.Item1));
         }
 
         // ---- windows
@@ -175,7 +191,7 @@ internal sealed class Blackbox : IDisposable
             if (w.Hung && !before.hung)
             {
                 Say($"hung  \"{title}\" ({Name(w.Pid)}) stopped responding");
-                if (!first) wrong.Add($"{Name(w.Pid)}({w.Pid}) stopped responding");
+                if (!first) wrong.Add(($"{Name(w.Pid)}({w.Pid}) stopped responding", w.Pid));
             }
             else if (!w.Hung && before.hung)
             {
@@ -239,7 +255,7 @@ internal sealed class Blackbox : IDisposable
                 {
                     var crash = EventTools.CrashLine(e);
                     events.Add(new Happening(e.TimeUtc, $"logged {crash ?? $"error {e.Provider} {e.Id}: {Format.Clip(EventTools.DataLine(e), 110)}"}", true));
-                    if (crash != null) wrong.Add(Format.Clip(crash, 160));
+                    if (crash != null) wrong.Add((Format.Clip(crash, 160), 0));
                     if (e.TimeUtc > newest) newest = e.TimeUtc;
                 }
             }
@@ -264,9 +280,12 @@ internal sealed class Blackbox : IDisposable
         lock (_gate)
         {
             if (!first) _looks.Enqueue(new Look(now, all, SystemTools.Memory().dwMemoryLoad, perf.CommitLimit > 0 ? 100.0 * perf.CommitTotal / perf.CommitLimit : 0, gpu, io, busy, named));
-            foreach (var e in events) _events.Enqueue(e);
+            foreach (var e in events) (e.Own ? _events : _others).Enqueue(e);
             while (_looks.Count > 0 && now - _looks.Peek().At > Keep) _looks.Dequeue();
-            while (_events.Count > 0 && (now - _events.Peek().At > Keep || _events.Count > MostEvents)) _events.Dequeue();
+            while (_events.Count > 0 && now - _events.Peek().At > Keep) _events.Dequeue();
+            while (_others.Count > 0 && now - _others.Peek().At > Keep) _others.Dequeue();
+            while (_events.Count > MostEvents) _lost.own = _events.Dequeue().At;
+            while (_others.Count > MostEvents) _lost.others = _others.Dequeue().At;
             foreach (var i in _incidents.Where(i => now - i.AtUtc <= After))
             {
                 if (!first) i.Looks.Add(_looks.Last());
@@ -274,11 +293,14 @@ internal sealed class Blackbox : IDisposable
             }
 
             // The exit code, the .NET event and the Windows event of one crash come one after the other: one incident.
-            foreach (var what in wrong)
+            foreach (var (what, pid) in wrong)
             {
                 if (_incidents.LastOrDefault() is { } last && now - last.AtUtc <= After)
                 {
-                    if (!last.What.Contains(what, StringComparison.Ordinal)) last.What += "; " + what;
+                    if (last.Whats.Contains(what)) continue;
+                    if (pid != 0 && !last.Whats.Any(w => w.Contains($"(pid {pid})", StringComparison.Ordinal))) last.Untold.Add(what); // another one than was told of
+                    last.Whats.Add(what);
+                    last.When.Add(now);
                     continue;
                 }
 
@@ -288,7 +310,7 @@ internal sealed class Blackbox : IDisposable
                     continue;
                 }
 
-                _incidents.Add(new Incident { No = _incidents.Count + 1, AtUtc = now, What = what, Looks = [.. _looks], Events = [.. _events] });
+                _incidents.Add(new Incident { No = _incidents.Count + 1, AtUtc = now, Whats = [what], When = [now], Looks = [.. _looks], Events = [.. _events, .. _others], Lost = _lost });
                 _runtime.Audit.Write($"blackbox kept the minutes before: {Format.Clip(what, 100)}");
             }
         }
@@ -300,10 +322,18 @@ internal sealed class Blackbox : IDisposable
     public static void Report(TargetRuntime runtime, TextWriter notes)
     {
         if (runtime.Blackbox is not { } box) return;
-        foreach (var i in box.Incidents().Where(i => !i.Told))
+        foreach (var i in box.Incidents())
         {
+            List<string> more;
+            lock (box._gate)
+            {
+                more = i.Untold;
+                i.Untold = [];
+            }
+
+            if (!i.Told) notes.WriteLine($"[blackbox kept what came before this: {i.Short}. `blackbox show {i.No}`]");
+            else if (more.Count > 0) notes.WriteLine($"[blackbox: soon after that, in the same stretch: {string.Join("; ", more.Take(4).Select(w => Format.Clip(w, 120)))}{(more.Count > 4 ? $"; and {more.Count - 4} more" : "")}. `blackbox show {i.No}`]");
             i.Told = true;
-            notes.WriteLine($"[blackbox kept what came before this: {Format.Clip(i.What, 160)}. `blackbox show {i.No}`]");
         }
     }
 
@@ -318,7 +348,7 @@ internal static class BlackboxTools
             """
             blackbox on [name|pid ...] [--keep 10m] [--interval 2s]
             blackbox [--last 2m] [--at "14:32:10"] [--all-events]     the last minutes now, or the minutes before that time
-            blackbox show <N> [--last 2m] [--all-events]              a stretch that was kept
+            blackbox show <N> [--last 2m] [--at "14:32:10"] [--all-events]     a stretch that was kept
             blackbox off
               Keeps the last minutes (--keep, 1m to 2h) in memory: processor, memory, GPU and I/O every --interval, which
               programs used the processor, windows that opened, closed, changed their title or came to the front,
@@ -326,6 +356,7 @@ internal static class BlackboxTools
               with a crash code, stops responding, or Windows logs a crash, that stretch and the 30s after it are kept
               (the first 10 of them), and the next command's answer says so.
               For a problem the person at the PC notices: ask when, then --at.
+              At most 40 events are listed: the newest, or the nearest to --at or to the problem that was kept.
               Output: one line for a stretch of time (CPU average and maximum; GPU: the busiest process on its busiest
               engine; I/O: all bytes programs read and wrote: files, network and pipes), with what happened in between.
               Named programs get a column of their own (processor, private memory, handles; several processes added
@@ -333,6 +364,9 @@ internal static class BlackboxTools
               What begins and ends between two looks is not seen. It is kept in memory only and ends with the session.
             """, BlackboxAsync) { Quiet = true, LoudVerbs = ["on", "off"], Flags = BlackboxFlags },
     ];
+
+    /// <summary>One `on` or `off` at a time: of two at once, one would go on with nobody to stop it.</summary>
+    private static readonly Lock One = new();
 
     private static string[] BlackboxFlags => ["all-events"];
 
@@ -352,9 +386,14 @@ internal static class BlackboxTools
                 if (keep < TimeSpan.FromMinutes(1) || keep > TimeSpan.FromHours(2)) return Task.FromResult(ctx.Fail("blackbox on: --keep is from 1m to 2h."));
                 if (interval < TimeSpan.FromMilliseconds(500) || interval > TimeSpan.FromMinutes(1)) return Task.FromResult(ctx.Fail("blackbox on: --interval is from 500ms to 1m."));
                 foreach (var name in a.Positionals.Skip(1)) ProcessTools.NeedName(name);
-                var anew = box != null;
-                box?.Dispose();
-                ctx.Runtime.Blackbox = box = new Blackbox(ctx.Runtime, a.Positionals.Skip(1).ToList(), keep, interval);
+                bool anew;
+                lock (One)
+                {
+                    anew = ctx.Runtime.Blackbox != null;
+                    ctx.Runtime.Blackbox?.Dispose();
+                    ctx.Runtime.Blackbox = box = new Blackbox(ctx.Runtime, a.Positionals.Skip(1).ToList(), keep, interval);
+                }
+
                 ctx.Runtime.Audit.Write($"blackbox on: the last {Format.Duration(keep)} are kept in memory");
                 ctx.Out.WriteLine($"on: the last {Format.Duration(keep)} are kept, a look every {Format.Duration(interval)}{(box.Names.Count > 0 ? $", {string.Join(", ", box.Names)} in detail" : "")}. A crash or a hang keeps the stretch before it by itself.");
                 if (anew) ctx.Out.WriteLine("[it was on already and starts anew: what it had kept until now is gone]");
@@ -362,8 +401,12 @@ internal static class BlackboxTools
             }
 
             case "off":
-                box!.Dispose();
-                ctx.Runtime.Blackbox = null;
+                lock (One)
+                {
+                    ctx.Runtime.Blackbox?.Dispose();
+                    ctx.Runtime.Blackbox = null;
+                }
+
                 ctx.Out.WriteLine("off; what it kept is gone");
                 return Task.FromResult(0);
             case "show":
@@ -373,8 +416,19 @@ internal static class BlackboxTools
                 var no = a.Positionals.Count > 1 && int.TryParse(a.Positionals[1].TrimStart('#'), out var n) ? n : incidents.Count;
                 if (incidents.FirstOrDefault(x => x.No == no) is not { } i) return Task.FromResult(ctx.Fail($"blackbox show: which one? 1 to {incidents.Count}."));
                 ctx.Out.WriteLine($"#{i.No} {Format.Time(i.AtUtc)} {i.What}");
-                var from = i.AtUtc - (last ?? TimeSpan.FromMinutes(5));
-                Print(ctx.Out, box, i.Looks.Where(l => l.At >= from).ToList(), i.Events.Where(e => e.At >= from).ToList(), a.Flag("all-events"), i.AtUtc);
+                var until = DateTime.MaxValue;
+                List<DateTime> near;
+                lock (box.Gate) near = [.. i.When];
+                if (a.Get("at") is { } moment)
+                {
+                    if (EventTools.ParseLocalTime(moment) is not { } time) return Task.FromResult(ctx.Fail($"blackbox: --at '{moment}' is not a time: \"14:32:10\" or \"2026-11-24 14:32:10\", the target's local time."));
+                    if (i.Looks.Count == 0 || time < i.Looks[0].At - box.Interval || time > i.Looks[^1].At + box.Interval)
+                        return Task.FromResult(ctx.Fail($"blackbox: {Format.Time(time)} is not in #{i.No}{(i.Looks.Count == 0 ? ", which has no look" : $": {Format.Time(i.Looks[0].At)} to {Format.Time(i.Looks[^1].At)} (the target's local time)")}."));
+                    (until, near) = (time + TimeSpan.FromSeconds(10), [time]);
+                }
+
+                var from = (until == DateTime.MaxValue ? i.AtUtc : until) - (last ?? TimeSpan.FromMinutes(5));
+                Print(ctx.Out, box, i.Looks.Where(l => l.At >= from && l.At <= until).ToList(), i.Events.Where(e => e.At >= from && e.At <= until).ToList(), a.Flag("all-events"), i.AtUtc <= until ? i.AtUtc : null, near, from, i.Lost);
                 return Task.FromResult(0);
             }
 
@@ -387,17 +441,20 @@ internal static class BlackboxTools
                 }
 
                 var to = DateTime.UtcNow;
+                DateTime? around = null;
                 if (a.Get("at") is { } at)
                 {
                     if (EventTools.ParseLocalTime(at) is not { } time) return Task.FromResult(ctx.Fail($"blackbox: --at '{at}' is not a time: \"14:32:10\" or \"2026-11-24 14:32:10\", the target's local time."));
                     if (time > to || time < box.SinceUtc || to - time > box.Keep) return Task.FromResult(ctx.Fail($"blackbox: {Format.Time(time)} is not in what is kept: {Format.Time(box.SinceUtc > to - box.Keep ? box.SinceUtc : to - box.Keep)} to {Format.Time(to)} (the target's local time)."));
+                    around = time;
                     to = time + TimeSpan.FromSeconds(10); // the moment itself belongs to it, and a person reads a clock roughly
                 }
 
-                var (looks, events) = box.Window(to - (last ?? TimeSpan.FromMinutes(5)), to);
-                Print(ctx.Out, box, looks, events, a.Flag("all-events"), null);
+                var start = to - (last ?? TimeSpan.FromMinutes(5));
+                var (looks, events, lost) = box.Window(start, to);
+                Print(ctx.Out, box, looks, events, a.Flag("all-events"), null, around is { } there ? [there] : null, start, lost);
                 var kept = box.Incidents();
-                foreach (var i in kept) ctx.Out.WriteLine($"kept #{i.No} {Format.Time(i.AtUtc)} {Format.Clip(i.What, 160)}");
+                foreach (var i in kept) ctx.Out.WriteLine($"kept #{i.No} {Format.Time(i.AtUtc)} {i.Short}");
                 if (box.NotKept > 0) ctx.Out.WriteLine($"{box.NotKept} more after those were not kept (the limit is {kept.Count})");
                 return Task.FromResult(0);
             }
@@ -407,7 +464,7 @@ internal static class BlackboxTools
         }
     }
 
-    private static void Print(TextWriter output, Blackbox box, List<Blackbox.Look> looks, List<Blackbox.Happening> events, bool everything, DateTime? incident)
+    private static void Print(TextWriter output, Blackbox box, List<Blackbox.Look> looks, List<Blackbox.Happening> events, bool everything, DateTime? incident, List<DateTime>? near, DateTime from, (DateTime own, DateTime others) lost)
     {
         if (looks.Count == 0)
         {
@@ -422,7 +479,9 @@ internal static class BlackboxTools
         var listed = events.Where(e => e.Own || everything).OrderBy(e => e.At).ToList();
         var unlisted = events.Count - listed.Count;
         var dropped = Math.Max(0, listed.Count - MostEvents);
-        listed = listed.Skip(dropped).ToList(); // the newest are nearest to the problem
+        // The newest, or the nearest to the moment that is asked about; of one look those that are worth a line first.
+        if (near != null) listed = listed.OrderBy(e => near.Min(n => (e.At - n).Duration())).ThenBy(e => !e.Own).Take(MostEvents).OrderBy(e => e.At).ToList();
+        else listed = listed.Skip(dropped).ToList();
         var name = box.Names.Count > 0;
         output.WriteLine($"{"TIME",-8}  {"CPU",4} {"MAX",4}  {"RAM",4} {"COMMIT",6}  {"GPU",4}  {"I/O",8}  {(name ? $"{Format.Clip(string.Join(",", box.Names), 30),-30}  " : "")}BUSY");
         var lines = new List<(DateTime at, int order, string text)>();
@@ -439,7 +498,9 @@ internal static class BlackboxTools
         lines.AddRange(listed.Select(e => (e.At, 1, $"{e.At.ToLocalTime():HH:mm:ss}    {e.Text}")));
         if (incident is { } moment) lines.Add((moment, 2, $"{moment.ToLocalTime():HH:mm:ss}  ^^^ noticed here"));
         foreach (var l in lines.OrderBy(l => l.at).ThenBy(l => l.order)) output.WriteLine(l.text);
-        if (dropped > 0) output.WriteLine($"{dropped} earlier events are not listed (the newest {MostEvents} are): a shorter --last, or --at, shows others");
-        if (unlisted > 0) output.WriteLine($"{unlisted} starts and exits of other programs are not listed (--all-events)");
+        if (dropped > 0) output.WriteLine($"{dropped} {(near == null ? "earlier" : "other")} events are not listed (the {MostEvents} {(near is { Count: > 0 } ? $"nearest to {string.Join(", ", near.Distinct().Take(5).Select(n => n.ToLocalTime().ToString("HH:mm:ss")))}{(near.Distinct().Count() > 5 ? " ..." : "")}" : "newest")} are): --at \"HH:mm:ss\" shows those around another time");
+        if (lost.own >= from) output.WriteLine($"! INCOMPLETE: more than {Blackbox.MostEvents:N0} events came, so those before {lost.own.ToLocalTime():HH:mm:ss} are gone");
+        if (unlisted > 0) output.WriteLine($"{unlisted} starts and exits of other programs are not listed (--all-events){(lost.others >= from ? $"; those before {lost.others.ToLocalTime():HH:mm:ss} are gone and not counted: more than {Blackbox.MostEvents:N0} came" : "")}");
+        else if (lost.others >= from) output.WriteLine($"! starts and exits of other programs before {lost.others.ToLocalTime():HH:mm:ss} are gone: more than {Blackbox.MostEvents:N0} came");
     }
 }

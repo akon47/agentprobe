@@ -12,15 +12,46 @@ namespace AgentProbe.Tools;
 /// </param>
 internal sealed record WindowInfo(nint Hwnd, int Pid, string Title, string Class, bool Visible, bool Hung, bool Minimized, RECT Rect, bool Disabled = false, uint CaptureAffinity = 0);
 
+/// <summary>
+/// The latest of something for each of several callers that share this PC: two agents, each with a picture of its own in
+/// mind. A caller is told by the programs it was started from (see <see cref="ToolContext.By"/>), and the entry it gets is
+/// the newest among those of the callers it has most of them in common with: an agent's commands each come from a new
+/// process, but from the same agent. One that says nothing about itself gets the newest of all.
+/// </summary>
+internal sealed class PerCaller<T>(int most) where T : class
+{
+    private readonly List<(string[] by, T value)> _entries = []; // oldest first
+
+    public T? Latest(string[] by)
+    {
+        lock (_entries) return _entries.Count == 0 ? null : _entries.Select((e, i) => (e.value, i, common: e.by.Count(by.Contains))).OrderByDescending(e => e.common).ThenByDescending(e => e.i).First().value;
+    }
+
+    public void Put(string[] by, T value)
+    {
+        lock (_entries)
+        {
+            _entries.RemoveAll(e => e.by.SequenceEqual(by));
+            _entries.Add((by, value));
+            if (_entries.Count > most) _entries.RemoveAt(0);
+        }
+    }
+}
+
 /// <summary>Seeing and driving the desktop: windows, screenshots, mouse and keyboard.</summary>
 internal static partial class UiTools
 {
     [ThreadStatic]
     private static List<nint>? _collect;
 
-    // Where the last screenshot sits on the virtual desktop, so click coordinates can be given in screenshot pixels.
-    private static int _shotX, _shotY;
-    private static double _shotScale = 1;
+    /// <summary>Where a screenshot sits on the virtual desktop, so click coordinates can be given in screenshot pixels.</summary>
+    private sealed record Shot(int X, int Y, double Scale);
+
+    /// <summary>The pixels of a screenshot, for <c>--diff</c>, and which area it was of.</summary>
+    private sealed record Picture(string Area, byte[] Pixels, int Width, int Height, DateTime At);
+
+    private static readonly PerCaller<Shot> Shots = new(8);
+    private static readonly PerCaller<Picture> Pictures = new(3); // each can be as large as the screen
     private static DateTime _lastThumbNotice;
 
     public static IEnumerable<Tool> Tools =>
@@ -60,7 +91,8 @@ internal static partial class UiTools
             screenshot [-o file.png] [--display N | --window TITLE|HWND [--raise]] [--scale 0.5]
                        [--control NAME|#ID [--nth N]] [--region X,Y,W,H] [--diff] [--stats] [--text [--lang TAG]]
               Saved on the developer PC, in its temp folder unless -o says where (the path is printed); open the
-              file to look at it. click/drag coordinates refer to the latest screenshot.
+              file to look at it. click/drag coordinates refer to your latest screenshot (two agents on one developer
+              PC are told apart by the program they run in, so not two subagents of one).
               What an image costs to read depends on how many pixels it has, not on its file size: ask for the
               part you need. --window gives one window, --scale (0.1 to 1) shrinks it, and:
               --control NAME  only that control (found by name or #id as `ui click` finds it, in --window or
@@ -516,13 +548,14 @@ internal static partial class UiTools
     /// prints as @x,y) are given as if they were pixels of a scaled or cropped screenshot, and it would press
     /// whatever sits at the edge of the screen instead.
     /// </summary>
-    private static string? OutsideDesktop(int x, int y, bool raw)
+    private static string? OutsideDesktop(ToolContext ctx, int x, int y, bool raw)
     {
+        var shot = ShotOf(ctx);
         var (vx, vy, vw, vh) = (Win32.GetSystemMetrics(76), Win32.GetSystemMetrics(77), Win32.GetSystemMetrics(78), Win32.GetSystemMetrics(79));
         if (x >= vx && y >= vy && x < vx + vw && y < vy + vh) return null;
         return $"{x},{y} is outside the desktop ({vx},{vy} {vw}x{vh}); nothing was done. " + (raw
             ? "Screen coordinates were given: check them against `windows` or `ui`."
-            : $"Plain coordinates are pixels of your latest screenshot (scale {_shotScale.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture)}, taken at {_shotX},{_shotY}). " +
+            : $"Plain coordinates are pixels of your latest screenshot (scale {shot.Scale.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture)}, taken at {shot.X},{shot.Y}). " +
               "The @x,y that `ui` prints are screen coordinates: give them as @x,y (click @1876,1006) or add --screen.");
     }
 
@@ -892,6 +925,7 @@ internal static partial class UiTools
         if (a.Has("thumb") && (a.Has("control") || a.Has("region") || a.Flag("diff") || a.Flag("stats"))) return ctx.Fail("screenshot: --control, --region, --diff and --stats are not for the dashboard's preview.");
         if (a.Get("control") is { } controlSpec)
         {
+            if (controlSpec.Trim() is "" or "#") return ctx.Fail("screenshot --control: the name of the control is empty. No picture was taken.");
             // The control's own rectangle, in the window it is in: found as `ui click` finds it.
             var nthControl = Math.Max(1, a.GetInt("nth", 1));
             string? windowChoice = null;
@@ -978,7 +1012,7 @@ internal static partial class UiTools
         // A window is asked to draw itself, so that it comes out whole whatever lies in front of it. When it
         // cannot, it is cut out of the screen, and the answer says which and why:
         //  - it drew nothing, or only black (some windows do not draw this way);
-        //  - it is not responding (asking it would wait for it);
+        //  - it is not responding, or its program is suspended (asking it would wait for it);
         //  - Windows scales it for the display (an app that does not know about display scaling draws itself
         //    smaller than it is shown, so the picture and the click coordinates would not fit the screen).
         var fromScreen = itself == null;
@@ -987,7 +1021,8 @@ internal static partial class UiTools
         byte[]? pixels = null;
         if (itself != null)
         {
-            if (itself[0].Hung) whyScreen = "it is not responding, so it was not asked to draw itself";
+            var silent = itself.FirstOrDefault(x => x.Hung || !Answers(x.Hwnd, 1000));
+            if (silent != null) whyScreen = $"{(silent == itself[0] ? "it" : $"\"{Format.Clip(silent.Title, 40)}\", which belongs to it,")} is not responding, so it was not asked to draw itself";
             else if (ScaledByWindows(itself[0].Hwnd)) whyScreen = "Windows scales that window for the display, and it would draw itself at another size than it is shown";
             else if ((long)area.Width * area.Height > 80_000_000) whyScreen = "it is too large to be drawn off the screen";
             else pixels = CaptureWindows(area, itself, width, height, out drawn);
@@ -1008,6 +1043,16 @@ internal static partial class UiTools
 
         if (pixels == null) return ctx.Fail("screenshot: capture failed (secure desktop such as UAC or the lock screen is showing?).");
 
+        // Cut out of the screen although the window was asked for: said with every kind of answer, numbers and text too,
+        // since what lies in front of the window is then in them.
+        string? notItself = null;
+        if (fromScreen && itself != null)
+        {
+            var inFront = itself[0].Disabled || Cloaked(itself[0].Hwnd) ? [] : CoveredBy(itself[0], 6, [.. itself.Select(x => x.Hwnd)]).inFront;
+            notItself = $"This is that part of the SCREEN, not the window drawn by itself: {whyScreen}." +
+                        (inFront.Count > 0 ? $" {string.Join(", ", inFront.Take(3).Select(Describe))} lie{(inFront.Count == 1 ? "s" : "")} in front of it there and {(inFront.Count == 1 ? "is" : "are")} in the picture (`focus`, or --raise, brings the window forward)." : "");
+        }
+
         // --control / --region: that part of the picture only. The place it has on the screen stays known, so
         // click coordinates in the smaller image still land where they should.
         if (region is { } wanted)
@@ -1027,16 +1072,17 @@ internal static partial class UiTools
         // --diff: against the previous screenshot of exactly this area and scale, kept on this PC.
         var diffNote = "";
         var changedShare = -1.0;
-        if (!thumb)
+        if (!thumb && !ctx.ForComparison)
         {
-            var key = $"{what}|{area.Left},{area.Top},{area.Width},{area.Height}|{scale.ToString(System.Globalization.CultureInfo.InvariantCulture)}";
-            var previous = _lastShot;
-            _lastShot = (key, pixels, width, height, DateTime.UtcNow);
+            // Which window by its handle: its title, or the text of a control, may be just what has changed.
+            var key = $"{(itself != null ? itself[0].Hwnd : 0)}|{area.Left},{area.Top},{area.Width},{area.Height}|{scale.ToString(System.Globalization.CultureInfo.InvariantCulture)}";
+            var previous = Pictures.Latest(ctx.By);
+            Pictures.Put(ctx.By, new Picture(key, pixels, width, height, DateTime.UtcNow));
             if (a.Flag("diff"))
             {
-                if (previous is { } p && p.key == key && p.width == width && p.height == height)
+                if (previous is { } p && p.Area == key && p.Width == width && p.Height == height)
                 {
-                    var ago = Format.Duration(DateTime.UtcNow - p.at);
+                    var ago = Format.Duration(DateTime.UtcNow - p.At);
                     int minX = width, minY = height, maxX = -1, maxY = -1;
                     long changed = 0;
                     for (var y = 0; y < height; y++)
@@ -1045,7 +1091,7 @@ internal static partial class UiTools
                         for (var x = 0; x < width; x++)
                         {
                             var i = row + (x * 4);
-                            if (pixels[i] == p.pixels[i] && pixels[i + 1] == p.pixels[i + 1] && pixels[i + 2] == p.pixels[i + 2]) continue;
+                            if (pixels[i] == p.Pixels[i] && pixels[i + 1] == p.Pixels[i + 1] && pixels[i + 2] == p.Pixels[i + 2]) continue;
                             changed++;
                             if (x < minX) minX = x;
                             if (x > maxX) maxX = x;
@@ -1103,6 +1149,7 @@ internal static partial class UiTools
                 ctx.Runtime.Audit.Write($"screenshot of {what} (text recognition only, no image)");
                 ctx.Out.WriteLine($"{text.lines.Count} line{(text.lines.Count == 1 ? "" : "s")} of text read in {width}x{height} pixels of {what}{shrunk} by Windows' text recognition ({text.language}); no image sent. " +
                                   "@x,y is the middle of a line on the screen. A reading, not a fact: small or stylized text comes out wrong or is missing.");
+                if (notItself != null) ctx.Out.WriteLine(notItself);
                 foreach (var l in text.lines)
                     ctx.Out.WriteLine($"@{area.Left + (int)Math.Round((l.X + (l.Width / 2.0)) / scale)},{area.Top + (int)Math.Round((l.Y + (l.Height / 2.0)) / scale)}  {Format.Clip(l.Text, 300)}");
                 return 0;
@@ -1138,11 +1185,12 @@ internal static partial class UiTools
 
             long count = Math.Max(1, pixels.Length / 4);
             var top = Array.IndexOf(buckets, buckets.Max());
-            static string Share(long part, long whole) => (100.0 * part / whole).ToString("0.#", System.Globalization.CultureInfo.InvariantCulture);
+
             ctx.Runtime.Audit.Write($"screenshot of {what} (statistics only, no image)");
             ctx.Out.WriteLine($"{width}x{height} pixels of {what}{shrunk} ({Method(fromScreen)}), no image sent: average color #{sumR / count:X2}{sumG / count:X2}{sumB / count:X2}; " +
                               $"{Share(black, count)}% near black, {Share(white, count)}% near white; the most common color, about #{((top >> 8) << 4) + 8:X2}{(((top >> 4) & 15) << 4) + 8:X2}{((top & 15) << 4) + 8:X2}, covers {Share(buckets[top], count)}%" +
                               (diffNote.Length > 0 ? "; " + diffNote : ""));
+            if (notItself != null) ctx.Out.WriteLine(notItself);
             if (BlackCaveat(area, fromScreen, (double)black / count) is { } caveat) ctx.Out.WriteLine(caveat);
             return 0;
         }
@@ -1157,7 +1205,7 @@ internal static partial class UiTools
         }
         else
         {
-            (_shotX, _shotY, _shotScale) = (area.Left, area.Top, scale); // click coordinates follow the agent's own screenshots only
+            if (!ctx.ForComparison) Shots.Put(ctx.By, new Shot(area.Left, area.Top, scale)); // click coordinates follow the agent's own screenshots only
             ctx.Runtime.Audit.Write($"screenshot of {what}");
             ctx.Out.WriteLine($"{width}x{height} PNG of {what}{shrunk} ({Method(fromScreen)}); click/drag take coordinates in this image");
             if (diffNote.Length > 0) ctx.Out.WriteLine(diffNote);
@@ -1167,12 +1215,10 @@ internal static partial class UiTools
                 // What is in front of it on the screen. A disabled window cannot be asked about (Windows skips
                 // it at a point), and one that is cloaked is not on the screen in the first place.
                 var main = itself[0];
-                var known = !main.Disabled && !Cloaked(main.Hwnd);
-                var (share, inFront) = known ? CoveredBy(main, 6, [.. itself.Select(x => x.Hwnd)]) : (0, []);
-                if (fromScreen)
+                var (share, inFront) = notItself == null && !main.Disabled && !Cloaked(main.Hwnd) ? CoveredBy(main, 6, [.. itself.Select(x => x.Hwnd)]) : (0, []);
+                if (notItself != null)
                 {
-                    ctx.Out.WriteLine($"This is that part of the SCREEN, not the window drawn by itself: {whyScreen}." +
-                                      (inFront.Count > 0 ? $" {string.Join(", ", inFront.Take(3).Select(Describe))} lie{(inFront.Count == 1 ? "s" : "")} in front of it there and {(inFront.Count == 1 ? "is" : "are")} in the picture (`focus`, or --raise, brings the window forward)." : ""));
+                    ctx.Out.WriteLine(notItself);
                 }
                 else if (Cloaked(main.Hwnd))
                 {
@@ -1198,7 +1244,8 @@ internal static partial class UiTools
             var unseen = EnumerateWindows().Where(w => w.CaptureAffinity != 0 && w.Visible && !w.Minimized && w.Pid != Environment.ProcessId
                                                        && (fromScreen || itself!.Any(x => x.Hwnd == w.Hwnd)) // a window that drew itself is not hidden by another one's wish
                                                        && w.Rect.Width > 1 && w.Rect.Right > area.Left && w.Rect.Left < area.Right && w.Rect.Bottom > area.Top && w.Rect.Top < area.Bottom
-                                                       && !(Win32.DwmGetWindowAttribute(w.Hwnd, 14, out var cloaked, 4) == 0 && cloaked != 0)).ToList(); // DWMWA_CLOAKED: on another desktop
+                                                       && !Cloaked(w.Hwnd) // on another desktop
+                                                       && (w.Disabled || CoveredBy(w, 24, [w.Hwnd]).share < 1)).ToList(); // all behind other windows: the person does not see it either
             if (unseen.Count > 0)
             {
                 ctx.Out.WriteLine("NOT in this image as the person at the PC sees it: " + string.Join("; ", unseen.Take(6).Select(w =>
@@ -1211,6 +1258,19 @@ internal static partial class UiTools
         await ctx.SendFile($"screenshot-{DateTime.Now:HHmmss}.png", file, false, true);
         return 0;
     }
+
+    /// <summary>A share in percent. Something is never given as 0, nor not quite everything as 100: "is anything drawn?" is asked with this.</summary>
+    private static string Share(long part, long whole)
+    {
+        var share = 100.0 * part / whole;
+        return part > 0 && share < 0.1 ? "under 0.1" : part < whole && share > 99.9 ? "over 99.9" : share.ToString("0.#", System.Globalization.CultureInfo.InvariantCulture);
+    }
+
+    /// <summary>
+    /// Does the thread of a window take messages now? Windows calls a window hung only after 5 seconds without an answer,
+    /// and one of a suspended program never: PrintWindow would wait for it for as long as that lasts.
+    /// </summary>
+    internal static bool Answers(nint hwnd, uint withinMs) => Win32.SendMessageTimeoutW(hwnd, 0, 0, 0, 0x0002, withinMs, out _) != 0; // WM_NULL, SMTO_ABORTIFHUNG
 
     private static string Method(bool fromScreen) => fromScreen ? "a GDI copy of the screen" : "the window drew itself (PrintWindow)";
 
@@ -1250,8 +1310,6 @@ internal static partial class UiTools
         return $"{Math.Round(blackShare * 100)}% of it is near black, which is not proof that the app draws black: {string.Join("; ", reasons)}. `display` says how the screen can be captured here.";
     }
 
-    /// <summary>The last screenshot an agent took, for <c>--diff</c>: which area it was of, and its pixels.</summary>
-    private static (string key, byte[] pixels, int width, int height, DateTime at)? _lastShot;
 
     /// <summary>A rectangle out of top-down BGRA pixels.</summary>
     private static byte[] Crop(byte[] pixels, int width, int x, int y, int w, int h)
@@ -1263,8 +1321,11 @@ internal static partial class UiTools
 
     // ------------------------------------------------------------------ input
 
-    private static (int x, int y) ToScreen(double x, double y, bool raw)
-        => raw ? ((int)x, (int)y) : (_shotX + (int)Math.Round(x / _shotScale), _shotY + (int)Math.Round(y / _shotScale));
+    /// <summary>The screenshot that plain coordinates of this caller are pixels of: its own latest one.</summary>
+    private static Shot ShotOf(ToolContext ctx) => Shots.Latest(ctx.By) ?? new Shot(0, 0, 1);
+
+    private static (int x, int y) ToScreen(ToolContext ctx, double x, double y, bool raw)
+        => raw ? ((int)x, (int)y) : ShotOf(ctx) is var shot ? (shot.X + (int)Math.Round(x / shot.Scale), shot.Y + (int)Math.Round(y / shot.Scale)) : default;
 
     /// <summary>For the answer when SendInput took less than it was given: said, not passed over as done.</summary>
     internal const string InputNotTaken = "Windows did not take the input (SendInput accepted less than was sent): input is blocked now, by another program or because the desktop " +
@@ -1354,8 +1415,8 @@ internal static partial class UiTools
         // A button that is not one of the three is refused, not taken for the left one.
         var button = a.Has("button") ? (a.Get("button") ?? "").ToLowerInvariant() : "left";
         if (button is not ("left" or "right" or "middle")) return ctx.Fail($"click: --button is left, right or middle; '{a.Get("button")}' is none of them. Nothing was clicked.");
-        var (x, y) = ToScreen(v[0], v[1], raw);
-        if (OutsideDesktop(x, y, raw) is { } outside) return ctx.Fail("click: " + outside);
+        var (x, y) = ToScreen(ctx, v[0], v[1], raw);
+        if (OutsideDesktop(ctx, x, y, raw) is { } outside) return ctx.Fail("click: " + outside);
         if ((!a.Flag("hover") || a.Has("window")) && !TargetOk(ctx, "click", a, x, y)) return 2; // moving the pointer alone presses nothing
         var onWhat = Describe(RootAt(x, y)); // before the click: the click itself may close or open windows
         if (a.Flag("hover"))
@@ -1597,8 +1658,8 @@ internal static partial class UiTools
         var path = new List<(int x, int y)>();
         for (var i = 0; i < points; i++)
         {
-            var (x, y) = ToScreen(v[i * 2], v[(i * 2) + 1], raw);
-            if (OutsideDesktop(x, y, raw) is { } outside) return ctx.Fail("touch: " + outside);
+            var (x, y) = ToScreen(ctx, v[i * 2], v[(i * 2) + 1], raw);
+            if (OutsideDesktop(ctx, x, y, raw) is { } outside) return ctx.Fail("touch: " + outside);
             path.Add((x, y));
         }
 
@@ -1657,9 +1718,9 @@ internal static partial class UiTools
         var a = ArgParser.Parse(args, "screen", "no-watch");
         var raw = ExpandAt(a) | a.Flag("screen"); // both ends in the same kind of coordinates
         if (!Coordinates(ctx, a, 4, out var v)) return 2;
-        var (x1, y1) = ToScreen(v[0], v[1], raw);
-        var (x2, y2) = ToScreen(v[2], v[3], raw);
-        if ((OutsideDesktop(x1, y1, raw) ?? OutsideDesktop(x2, y2, raw)) is { } outside) return ctx.Fail("drag: " + outside);
+        var (x1, y1) = ToScreen(ctx, v[0], v[1], raw);
+        var (x2, y2) = ToScreen(ctx, v[2], v[3], raw);
+        if ((OutsideDesktop(ctx, x1, y1, raw) ?? OutsideDesktop(ctx, x2, y2, raw)) is { } outside) return ctx.Fail("drag: " + outside);
         if (WrongTarget(x1, y1, 0, "Bring the app to the front first (`focus <its title>`).") is { } wrong) return ctx.Fail("drag: " + wrong);
         if (IsOwnWindow(RootAt(x2, y2))) return ctx.Fail($"drag: {x2},{y2}, where the drag would end, is on agentprobe's own window on the target; nothing was done.");
         if (HigherRights(RootAt(x1, y1), out var unsure) is { } higher) return ctx.Fail("drag: " + higher);
@@ -1715,8 +1776,8 @@ internal static partial class UiTools
         {
             if (!double.TryParse(a.Positionals[1], System.Globalization.NumberStyles.Float, invariant, out var px) || !double.TryParse(a.Positionals[2], System.Globalization.NumberStyles.Float, invariant, out var py))
                 return Task.FromResult(ctx.Fail($"scroll: '{a.Positionals[1]} {a.Positionals[2]}' is not a position (two numbers: scroll {notches} 640 400). Nothing was scrolled."));
-            var (x, y) = ToScreen(px, py, raw);
-            if (OutsideDesktop(x, y, raw) is { } outside) return Task.FromResult(ctx.Fail("scroll: " + outside));
+            var (x, y) = ToScreen(ctx, px, py, raw);
+            if (OutsideDesktop(ctx, x, y, raw) is { } outside) return Task.FromResult(ctx.Fail("scroll: " + outside));
             if (WrongTarget(x, y, 0, "Bring the app to the front first (`focus <its title>`).") is { } wrong) return Task.FromResult(ctx.Fail("scroll: " + wrong));
             where = new POINT { X = x, Y = y };
         }

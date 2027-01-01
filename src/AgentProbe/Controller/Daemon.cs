@@ -1546,7 +1546,7 @@ internal sealed partial class Daemon
             {
                 try
                 {
-                    await t.Channel.SendAsync(new Msg { Type = "run", Id = id, Tool = req.Tool, Args = req.Args ?? [], Background = req.Background, Confirm = true, Cwd = t.IsLocal ? req.Cwd : null, Env = t.IsLocal ? req.Env : null }, ct);
+                    await t.Channel.SendAsync(new Msg { Type = "run", Id = id, Tool = req.Tool, Args = req.Args ?? [], Background = req.Background, Confirm = true, By = req.By, Cwd = t.IsLocal ? req.Cwd : null, Env = t.IsLocal ? req.Env : null }, ct);
                 }
                 catch (ArgumentException)
                 {
@@ -1910,7 +1910,7 @@ internal sealed partial class Daemon
         }
 
         var sink = new RunSink(Add, Add, _ => Task.CompletedTask, p => background ? Task.CompletedTask : Add("saved on this PC: " + p + "\n"));
-        var req = new PipeMsg { Op = "run", Tool = tool, Args = args, Background = background, LocalPath = localPath };
+        var req = new PipeMsg { Op = "run", Tool = tool, Args = args, Background = background, LocalPath = localPath, By = ["dashboard"] };
         var code = await RunOneAsync(conn, req, sink, ct);
         if (!background) code = await AfterRunAsync(conn, req, code, Add, Add, ct);
         return (code, sb.ToString());

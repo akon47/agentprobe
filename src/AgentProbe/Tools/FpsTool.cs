@@ -17,7 +17,7 @@ internal static partial class FpsTools
               It is what reaches the screen, not what the program draws: never more than the display's refresh rate,
               and a program that draws the same picture again, or behind another window, adds nothing. Anything that
               changes in the area counts, a blinking cursor too: "each changed N% of it" tells a video from that,
-              and --region looks at a part.
+              and --region looks at a part. The window is watched where it is at the start; the answer says so when it moved.
             fps --presents <pid|name|all> [--for 5s]
               The other side: the pictures the program itself hands to Windows (DXGI and Direct3D 9), as it draws them:
               how many a second, how evenly, each long gap, how long it is held in the call, and whether it waits for
@@ -82,6 +82,7 @@ internal static partial class FpsTools
         var frames = DisplayInfo.Watch(d.Name, d.Rect, local, length, ctx.Ct, out var problem);
         ctx.Ct.ThrowIfCancellationRequested();
         if (frames == null) return ctx.Fail($"fps: the pictures of display {d.Number} cannot be watched: {problem}");
+        if (window != null) part += Changed(window, UiTools.EnumerateWindows().FirstOrDefault(w => w.Hwnd == window.Hwnd));
         var place = $"{what} on display {d.Number}{(hz > 0 ? $" ({hz:0.#} Hz)" : "")}{part}";
         if (window != null && Win32.GetForegroundWindow() != window.Hwnd) ctx.Out.WriteLine("[it is not the window in front: what another window does on top of it counts too]");
         if (frames.Count < 2)
@@ -106,6 +107,14 @@ internal static partial class FpsTools
         if (late > 0) ctx.Out.WriteLine($"[{late} of them came together with another one, because this PC was busy: that they changed this area is assumed]");
         return 0;
     }
+
+    /// <summary>A window is watched where it was at the start. What became of it, for the line with the number; "" when it stayed.</summary>
+    internal static string Changed(WindowInfo before, WindowInfo? after) =>
+        after == null ? " ! it was closed while this was measured: the number is not the window's"
+        : after.Minimized ? " ! it was minimized while this was measured: the number is not the window's"
+        : !after.Visible ? " ! it was hidden while this was measured: the number is not the window's"
+        : after.Rect.Left != before.Rect.Left || after.Rect.Top != before.Rect.Top || after.Rect.Right != before.Rect.Right || after.Rect.Bottom != before.Rect.Bottom ? " ! it was moved or resized while this was measured: only the place where it was at first was watched, the number is not the window's"
+        : "";
 
     private static double Median(IEnumerable<double> values)
     {

@@ -45,8 +45,9 @@ internal static unsafe partial class UiaTools
                  is a native child window inside a WPF window takes input differently from the rest).
                  Unnamed layout containers are folded away. --all also lists off-screen controls.
                  --grep searches the WHOLE tree, off-screen controls included (to depth 40 unless --depth says
-                 otherwise), and prints the matching lines; --max then limits how many of them are printed, and
-                 the total is stated. A search that could not cover everything says INCOMPLETE.
+                 otherwise), also in the part of a long name or value that a line leaves out, and prints the matching
+                 lines; --max then limits how many of them are printed, and the total is stated. A search that could
+                 not cover everything says INCOMPLETE.
                  Every action below answers with what it did AND what changed on the screen in the moment after:
                  a window or menu that opened (with its text and buttons), one that closed, a control of this
                  window that reads differently, the program ending. "no change seen" is an answer too. So there
@@ -79,7 +80,8 @@ internal static unsafe partial class UiaTools
               When several controls have that name the first is taken and the answer says how many there are:
               --nth 2 takes the second. They count in the order `ui` lists them, panes and groups after the
               controls (a tab and the page it shows have the same name: the tab is the first). The text inside a
-              button, check box or list item that is its own label is not counted. --nth works with every action.
+              button, check box or list item that is its own label is not counted, nor is what is scrolled out of
+              sight as long as one of that name is in sight. --nth works with every action.
               An action that needs the mouse or touch (rclick, dblclick, tap, dtap, and click on a control without an
               action of its own) is not done when another window covers the control: the answer names it. A
               control it needs that is scrolled out of sight (in a list, a drop-down) is scrolled into view first,
@@ -428,9 +430,12 @@ internal static unsafe partial class UiaTools
             return nodes;
         }
 
-        void Visit(nint element, int depth)
+        void Visit(nint element, int depth, bool inHidden)
         {
+            // What lies in something that is out of sight is out of sight too, whatever it says of itself: a button in a
+            // list item that is scrolled away calls itself visible, and was counted and pressed though no listing has it.
             var node = Describe(element, depth);
+            if (inHidden && !node.Offscreen) node = node with { Offscreen = true };
             nodes.Add(node);
             if (nodes.Count >= maxNodes) return;
             if (deadline != 0 && System.Diagnostics.Stopwatch.GetTimestamp() > deadline)
@@ -453,28 +458,30 @@ internal static unsafe partial class UiaTools
             }
 
             var child = Out(walker, 4, element); // GetFirstChildElement
-            if (node.Offscreen && !includeOffscreen && depth > 0)
+            var hidden = node.Offscreen && depth > 0;
+            if (hidden && !inHidden && child != 0 && node.Rect.Width <= 0)
             {
-                // Nothing useful below an off-screen container, with one exception: the frame a WinUI app puts around an
-                // open menu has no size and says it is off-screen, while the menu in it is there for everyone to see.
-                var frame = child != 0 && node.Rect.Width <= 0 && StateProperty(child, 30022) == 0; // IsOffscreen
-                if (!frame)
-                {
-                    Release(child);
-                    return;
-                }
+                // One exception: the frame a WinUI app puts around an open menu has no size and says it is off-screen,
+                // while the menu in it is there for everyone to see.
+                hidden = StateProperty(child, 30022) != 0; // IsOffscreen
+            }
+
+            if (hidden && !includeOffscreen)
+            {
+                Release(child); // nothing useful below an off-screen container
+                return;
             }
 
             while (child != 0 && nodes.Count < maxNodes)
             {
-                Visit(child, depth + 1);
+                Visit(child, depth + 1, hidden);
                 child = Out(walker, 6, child); // GetNextSiblingElement
             }
 
             if (child != 0) Release(child);
         }
 
-        Visit(root, 0);
+        Visit(root, 0, false);
         Release(walker);
         deeper = cutByDepth;
         _walkFailed = _outFailed;
@@ -486,26 +493,50 @@ internal static unsafe partial class UiaTools
 
     /// <summary>What a control's line says about the control itself: type, name, id, value and state. No class, no position.</summary>
     /// <param name="whole">The name and value as long as they are (`ui get`); otherwise long ones are cut, and <see cref="_clipped"/> says so.</param>
-    private static string Core(Node n, bool whole = false)
+    private static string Core(Node n, bool whole = false) => Words(n, RangeOf(n), whole ? 4000 : 0) + States(n);
+
+    /// <summary>The state part of a control's line.</summary>
+    private static string States(Node n) => StateOf(n) + (n.Enabled ? "" : " (disabled)") + (n.Offscreen ? " (off-screen)" : "");
+
+    /// <summary>
+    /// A control for comparing and searching: its line as it is printed, and, when a name, id or value in it is cut, those
+    /// words as long as they are (<see cref="UiEntry.Long"/>). What lies behind the cut counts like the rest: a line added to
+    /// a log is a change, and an error number at the end of a long message is found.
+    /// </summary>
+    private static UiEntry EntryOf(Node n, out string whole)
+    {
+        var (range, states) = (RangeOf(n), States(n));
+        var cut = n.Name.Length > 70 || n.Id.Length > 40 || (range.Length == 0 && n.Value.Length > 60);
+        var words = Words(n, range, 0);
+        var full = cut ? Words(n, range, 200_000) : null;
+        whole = (full ?? words) + states;
+        return new UiEntry(KeyOf(n), words + states, full);
+    }
+
+    /// <param name="most">0: long texts are cut as a listing prints them; else they are given whole, up to this many characters.</param>
+    private static string Words(Node n, string range, int most)
     {
         string Cut(string text, int max)
         {
-            // Whole, up to a limit that a document's text can pass: a control can hold megabytes.
-            if (whole) return text.Length <= 4000 ? text.Replace('\r', ' ').Replace('\n', ' ').Replace('\t', ' ')
-                : Format.Head(text, 4000).Replace('\r', ' ').Replace('\n', ' ').Replace('\t', ' ') + $"…[cut: it holds {text.Length} characters; `ui set` and the app's own files have the rest]";
-            if (text.Length > max) _clipped = true;
-            return Format.Clip(text, max);
+            if (most == 0)
+            {
+                if (text.Length > max) _clipped = true;
+                return Format.Clip(text, max);
+            }
+
+            // Whole, up to a limit that a document's text can pass: a control can hold megabytes. For a comparison, what
+            // is behind that limit is still told apart, by its length and a number made of it.
+            return Format.Head(text, most).Replace('\r', ' ').Replace('\n', ' ').Replace('\t', ' ') + (text.Length <= most ? ""
+                : most > 4000 ? $"…[{text.Length} characters, {text.GetHashCode():X}]"
+                : $"…[cut: it holds {text.Length} characters; `ui set` and the app's own files have the rest]");
         }
 
         var sb = new StringBuilder();
         sb.Append(TypeName(n.Type));
         if (n.Name.Length > 0) sb.Append(" \"").Append(Cut(n.Name, 70)).Append('"');
         if (n.Id.Length > 0 && !n.Id.All(char.IsDigit)) sb.Append(" #").Append(Cut(n.Id, 40));
-        if (RangeOf(n) is { Length: > 0 } range) sb.Append(" =").Append(range);
+        if (range.Length > 0) sb.Append(" =").Append(range);
         else if (n.Value.Length > 0) sb.Append(" =").Append(Cut(n.Value, 60));
-        sb.Append(StateOf(n));
-        if (!n.Enabled) sb.Append(" (disabled)");
-        if (n.Offscreen) sb.Append(" (off-screen)");
         return sb.ToString();
     }
 
@@ -534,13 +565,16 @@ internal static unsafe partial class UiaTools
 
     /// <summary>
     /// Every control the name stands for, by the first rule that finds any: the exact name, the exact id, part of
-    /// the name (each among the controls on screen), then part of the name anywhere. They come in tree order, but
-    /// a container (pane, group, window) after the controls: a tab and the page it shows have the same name, and
-    /// "click that name" means the tab.
+    /// the name. The ones on the screen are meant, which are the ones a listing shows; only when there is none, the ones
+    /// that are not. (So an item that is scrolled away and has exactly that name comes before one in sight that has
+    /// it as a part of its name: "item 1" is not "item 12".) They come in tree order, but a container (pane, group,
+    /// window) after the controls: a tab and the page it shows have the same name, and "click that name" means the tab.
     /// </summary>
-    private static List<Node> FindAll(List<Node> nodes, string spec)
+    /// <param name="unseen">How many more have that name, but are not on the screen and not in the result.</param>
+    private static List<Node> FindAll(List<Node> nodes, string spec, out int unseen)
     {
-        if (spec.StartsWith('#')) return nodes.Where(n => n.Id.Equals(spec[1..], StringComparison.OrdinalIgnoreCase)).ToList();
+        unseen = 0;
+        if (spec.Trim() is "" or "#") return []; // nothing was named: that is not "every control without a name"
 
         // @x,y: the innermost control at that point of the screen (the smallest one there that is on the screen).
         if (Point(spec) is var (px, py))
@@ -553,26 +587,31 @@ internal static unsafe partial class UiaTools
         // `ui` lists them. (A control that is really named "Edit:1" is found by its name first.)
         if (ByType(spec) is var (type, number) && !nodes.Any(n => n.Name.Equals(spec, StringComparison.OrdinalIgnoreCase)))
         {
-            var ofType = nodes.Where(n => n.Type == type && !n.Offscreen && !Structural(n)).ToList(); // the ones a listing shows
+            var ofType = OfType(nodes, type);
             return number <= ofType.Count ? [ofType[number - 1]] : [];
         }
 
-        var candidates = nodes.Where(n => !n.Offscreen).ToList();
-        foreach (var rule in new Func<Node, bool>[]
+        var byId = spec.StartsWith('#');
+        foreach (var rule in byId ? [n => n.Id.Equals(spec[1..], StringComparison.OrdinalIgnoreCase)] : new Func<Node, bool>[]
                  {
                      n => n.Name.Equals(spec, StringComparison.OrdinalIgnoreCase),
                      n => n.Id.Equals(spec, StringComparison.OrdinalIgnoreCase),
                      n => n.Name.Contains(spec, StringComparison.OrdinalIgnoreCase),
                  })
         {
-            var found = candidates.Where(rule).ToList();
-            if (found.Count > 0) return ContainersLast(WithoutOwnLabels(nodes, found));
+            var found = nodes.Where(rule).ToList();
+            if (found.Count == 0) continue;
+            if (!byId) found = WithoutOwnLabels(nodes, found);
+            var seen = found.Where(n => !n.Offscreen).ToList();
+            if (seen.Count > 0) (unseen, found) = (found.Count - seen.Count, seen);
+            return byId ? found : [.. found.OrderBy(n => n.Type is 50033 or 50026 or 50032 ? 1 : 0)]; // Pane, Group, Window; the sort is stable
         }
 
-        return ContainersLast(WithoutOwnLabels(nodes, nodes.Where(n => n.Name.Contains(spec, StringComparison.OrdinalIgnoreCase)).ToList()));
-
-        static List<Node> ContainersLast(List<Node> found) => [.. found.OrderBy(n => n.Type is 50033 or 50026 or 50032 ? 1 : 0)]; // Pane, Group, Window; the sort is stable
+        return [];
     }
+
+    /// <summary>The controls of a kind that a listing shows, in its order: what Type:N counts.</summary>
+    private static List<Node> OfType(List<Node> nodes, int type) => nodes.Where((n, i) => n.Type == type && !n.Offscreen && !Structural(n) && !OwnLabel(nodes, i)).ToList();
 
     /// <summary>
     /// Leaves out the text that a button, check box, list item or the like holds as its own label: a WPF Button
@@ -594,7 +633,7 @@ internal static unsafe partial class UiaTools
             if (nodes[i].Depth >= depth) continue;
             depth = nodes[i].Depth;
             if (nodes[i].Type is 50000 or 50002 or 50005 or 50007 or 50011 or 50013 or 50019 or 50024 or 50029 or 50031 or 50035 // Button, CheckBox, Hyperlink, ListItem, MenuItem, RadioButton, TabItem, TreeItem, DataItem, SplitButton, HeaderItem
-                && !nodes[i].Offscreen && nodes[i].Name.Equals(nodes[index].Name, StringComparison.OrdinalIgnoreCase)) return true;
+                && (!nodes[i].Offscreen || nodes[index].Offscreen) && nodes[i].Name.Equals(nodes[index].Name, StringComparison.OrdinalIgnoreCase)) return true;
         }
 
         return false;
@@ -625,7 +664,7 @@ internal static unsafe partial class UiaTools
     {
         if (Point(spec) is var (x, y)) return $" No control of this window is on the screen at {x},{y} (`ui --at @{x},{y}` shows what is there).";
         if (ByType(spec) is var (type, _))
-            return $" The window has {nodes.Count(n => n.Type == type && !n.Offscreen && !Structural(n))} {TypeName(type)} control(s) on the screen that `ui` lists.";
+            return $" The window has {OfType(nodes, type).Count} {TypeName(type)} control(s) on the screen that `ui` lists.";
         if (Array.FindIndex(TypeNames, t => t.Equals(spec, StringComparison.OrdinalIgnoreCase)) is >= 0 and var i)
             return $" '{spec}' is a kind of control, not a name: a control without a name is picked by kind and number ({TypeNames[i]}:1 is the first one `ui` lists) or by where it is (@x,y, as `ui` prints it).";
 
@@ -662,7 +701,10 @@ internal static unsafe partial class UiaTools
 
         var window = isAction ? a.Get("window") : (a.Positionals.Count > 0 ? string.Join(' ', a.Positionals) : null);
         if (isAction && a.Positionals.Count < 2) return Task.FromResult(ctx.Fail($"ui {verb}: which control? Give its name or #id (see `ui`)."));
+        if (isAction && a.Positionals[1].Trim() is "" or "#") return Task.FromResult(ctx.Fail($"ui {verb}: the name of the control is empty; nothing was done. Give its name or #id, or for one without either its kind and number (Edit:1) or its place (@x,y)."));
         if (verb == "set" && a.Positionals.Count < 3) return Task.FromResult(ctx.Fail("ui set: usage: ui set <name|#id> <text>"));
+        if (isAction && verb != "set" && a.Positionals.Count > 2)
+            return Task.FromResult(ctx.Fail($"ui {verb}: one control at a time, and '{Format.Clip(string.Join(' ', a.Positionals.Skip(2)), 60)}' is left over; nothing was done. A name of several words goes in quotes: ui {verb} \"{Format.Clip(string.Join(' ', a.Positionals.Skip(1)), 60)}\""));
 
         Regex? grep = null;
         if (a.Get("grep") is { } pattern)
@@ -682,7 +724,7 @@ internal static unsafe partial class UiaTools
         // A listing prints at most --max lines, but looks at four times as many controls: a long list that is
         // folded into a few lines must not keep the rest of the window from being read.
         var max = Math.Max(1, a.GetInt("max", 300));
-        var walkLimit = isAction ? 4000 : grep != null ? searchLimit : a.Flag("items") ? max : max * 4;
+        var walkLimit = isAction ? 4000 : grep != null ? searchLimit : a.Flag("items") ? max : (int)Math.Min(max * 4L, int.MaxValue);
         var nth = a.Has("nth") ? a.GetInt("nth", 0) : (int?)null;
         if (nth is < 1) return Task.FromResult(ctx.Fail("ui: --nth wants a number from 1."));
         if (a.Flag("diff") && (isAction || grep != null)) return Task.FromResult(ctx.Fail("ui --diff compares two listings of a window: it goes with `ui [window]`, not with --grep or an action (an action says what changed by itself)."));
@@ -898,18 +940,40 @@ internal static unsafe partial class UiaTools
                 continue;
             }
 
-            var core = Core(n);
-            var line = Line(n, Math.Max(0, indent), core);
-            if (grep != null && !grep.IsMatch(line)) continue;
-            matched++;
-            if (grep != null && shown >= max) continue; // counted, not printed
-            entries?.Add(new UiEntry(KeyOf(n), core));
-            sb.Append(grep != null ? line.TrimStart() : line).Append('\n');
+            var wasClipped = _clipped;
+            var entry = EntryOf(n, out var whole);
+            if (grep != null)
+            {
+                // Looked for in the line as it would be without the cuts and without the indent, which is not printed here.
+                var uncut = Line(n, 0, whole);
+                var found = grep.Match(uncut);
+                if (found.Success) matched++;
+                if (!found.Success || shown >= max) // the ones past --max are counted, not printed
+                {
+                    _clipped = wasClipped;
+                    continue;
+                }
+
+                var printed = Line(n, 0, entry.Text);
+                sb.Append(printed);
+                if (entry.Long != null && !grep.IsMatch(printed))
+                {
+                    var from = Math.Max(0, found.Index - 40);
+                    sb.Append("  (past the cut: …").Append(Format.Clip(uncut[from..], found.Index - from + Math.Min(found.Length, 100) + 40)).Append(')');
+                }
+
+                sb.Append('\n');
+                shown++;
+                continue;
+            }
+
+            entries?.Add(entry);
+            sb.Append(Line(n, Math.Max(0, indent), entry.Text)).Append('\n');
             shown++;
         }
 
         for (var k = open.Count - 1; k >= 0; k--) EndRun(open[k]);
-        if (folded > 0) entries?.Add(new UiEntry("(items not listed)", $"{folded} list, tree or grid items that are not listed"));
+        if (folded > 0) entries?.Add(new UiEntry(FoldedKey, $"{folded} list, tree or grid items that are not listed", null));
 
         // What was left out is said in the first line: a search that stopped early is not "no match".
         var cut = nodes.Count >= walkLimit;
@@ -926,6 +990,7 @@ internal static unsafe partial class UiaTools
             cut ? $"what comes after the first {walkLimit} controls" : cutLines ? $"what comes after the first {max} lines" : "",
             deeper ? "what lies below the depth limit" : "",
             failed != 0 ? "a part that could not be read" : "",
+            folded > 0 ? $"{folded} folded list, tree or grid items (--items compares them too)" : "",
         }.Where(x => x.Length > 0));
         var what = grep == null ? "controls" : matched > shown ? "matching controls shown" : "controls match";
         var positions = _withPos ? "'@x,y' is each control's center on screen" : "--pos adds positions (@x,y)";
@@ -939,7 +1004,7 @@ internal static unsafe partial class UiaTools
     /// <param name="watch">Also say what changed on the screen in the moment after the action.</param>
     private static (int, string) Act(ToolContext ctx, string verb, List<string> positionals, List<Node> nodes, int? nth, nint hwnd, string title, int cutAt, int failed, nint automation, bool watch)
     {
-        var (code, text, node, several) = ActOn(ctx, verb, positionals, nodes, nth, hwnd, title, watch && verb != "get" ? automation : 0, out var watching);
+        var (code, text, node, several, unseen) = ActOn(ctx, verb, positionals, nodes, nth, hwnd, title, watch && verb != "get" ? automation : 0, out var watching);
         if (code != 0 && watching != null && node != null && watching.Hwnd != 0 && watching.Visible && _acted && !Win32.IsWindowVisible(watching.Hwnd))
         {
             // The window went away under the action (a button that closes it, or ends the program): the control
@@ -952,7 +1017,6 @@ internal static unsafe partial class UiaTools
 
         if (code == 0 && watching != null)
         {
-            if (verb == "set" && node != null) watching.SkipKey = KeyOf(node); // its new value is in the answer already
             text += "\n" + Changes(automation, watching);
         }
 
@@ -965,7 +1029,7 @@ internal static unsafe partial class UiaTools
         if (several > 1 && node != null && nth == null)
         {
             var where = node.Offscreen || node.Rect.Width <= 0 ? "off-screen" : $"@{(node.Rect.Left + node.Rect.Right) / 2},{(node.Rect.Top + node.Rect.Bottom) / 2}";
-            var first = $"[{several} controls have that name; this is the first ({where}). --nth 2 takes the next]";
+            var first = $"[{several} controls have that name; this is the first ({where}). --nth 2 takes the next{(unseen > 0 ? $"; {unseen} more that are off-screen are not counted" : "")}]";
             var lineEnd = text.IndexOf('\n'); // right after what was done, before what changed
             text = lineEnd < 0 ? text + "\n" + first : text[..lineEnd] + "\n" + first + text[lineEnd..];
         }
@@ -975,24 +1039,24 @@ internal static unsafe partial class UiaTools
 
     /// <param name="watchWith">The automation object when what the action changes is to be reported, else 0.</param>
     /// <param name="watching">What the screen looked like right before the action (null when not asked for, or when nothing was done).</param>
-    private static (int code, string text, Node? node, int several) ActOn(ToolContext ctx, string verb, List<string> positionals, List<Node> nodes, int? nth, nint hwnd, string title, nint watchWith, out UiWatch? watching)
+    private static (int code, string text, Node? node, int several, int unseen) ActOn(ToolContext ctx, string verb, List<string> positionals, List<Node> nodes, int? nth, nint hwnd, string title, nint watchWith, out UiWatch? watching)
     {
         watching = null;
         var (code, text, node, several) = (0, "", (Node?)null, 0);
         var spec = positionals[1];
-        var all = FindAll(nodes, spec);
+        var all = FindAll(nodes, spec, out var unseen);
 
         // The window that was looked in is part of the answer: without --window it is whatever was in front,
         // which after a command that started something can be the desktop itself.
         var where = title.Length > 0 ? $"window \"{Format.Clip(title, 60)}\"" : $"window 0x{(long)hwnd:X} {UiTools.Describe(hwnd)}";
         if (nodes.Count > 0 && Bstr(nodes[0].Element, 30) is "Progman" or "WorkerW") where += ", which is the desktop itself";
         if (all.Count == 0)
-            return (1, $"ui {verb}: no control '{spec}' in {where}.{NotFoundHint(nodes, spec)} `ui --grep <text>` searches what is there; name another window with --window <title> (see `windows`).", null, 0);
+            return (1, $"ui {verb}: no control '{spec}' in {where}.{NotFoundHint(nodes, spec)} `ui --grep <text>` searches what is there; name another window with --window <title> (see `windows`).", null, 0, 0);
 
         // Text goes into a control that takes text: a label of the same name is not a choice for `set`.
         if (verb == "set" && all.Where(n => n.Type is 50004 or 50003 or 50030 or 50016).ToList() is { Count: > 0 } takeText) all = takeText; // Edit, ComboBox, Document, Spinner
         several = all.Count;
-        if (nth > all.Count) return (1, $"ui {verb}: --nth {nth}, but only {all.Count} control{(all.Count == 1 ? " has" : "s have")} the name '{spec}' in {where}{(verb == "set" ? " (counting edit fields and combo boxes)" : "")}.", null, all.Count);
+        if (nth > all.Count) return (1, $"ui {verb}: --nth {nth}, but only {all.Count} control{(all.Count == 1 ? " has" : "s have")} the name '{spec}' in {where}{(verb == "set" ? " (counting edit fields and combo boxes)" : "")}{(unseen > 0 ? $" and on the screen; {unseen} more {(unseen == 1 ? "is" : "are")} off-screen (scrolled away?) and not counted" : "")}.", null, all.Count, unseen);
         node = all[(nth ?? 1) - 1];
 
         // The text of a combo box lives in the edit field inside it.
@@ -1007,7 +1071,7 @@ internal static unsafe partial class UiaTools
             }
         }
 
-        if (watchWith != 0) watching = Before(watchWith, hwnd);
+        if (watchWith != 0) watching = Before(watchWith, hwnd, verb == "set" ? node.Element : 0); // its new value is in the answer already
 
         // The caller waits only so long, and reading the window (or the look before) may have taken longer: it has
         // then answered that nothing was done, and nothing is. See Gate.
@@ -1016,14 +1080,14 @@ internal static unsafe partial class UiaTools
         {
             watching?.Process?.Dispose();
             watching = null;
-            return (1, $"ui {verb}: the time limit passed before the action; nothing was done.", null, 0);
+            return (1, $"ui {verb}: the time limit passed before the action; nothing was done.", null, 0, 0);
         }
 
         _scrolledInto = null;
         _acted = false;
         (code, text) = Do(ctx, verb, positionals, node, nodes, hwnd, title);
         if (changes && _gate is { } begun) (begun.DoneCode, begun.Done) = (code, text);
-        return (code, text, _scrolledInto ?? node, several);
+        return (code, text, _scrolledInto ?? node, several, unseen);
     }
 
     /// <summary>The nearest container a control lies in that can scroll (a list, a drop-down, a document), or null.</summary>
@@ -1067,6 +1131,9 @@ internal static unsafe partial class UiaTools
     {
         static bool Same(Node a, Node b) => a.Offscreen == b.Offscreen && a.Rect.Left == b.Rect.Left && a.Rect.Top == b.Rect.Top && a.Rect.Right == b.Rect.Right && a.Rect.Bottom == b.Rect.Bottom;
 
+        // What it says of itself now: that the item around it is out of sight (see Walk) is no answer to "did it move?".
+        var start = Describe(node.Element, node.Depth);
+
         // The control's place, read until it stops changing: a list lays itself out again after a scroll.
         Node Settled(int pause = 50)
         {
@@ -1102,7 +1169,7 @@ internal static unsafe partial class UiaTools
             Release(scrollItem);
             if (hr < 0) return (null, $" Scrolling it into view was refused (0x{hr:X8}).");
             var now = Settled();
-            return Same(now, node) ? (null, " Scrolling it into view did not move it.") : (now, null);
+            return Same(now, start) ? (null, " Scrolling it into view did not move it.") : (now, null);
         }
 
         // No item offers it: the list it lies in, scrolled by its own Scroll pattern.
@@ -1140,7 +1207,7 @@ internal static unsafe partial class UiaTools
             var spent = System.Diagnostics.Stopwatch.StartNew();
             foreach (var direction in way != 0 ? [way, -way] : new[] { 1, -1 })
             {
-                var last = node;
+                var last = start;
                 for (var step = 0; step < 200 && spent.Elapsed < TimeSpan.FromSeconds(8); step++)
                 {
                     var before = NumberProperty(box.Element, percent);
@@ -1217,7 +1284,11 @@ internal static unsafe partial class UiaTools
                 node = moved;
                 _scrolledInto = moved;
                 if (!OutOfSight(nodes, moved)) seen = $"; it was scrolled into view first (it was {was})";
-                else triedToScroll = " Scrolling it into view moved it, but not into sight.";
+                else
+                {
+                    node = moved with { Offscreen = true }; // where it is now belongs to something else: no mouse there
+                    triedToScroll = " Scrolling it into view moved it, but not into sight.";
+                }
             }
             else triedToScroll = why ?? "";
         }
@@ -1408,7 +1479,7 @@ internal static unsafe partial class UiaTools
                     if (!logged) ctx.Runtime.Audit.Write($"ui click {label}"); // before the call: a button that opens a dialog may not return for a while
                     logged = true;
                     _acted = true;
-                    if (!ActWithin(p, ActionPatience, out var hr)) // Invoke / Select
+                    if (!ActWithin(p, ActionPatience, Int(node.Element, 20), hwnd, out var hr)) // Invoke / Select; get_CurrentProcessId
                         return (0, $"{what} {label} (its action has not come back after {Number(ActionPatience.TotalSeconds)}s: the program is still in its click handler, as it is for as long as a dialog it opened there stays open)");
                     if (hr >= 0) return (0, $"{what} {label}");
                     refused = $" (its own action answered 0x{hr:X8} first, and may have had an effect)";
@@ -1457,18 +1528,34 @@ internal static unsafe partial class UiaTools
     /// waited for, `ui click` stood still for its whole time limit and then said it had not finished, with the dialog
     /// open on the screen. The call goes on on its own thread and lets go of the pattern when it comes back.
     /// </summary>
+    /// <param name="pid">The program the control is of; the window's own can be another (a Store app's frame).</param>
     /// <returns>False when the action has not come back in time; <paramref name="hr"/> is then not known.</returns>
-    private static bool ActWithin(nint pattern, TimeSpan limit, out int hr)
+    private static bool ActWithin(nint pattern, TimeSpan limit, int pid, nint hwnd, out int hr)
     {
+        Win32.GetWindowThreadProcessId(hwnd, out var windowPid);
+        int[] pids = pid == windowPid ? [pid] : [pid, windowPid];
+        void Outstanding(int change)
+        {
+            lock (ActionsOutstanding)
+            {
+                foreach (var p in pids)
+                {
+                    var count = ActionsOutstanding.GetValueOrDefault(p) + change;
+                    if (count > 0) ActionsOutstanding[p] = count;
+                    else ActionsOutstanding.Remove(p);
+                }
+            }
+        }
+
         var result = 0;
         var thread = new Thread(() =>
         {
             CoInitializeEx(0, 0); // multithreaded apartment, as the caller's: the pattern can be used from here
             result = ((delegate* unmanaged[Stdcall]<nint, int>)(*(void***)pattern)[3])(pattern);
             Release(pattern);
-            Interlocked.Decrement(ref _actionsOutstanding);
+            Outstanding(-1);
         }) { IsBackground = true, Name = "ui action" };
-        Interlocked.Increment(ref _actionsOutstanding);
+        Outstanding(1);
         thread.Start();
         var returned = thread.Join(limit);
         hr = returned ? result : 0;
@@ -1476,10 +1563,19 @@ internal static unsafe partial class UiaTools
     }
 
     /// <summary>
-    /// Actions that have not come back yet. While there is one, UI Automation answers for that program only when the
-    /// action returns: what changed is then told from the windows alone, which Windows itself lists.
+    /// Actions that have not come back yet, by the process id of their program. While there is one, UI Automation answers
+    /// for that program only when the action returns: what changed is then told from the windows alone, which Windows
+    /// itself lists.
     /// </summary>
-    private static int _actionsOutstanding;
+    private static readonly Dictionary<int, int> ActionsOutstanding = [];
+
+    /// <summary>An action in that program has not come back yet.</summary>
+    private static bool InAction(int pid)
+    {
+        lock (ActionsOutstanding) return ActionsOutstanding.ContainsKey(pid);
+    }
+
+    private const string StillInAction = "its controls were not compared: an action in that program has not come back yet (its click handler still runs, as it does for as long as a dialog it opened there stays open)";
 
     /// <summary>The window of a WinForms button behind an element, or 0 when it is not one.</summary>
     private static nint WinFormsButton(nint element)
