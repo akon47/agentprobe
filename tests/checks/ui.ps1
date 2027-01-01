@@ -46,7 +46,7 @@ if ($kind -eq 'main') {
     $lines = New-Object 'Collections.ObjectModel.ObservableCollection[string]'; 1..15 | ForEach-Object { $lines.Add("line $_") }; $many.FindName('list').ItemsSource = $lines
     $many.FindName('edit').Add_Click({ $lines[13] = 'line 14 edited' })
 
-    $paint = Show 'Paint' "<Grid Background='White'><TextBlock x:Name='paper' Width='500' Height='300' Background='White' Foreground='Black' Text='-'/></Grid>" 700 500
+    $paint = Show 'Paint' "<Grid Background='White'><TextBlock x:Name='paper' Width='500' Height='300' Background='White' Foreground='Black' FontSize='40' Text='.'/></Grid>" 700 500
     $busy = Show 'Busy' "<Canvas Background='White'><Rectangle x:Name='box' Fill='Red' Width='60' Height='60'/></Canvas>" 300 200
     $box = $busy.FindName('box'); $script:n = 0
     $b = New-Object Windows.Threading.DispatcherTimer; $b.Interval = [TimeSpan]::FromMilliseconds(60)
@@ -61,18 +61,18 @@ if ($kind -eq 'main') {
 '@ | Set-Content -Encoding UTF8 (Join-Path $u 'windows.ps1')
 function Open-Windows([string]$kind) {
     $p = Start-Minimized 'powershell.exe' @('-NoProfile', '-STA', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', (Join-Path $u 'windows.ps1'), '-tag', $uiTag, '-kind', $kind)
-    [void](Wait-Until { (Test-Path (Join-Path $u "ready-$kind")) -or $p.HasExited } 30)
     $script:extra += $p; $p
 }
+function Wait-Windows([string]$kind) { [void](Wait-Until { Test-Path (Join-Path $u "ready-$kind") } 30) }
 try {
-    $helper = Open-Windows 'main'; $slow = Open-Windows 'slow'
+    $helper = Open-Windows 'main'; $slow = Open-Windows 'slow'; Wait-Windows 'main'; Wait-Windows 'slow'
     $rows = "Rows $uiTag"; $fields = "Fields $uiTag"
     [void](AP -t local ui $rows --diff)   # from here on there is a session, which remembers what was listed
     [void](Wait-Until { (AP -t local ui $rows --items).Out -match 'item 12' } 15)
 
     # ------------------------------------------------------------------ which control is meant
     $seen = (AP -t local ui $rows --items).Out; $first = [regex]::Match($seen, '(?s)item (\d+)"(?:(?!item ).)*?#Rm').Groups[1].Value
-    $r = AP -t local ui click '#Rm' --window $rows; $r2 = AP -t local ui get '#state' --window $rows
+    $r = AP -t local ui click '#Rm' --window $rows --no-watch; $r2 = AP -t local ui get '#state' --window $rows
     Check 'ui click: of several controls with one id the first that is in sight is meant, not one that is scrolled away' ([int]$first -gt 1 -and $r.Code -eq 0 -and $r2.Out -match "removed item $first\b" -and $r.Out -match 'off-screen are not counted') "first $first`n$($r.Out)`n$($r2.Out)"
     $r = AP -t local ui get Remove --nth 18 --window $rows
     Check 'ui --nth: a number past the ones in sight says how many are not' ($r.Code -ne 0 -and $r.Out -match 'more are off-screen') $r.Out
@@ -94,7 +94,7 @@ try {
     Check 'expect --ui --has: matches the whole text of a control' ($r.Code -eq 0 -and $r.Out -match 'ZULU') $r.Out
     $r = AP -t local ui set Edit:1 abc --window $fields
     Check 'ui set: another field without a name that changed with it is reported' ($r.Code -eq 0 -and $r.Out -match '(?m)^\s+~ Edit ="copy of abc|^\s+~ Edit =copy of abc|(?m)^\s+[~+] .*copy of abc') $r.Out
-    [void](AP -t local ui "Many $uiTag"); [void](AP -t local ui click 'Edit last' --window "Many $uiTag"); $r = AP -t local ui "Many $uiTag" --diff
+    [void](AP -t local ui "Many $uiTag"); [void](AP -t local ui click 'Edit last' --window "Many $uiTag" --no-watch); $r = AP -t local ui "Many $uiTag" --diff
     Check 'ui --diff: says that folded items were not compared' ($r.Out -match '\d+ folded list, tree or grid items') $r.Out
     $r = AP -t local ui click Block --window "Slow $uiTag"; $r2 = AP -t local ui set Edit:1 xyz --window $fields
     Check 'ui: an action that has not come back in one program does not keep another one from being compared' ($r2.Out -match 'copy of xyz') "$($r.Out)`n$($r2.Out)"
@@ -105,7 +105,7 @@ try {
     # By handle. Never an empty name, which would be the window in front.
     function Handle-Of([string]$title) { $m = [regex]::Match((AP -t local windows --hwnd $title).Out, '0x[0-9A-Fa-f]+'); if ($m.Success) { $m.Value } else { "NoSuchWindow$uiTag" } }
     $hwnd = Handle-Of $fields
-    [void](AP -t local screenshot --window $hwnd --stats); [void](AP -t local ui click Retitle --window $hwnd); $r = AP -t local screenshot --window $hwnd --diff --stats
+    [void](AP -t local screenshot --window $hwnd --stats); [void](AP -t local ui click Retitle --window $hwnd --no-watch); $r = AP -t local screenshot --window $hwnd --diff --stats
     Check 'screenshot --diff: the same window under a new title is compared' ($r.Code -eq 0 -and $r.Out -match 'differ from the screenshot taken|nothing changed' -and $r.Out -notmatch 'no (earlier|previous)') $r.Out
     # Two agents, as two programs that each run agentprobe: what one of them takes does not stand between two pictures of the other.
     $agent = Join-Path $u 'agent.exe'
@@ -118,7 +118,7 @@ try {
     Check 'screenshot --diff: compares with the picture the same agent took before, not with one of another agent' ($o -match 'differ from the screenshot taken|exactly as in the screenshot taken') $o
 
     $r = AP -t local record start --window "Busy $uiTag" --interval 100ms --for 20s; $r2 = AP -t local record start --window "Busy $uiTag" --interval 100ms --for 20s
-    Start-Sleep -Milliseconds 2500; $r3 = AP -t local record; [void](AP -t local record stop)
+    Start-Sleep -Milliseconds 1500; $r3 = AP -t local record; [void](AP -t local record stop)
     Check 'record: a change that has not ended yet is in the timeline' ($r3.Out -match 'still going on') "$($r.Out)`n$($r3.Out)"
     Check 'record start: says that it ended a recording that was running' ($r2.Code -eq 0 -and $r2.Out -match 'it was ended') $r2.Out
     $r = AP -t local record start --region '-90000,-90000,200,100'; $r2 = AP -t local record start --window "Busy $uiTag" --interval '25d'; [void](AP -t local record stop)
@@ -140,7 +140,7 @@ try {
 
     # ------------------------------------------------------------------ with the real mouse, on windows that can be seen
     if (-not $SkipInput) {
-        $screen = Open-Windows 'screen'; $seenTitle = "Seen $uiTag"
+        $screen = Open-Windows 'screen'; Wait-Windows 'screen'; $seenTitle = "Seen $uiTag"
         $on = AP -t local learn on $screen.Id; $picked = @()
         foreach ($nth in 1, 2) {
             $at = (AP -t local ui get '#Rm' --nth $nth --window $seenTitle).Out
@@ -149,7 +149,7 @@ try {
         }
         $learned = AP -t local learn off
         $steps = @($learned.Out -split "`r?`n" | Where-Object { $_ -match '^ui click "#Rm"' })
-        $again = @($steps | ForEach-Object { [void](AP -t local ui click '#Rm' --window $seenTitle --nth $(if ($_ -match '--nth (\d+)') { $Matches[1] } else { 1 })); [regex]::Match((AP -t local ui get '#state' --window $seenTitle).Out, 'removed item \d+').Value })
+        $again = @($steps | ForEach-Object { [void](AP -t local ui click '#Rm' --window $seenTitle --no-watch --nth $(if ($_ -match '--nth (\d+)') { $Matches[1] } else { 1 })); [regex]::Match((AP -t local ui get '#state' --window $seenTitle).Out, 'removed item \d+').Value })
         Check 'learn: in a scrolled list the steps press the same rows again, and a # line says that scrolling is not noted' ($on.Code -eq 0 -and $steps.Count -eq 2 -and $picked[0] -ne $picked[1] -and ($again -join ',') -eq ($picked -join ',') -and $learned.Out -match '(?m)^# .*scrolled to \d+%') "$($picked -join ',') / $($again -join ',')`n$($learned.Out)"
         $r = AP -t local screenshot --region '590,450,300,300' --stats
         Check 'screenshot: a no-capture window that lies wholly behind another is not said to be missing in it' ($r.Code -eq 0 -and $r.Out -notmatch 'NOT in this image') $r.Out
