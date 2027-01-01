@@ -8,6 +8,9 @@ namespace AgentProbe.Controller;
 /// <summary>What the daemon forwards to a waiting CLI for one request.</summary>
 internal readonly record struct Reply(Msg? Message, byte[]? Data, bool Eof);
 
+/// <summary>A command was given up here because nobody read its output; the connection is fine.</summary>
+internal sealed class ReaderTooSlowException : Exception;
+
 /// <summary>A connected target PC as the daemon sees it: identity, facts from its hello, and in-flight requests.</summary>
 internal sealed class TargetConnection(SecureChannel channel, IPAddress address, Dictionary<string, string> info)
 {
@@ -47,6 +50,12 @@ internal sealed class TargetConnection(SecureChannel channel, IPAddress address,
 
     /// <summary>That session has been told to end: nothing new is sent to it, and the next command waits for the next session.</summary>
     public bool Ending { get; set; }
+
+    /// <summary>The request that tells the session there to end (`end`); 0 while there is none.</summary>
+    public int EndId { get; set; }
+
+    /// <summary>The session has ended because it was told to: it does not come back, and nor do the results it holds.</summary>
+    public bool Ended { get; private set; }
 
     /// <summary><see cref="KeyNote"/> has been added to an answer.</summary>
     public bool KeyNoteSaid { get; set; }
@@ -149,10 +158,11 @@ internal sealed class TargetConnection(SecureChannel channel, IPAddress address,
                 }
 
                 var id = frame.Message?.Id ?? frame.DataId;
+                if (id != 0 && id == EndId && frame.Message is { Type: "exit", Code: 0 }) Ended = true; // set here, before the commands still waiting hear that the link is gone
                 if (!_pending.TryGetValue(id, out var ch)) continue;
                 if (ch.Reader.Count > MaxQueuedReplies)
                 {
-                    ch.Writer.TryComplete(new IOException("the client stopped reading this command's output"));
+                    ch.Writer.TryComplete(new ReaderTooSlowException());
                     continue;
                 }
 
