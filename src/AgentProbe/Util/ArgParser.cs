@@ -10,20 +10,7 @@ internal sealed class ArgParser
     private readonly HashSet<string> _flags = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, List<string>> _all = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _valueless = new(StringComparer.OrdinalIgnoreCase); // came last, with nothing after them
-
-    /// <summary>
-    /// Options that may come without a value (<c>crashes --why</c>, <c>logs --tail</c>), and ones whose tool says
-    /// itself what is missing (<c>limit --cores</c>). Every other option that is read as a value and came last
-    /// without one is refused: <c>events --since</c> would otherwise answer for the default time as if it had been
-    /// asked for. A new option whose value may be left out is added here (or declared as a flag where it is parsed).
-    /// </summary>
-    private static readonly HashSet<string> ValueOptional = new(StringComparer.OrdinalIgnoreCase)
-    {
-        "analyze", "around", "around-file", "at", "auto", "below", "between", "body", "class", "control", "cores", "cpus", "diff",
-        "display", "exe", "file", "for", "grep", "has", "head", "http", "hwnd", "hz", "idle", "in", "json", "last", "lnk", "memory",
-        "name", "no-ui", "nth", "object", "pid", "port", "priority", "region", "replace", "replace-wait", "resolution", "save",
-        "says", "scale", "show", "status", "strings", "tail", "thumb", "tid", "type", "ui", "upload", "why", "window",
-    };
+    private readonly Dictionary<string, string> _swallowed = new(StringComparer.OrdinalIgnoreCase); // followed by what looks like the next option
 
     public List<string> Positionals { get; } = [];
 
@@ -59,7 +46,11 @@ internal sealed class ArgParser
 
                 if (value == null)
                 {
-                    if (i + 1 < args.Count) value = args[++i];
+                    if (i + 1 < args.Count)
+                    {
+                        value = args[++i];
+                        if (name != "script" && value.TrimStart('-') is { Length: > 0 } word && value[0] == '-' && char.IsAsciiLetter(word[0])) p._swallowed[name] = value;
+                    }
                     else
                     {
                         p._flags.Add(name);
@@ -93,23 +84,48 @@ internal sealed class ArgParser
         return [.. args[..(i + 1)], string.Join(',', values), .. args[(i + 1 + count)..]];
     }
 
+    /// <summary>Does the parser read this word as an option (and not as a value, a number or the lone -- that ends them)?</summary>
+    public static bool IsOption(string word) => word.Length > 1 && word[0] == '-' && word != "--" && !IsNumber(word);
+
     private static bool IsNumber(string s) => double.TryParse(s, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out _);
 
     public bool Has(string name) => _flags.Contains(name) || _options.ContainsKey(name);
 
     public bool Flag(string name) => _flags.Contains(name) || (_options.TryGetValue(name, out var v) && v is "true" or "1" or "yes");
 
+    /// <summary>
+    /// An option's value, or null when it is not given. Refused are the ways it could be given and not be looked at: without
+    /// a value (<c>events --since</c> would answer for the default time), with the next option in the value's place
+    /// (<c>--grep --tail 2</c> would search for "--tail" and find nothing), and twice (only one would count). An option
+    /// that may come without a value is asked for with <see cref="Bare"/> first.
+    /// </summary>
     public string? Get(string name, string? alt = null)
     {
-        if (_valueless.Contains(name) && !ValueOptional.Contains(name)) throw new UsageException($"--{name} needs a value after it. Nothing was done.");
+        NeedValue(name);
+        if (alt != null) NeedValue(alt);
+        if (_all.TryGetValue(name, out var values) && values.Count > 1)
+            throw new UsageException($"--{name} is there {values.Count} times, and only one is looked at. Nothing was done.");
         if (_options.TryGetValue(name, out var v)) return v;
         if (alt != null && _options.TryGetValue(alt, out v)) return v;
         return null;
     }
 
+    /// <summary>Was the option given as the last word, without a value?</summary>
+    public bool Bare(string name) => _valueless.Contains(name);
+
+    private void NeedValue(string name)
+    {
+        if (_valueless.Contains(name)) throw new UsageException($"--{name} needs a value after it. Nothing was done.");
+        if (_swallowed.TryGetValue(name, out var next))
+            throw new UsageException($"--{name} needs a value after it; {next} is an option (--{name}={next} if it is meant as text). Nothing was done.");
+    }
+
     /// <summary>Every value of an option that may be given more than once (<c>--env A=1 --env B=2</c>), in order.</summary>
-    public IReadOnlyList<string> GetAll(string name) =>
-        _valueless.Contains(name) ? throw new UsageException($"--{name} needs a value after it. Nothing was done.") : _all.TryGetValue(name, out var v) ? v : [];
+    public IReadOnlyList<string> GetAll(string name)
+    {
+        NeedValue(name);
+        return _all.TryGetValue(name, out var v) ? v : [];
+    }
 
     /// <summary>A decimal number option; a value that is not one (0,5 for 0.5) is refused rather than replaced by the default.</summary>
     public double GetDouble(string name, double fallback)
@@ -152,20 +168,25 @@ internal sealed class ArgParser
         if (parts.Count > 1 && string.Concat(parts.Select(m => m.Value)) == v)
         {
             var total = TimeSpan.Zero;
-            foreach (System.Text.RegularExpressions.Match m in parts) total += ParseDuration(m.Value)!.Value;
+            foreach (System.Text.RegularExpressions.Match m in parts)
+            {
+                if (ParseDuration(m.Value) is not { } part || part > TimeSpan.MaxValue - total) return null; // more than a TimeSpan holds
+                total += part;
+            }
+
             return total;
         }
 
-        if (v.EndsWith("ms", StringComparison.Ordinal))
-            return double.TryParse(v[..^2], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var ms) ? TimeSpan.FromMilliseconds(ms) : null;
+        var ms = v.EndsWith("ms", StringComparison.Ordinal);
         var unit = v[^1];
         if (char.IsLetter(unit) && unit is not ('s' or 'm' or 'h' or 'd')) return null; // 2w is not 2 seconds
-        var num = char.IsLetter(unit) ? v[..^1] : v;
+        var num = ms ? v[..^2] : char.IsLetter(unit) ? v[..^1] : v;
         if (!double.TryParse(num, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var n) || n < 0 || !double.IsFinite(n)) return null;
         try
         {
             return unit switch
             {
+                _ when ms => TimeSpan.FromMilliseconds(n),
                 'm' => TimeSpan.FromMinutes(n),
                 'h' => TimeSpan.FromHours(n),
                 'd' => TimeSpan.FromDays(n),

@@ -56,12 +56,14 @@ internal static partial class LocalSession
     private static bool KeepsState(Tool tool, string[] args) =>
         tool.Name is "watch" or "dbg" or "trace" or "start" or "jobs" or "logs" or "history" or "result" or "crashdumps" or "wpr" or "freeze" or "limit" or "hold" or "follow" or "record" or "report" or "hangs" or "blackbox" or "changes" or "fill" or "learn" or "keep" or "end"
         || (tool.Name == "read" && args.Contains("--new"))
-        || (tool.Name is "envsnap" or "heap" && (args.Contains("--save") || args.Contains("--diff")))
+        || (tool.Name is "envsnap" or "heap" && (Given(args, "--save") || Given(args, "--diff")))
         || (tool.Name is "ui" or "screenshot" && args.Contains("--diff"))
         || (tool.Name != "http" && tool.IsLoudForm(args)) // what it changes is put back at the end; a request to a server leaves nothing here
         || (tool.Name == "firewall" && (args.Contains("--auto") || args.Any(x => x.ToLowerInvariant() is "allow" or "block" or "unblock")))
         || (tool.Name == "clip" && tool.Verb(args) is "set" or "clear")
         || (tool.Name == "kill" && args.Length > 0 && !args[0].StartsWith('-'));
+
+    private static bool Given(string[] args, string option) => args.Any(x => x.Equals(option, StringComparison.OrdinalIgnoreCase) || x.StartsWith(option + "=", StringComparison.OrdinalIgnoreCase));
 
     /// <summary>Commands about a session there is: without one they have nothing to say, and starting one would not change that.</summary>
     public static bool NeedsOneRunning(string? tool) => tool is "jobs" or "logs" or "history" or "result" or "report" or "end";

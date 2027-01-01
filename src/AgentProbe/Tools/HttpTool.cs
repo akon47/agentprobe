@@ -39,7 +39,17 @@ internal static class HttpTools
     ];
 
     /// <summary>GET and HEAD look; everything else may change what the service holds, and --save writes a file.</summary>
-    public static bool Acts(ArgParser a) => a.Has("save") || Method(a) is not ("GET" or "HEAD");
+    public static bool Acts(ArgParser a)
+    {
+        try
+        {
+            return a.Has("save") || Method(a) is not ("GET" or "HEAD");
+        }
+        catch (UsageException)
+        {
+            return true; // --method without its value, or twice: the tool refuses it itself
+        }
+    }
 
     private static string Method(ArgParser a) => (a.Get("method") ?? (a.Has("json") || a.Has("body") || a.Has("file") ? "POST" : "GET")).ToUpperInvariant();
 
@@ -183,7 +193,7 @@ internal static class HttpTools
                 else
                 {
                     var cut = decoded.Length > max;
-                    ctx.Out.WriteLine((cut ? decoded[..max] : decoded).TrimEnd('\r', '\n'));
+                    ctx.Out.WriteLine(Format.Head(decoded, max).TrimEnd('\r', '\n'));
                     if (cut) ctx.Out.WriteLine($"[the first {max} of {decoded.Length} characters; --max N or --save PATH for the rest]");
                 }
             }
