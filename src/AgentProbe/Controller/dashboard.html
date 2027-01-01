@@ -75,6 +75,7 @@ input[type=checkbox]:checked::after{content:"";width:8px;height:4px;border:solid
 .busy .dot,.dot.busy{background:var(--busy);box-shadow:0 0 0 3px color-mix(in srgb,var(--busy) 22%,transparent)}
 .offline .dot,.dot.offline{background:var(--off)}
 .tag{display:inline-flex;align-items:center;height:18px;padding:0 6px;border-radius:5px;font-size:11px;font-weight:500;color:var(--muted);background:var(--subtle);border:1px solid var(--border);white-space:nowrap}
+.tag:empty{display:none}
 .tag.admin{color:#b45309;background:color-mix(in srgb,var(--busy) 12%,var(--surface));border-color:color-mix(in srgb,var(--busy) 35%,var(--border))}
 :root[data-theme=dark] .tag.admin{color:var(--busy)}
 kbd{font:500 11px var(--ui);color:var(--muted);border:1px solid var(--border);border-radius:4px;padding:0 5px;background:var(--subtle)}
