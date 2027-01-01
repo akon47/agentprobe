@@ -657,7 +657,7 @@ internal static partial class Steps
     }
 
     /// <summary>The notes the target adds to any command's answer on stdout (see TargetSession: CrashNotes, SessionNotes, SystemPrompts).</summary>
-    [System.Text.RegularExpressions.GeneratedRegex(@"^\[(blackbox kept |device ""|Windows logged this on the target|\S.* gained \d+ lines? since the last command|.* is NOT RESPONDING\.|a system dialog is waiting|disabled right now|the target shows its secure desktop)")]
+    [System.Text.RegularExpressions.GeneratedRegex(@"^\[(blackbox kept |device ""|Windows logged (this|(at least )?\d+ crashes and hangs) on the target|.*, which is followed, cannot be read now |the session workspace .* had been deleted|\S.* gained \d+ lines? since the last command|.* NOT RESPONDING(\.|: `windows`)|a system dialog is waiting|disabled right now|the target shows its secure desktop)")]
     private static partial System.Text.RegularExpressions.Regex NoteStart();
 
     internal static bool IsNote(string line) => line.StartsWith('[') && line.EndsWith(']') && NoteStart().IsMatch(line);

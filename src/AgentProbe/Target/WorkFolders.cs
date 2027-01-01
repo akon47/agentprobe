@@ -9,7 +9,7 @@ namespace AgentProbe.Target;
 /// (or whose PC lost power) could not. Each workspace has a marker file beside it that its session holds open, so
 /// that a later start can tell a folder nobody uses from one in use, and remove only the first kind.
 /// </summary>
-internal static class WorkFolders
+internal static partial class WorkFolders
 {
     private static string Root => Path.Combine(Path.GetTempPath(), AppInfo.Name);
 
@@ -25,6 +25,9 @@ internal static class WorkFolders
         Directory.CreateDirectory(dir);
         return dir;
     }
+
+    /// <summary>A folder made here (a one-off `-t local` command works in the folder it was typed in).</summary>
+    public static bool IsOurs(string dir) => Path.GetFileName(dir.TrimEnd('\\')).StartsWith("work-", StringComparison.Ordinal) && string.Equals(Path.GetDirectoryName(dir.TrimEnd('\\')), Root, StringComparison.OrdinalIgnoreCase);
 
     private static string MarkerOf(string dir) => dir.TrimEnd('\\') + ".inuse";
 
@@ -156,6 +159,37 @@ internal static class WorkFolders
             return null;
         }
     }
+
+    /// <summary>
+    /// Files on their way from or to a PC lie in %TEMP% until they have arrived; the ones of a process that was killed
+    /// meanwhile stay there, and can be large. None takes days, so what is that old is nobody's.
+    /// </summary>
+    public static void RemoveOldTransfers()
+    {
+        try
+        {
+            foreach (var file in new DirectoryInfo(Path.GetTempPath()).EnumerateFiles(AppInfo.Name + "-*"))
+            {
+                // Exactly the names agentprobe gives: <name>-<what>-<32 hex digits>.<type>, and a dump without the <what>.
+                if (!Transfer().IsMatch(file.Name) || DateTime.UtcNow - file.LastWriteTimeUtc < (file.Extension == ".dmp" ? UnusedWithFiles : Unused)) continue;
+                try
+                {
+                    file.Delete();
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    // in use after all
+                }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // another time
+        }
+    }
+
+    [System.Text.RegularExpressions.GeneratedRegex(@"^agentprobe-((up|pull|push|record|mcp|thumb|shot|ocr)-)?[0-9a-f]{32}\.(tmp|zip|dmp|png)$")]
+    private static partial System.Text.RegularExpressions.Regex Transfer();
 
     /// <summary>What another agentprobe may be deleting at this moment is tried too: both then delete the same.</summary>
     private static void DeleteLeft(string gone)

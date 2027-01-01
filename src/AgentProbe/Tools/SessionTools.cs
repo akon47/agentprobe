@@ -20,8 +20,8 @@ internal static class SessionTools
               in English output, fewer in Korean (an estimate either way). It is where an agent's context goes:
               --by-size puts the biggest first. Output that is cut on the developer PC (long output is, to its
               head and tail) cost less than OUT says; pictures (screenshot) are not text and are not counted.
-              After a reboot, or an update of agentprobe on that PC, the earlier commands are still listed
-              ("before reboot" / "cut off by reboot", "before the update"); their output is not kept.
+              After a reboot, an update of agentprobe on that PC or `elevate`, the earlier commands are still listed
+              ("before reboot" / "cut off by reboot", "before the update", "before elevate"); their output is not kept.
               "running" = still going; "orphaned" = it finished (or is still running) after the connection dropped,
               so its result was never delivered. Fetch that result with `result <#>`.
               Use this first after a reconnect to see how far the previous work got.
@@ -39,6 +39,7 @@ internal static class SessionTools
             """
             result <run#> [--tail N] [--grep REGEX] [--wait 5m]
               --wait waits for a run that is still going (one cut off by a disconnect) to end, that long at most.
+              The exit code is that run's; 124 when it is still going after --wait, 1 when a restart cut it off.
             """, ResultAsync) { Quiet = true },
         new("reboot", "Session", "Reboot the target and come back automatically",
             """
@@ -69,6 +70,7 @@ internal static class SessionTools
         new("end", "Session", "End the session: stop jobs, delete the workspace, close agentprobe on the target",
             """
             end [--remove-exe]
+              Commands that still run are stopped too, and counted in the answer.
               --remove-exe also deletes agentprobe.exe from the target. The activity log stays: it belongs to that PC's owner.
             """, EndAsync) { Flags = ["remove-exe"] },
     ];
@@ -91,9 +93,10 @@ internal static class SessionTools
         {
             var result = r.ExitCode is { } code
                 ? (r.Orphaned ? $"orphaned exit {code}" : $"exit {code}")
-                : r.BeforeReboot ? (r.Restart == "update" ? (r.Tool.StartsWith("selfupdate", StringComparison.Ordinal) ? "updated" : "no longer followed after the update")
+                : r.BeforeReboot ? (r.Restart == "elevate" ? (r.Tool.StartsWith("elevate", StringComparison.Ordinal) ? "elevated" : "no longer followed after elevate")
+                    : r.Restart == "update" ? (r.Tool.StartsWith("selfupdate", StringComparison.Ordinal) ? "updated" : "no longer followed after the update")
                     : r.Tool.StartsWith("reboot", StringComparison.Ordinal) ? "rebooted" : "cut off by reboot") : "running";
-            if (r.BeforeReboot && r.ExitCode != null) result += r.Restart == "update" ? " (before the update)" : " (before reboot)";
+            if (r.BeforeReboot && r.ExitCode != null) result += r.Restart switch { "update" => " (before the update)", "elevate" => " (before elevate)", _ => " (before reboot)" };
             t.Add(r.No, r.StartUtc.ToLocalTime().ToString("HH:mm:ss"), Format.Duration((r.EndUtc ?? DateTime.UtcNow) - r.StartUtc), r.BeforeReboot ? "-" : Size(r.OutputChars), result, Format.Clip(r.CommandLine, 110));
         }
 
@@ -129,12 +132,21 @@ internal static class SessionTools
             if (r.BeforeReboot)
             {
                 // Carried over a restart as text only: the words are not known apart any more.
-                lines.Add($"# before the {(r.Restart == "update" ? "update" : "reboot")}, as it was typed (check its quoting): {r.CommandLine}");
+                lines.Add($"# before {(r.Restart switch { "update" => "the update", "elevate" => "elevate", _ => "the reboot" })}, as it was typed (check its quoting): {r.CommandLine}");
                 continue;
             }
 
             var tool = ToolRegistry.Find(r.Tool);
-            var acts = tool != null && (ToolPolicy.Acts(tool, r.Args) || r.Tool is "wait" or "expect" or "push");
+            bool acts;
+            try
+            {
+                acts = tool != null && (ToolPolicy.Acts(tool, r.Args) || r.Tool is "wait" or "expect" or "push");
+            }
+            catch (UsageException)
+            {
+                acts = true; // its arguments were refused then too: a failed command, counted as one below
+            }
+
             if (!acts && !a.Flag("all"))
             {
                 looks++;
@@ -218,7 +230,7 @@ internal static class SessionTools
             var cut = endOnly ? "2" : output.Length > keep ? "1" : "0";
             if (endOnly && output.Length > keep) output = Format.Tail(output, keep);
             else if (output.Length > keep) output = Format.Head(output, keep / 3) + "\n…\n" + Format.Tail(output, keep * 2 / 3);
-            var state = r.BeforeReboot ? (r.Restart == "update" ? "before-update" : "before-reboot") : r.Orphaned ? "orphaned" : "";
+            var state = r.BeforeReboot ? (r.Restart switch { "update" => "before-update", "elevate" => "before-elevate", _ => "before-reboot" }) : r.Orphaned ? "orphaned" : "";
             ctx.Out.WriteLine(string.Join('\t', "#run", r.No, r.StartUtc.Ticks, r.EndUtc?.Ticks.ToString() ?? "", r.ExitCode?.ToString() ?? "", state, B64(r.CommandLine), B64(output), r.OutputChars, cut));
         }
 
@@ -236,8 +248,10 @@ internal static class SessionTools
         {
             ctx.Out.WriteLine(run.Restart == "update"
                 ? $"[run #{run.No} ran before agentprobe was updated on that PC: {(run.ExitCode is { } u ? $"exit {u}" : "it was still running then, and is not followed any more")}. Its output was not kept across the update.]"
+                : run.Restart == "elevate"
+                ? $"[run #{run.No} ran before agentprobe was started again with administrator rights: {(run.ExitCode is { } e ? $"exit {e}" : run.Tool.StartsWith("elevate", StringComparison.Ordinal) ? "it is what did that" : "it was still running then, and is not followed any more")}. Its output was not kept.]"
                 : $"[run #{run.No} ran before the reboot: {(run.ExitCode is { } c ? $"exit {c}" : "it was cut off by the reboot")}. Its output was not kept across the reboot.]");
-            return run.ExitCode ?? 0;
+            return run.ExitCode ?? 1; // not 0: nobody knows that it succeeded
         }
 
         if (a.GetDuration("wait") is { } wait)
@@ -251,7 +265,7 @@ internal static class SessionTools
         if (text.Length > 0 && !text.EndsWith('\n')) ctx.Out.WriteLine();
         var state = run.ExitCode is { } code ? $"exit {code} after {Format.Duration(run.EndUtc!.Value - run.StartUtc)}" : $"still running ({Format.Duration(DateTime.UtcNow - run.StartUtc)})";
         ctx.Out.WriteLine($"[run #{run.No}: {state}{(run.OutputChars > 256 * 1024 ? "; only the end of its output is kept, at least the last 192K" : "")}]");
-        return run.ExitCode ?? 0;
+        return run.ExitCode ?? (a.Has("wait") ? 124 : 0);
     }
 
 
@@ -397,7 +411,8 @@ internal static class SessionTools
         // closes, for what a command that came in between has left.)
         var workDir = ctx.Runtime.HasWorkDir ? ctx.Runtime.WorkDir : null;
         var done = ctx.Runtime.Cleanup();
-        ctx.Out.WriteLine("session ended: " + (done.JobsLeft.Count == 0 ? "jobs stopped" : $"jobs stopped, except {string.Join(", ", done.JobsLeft)}, which could NOT be stopped") +
+        ctx.Out.WriteLine("session ended: " + (done.Commands > 0 ? $"{done.Commands} running command{(done.Commands == 1 ? "" : "s")} stopped, " : "") +
+                          (done.CommandsLeft.Count > 0 ? $"{string.Join(", ", done.CommandsLeft)} did NOT stop, " : "") + (done.JobsLeft.Count == 0 ? "jobs stopped" : $"jobs stopped, except {string.Join(", ", done.JobsLeft)}, which could NOT be stopped") +
                           (!done.HadWorkDir ? ""
                               : done.WorkDirLeft == null ? ", workspace removed"
                               : $", workspace NOT removed ({done.WorkDirLeft}): {workDir} is tried once more as agentprobe closes there, and if it stays, an agentprobe started on that PC later removes it once it was unused for days") +

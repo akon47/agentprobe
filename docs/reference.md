@@ -158,6 +158,7 @@ If agentprobe itself is killed, `freeze` and `limit` have no chance to be put ba
 
 - **`push`** / **`pull`**: send and fetch files and folders
   - pushing a folder again sends only the files whose content differs
+  - a new file gets the permissions of its folder, and one that is replaced keeps its own
   - a fetched file never overwrites one that is there: it becomes `name (2).ext`. Another name or place can be given
   - links inside a folder are named, not followed; `pull` then ends with 1
 - **`changes`**: which files an install, a start or a click created, changed, renamed or deleted
@@ -165,7 +166,7 @@ If agentprobe itself is killed, `freeze` and `limit` have no chance to be put ba
 - **`read`**: tail, grep, line ranges, a time span of a log, only-new; repeated log lines folded
 - **`stat`**: version, x86/x64, .NET or native, SHA-256, blocked-download flag, what a shortcut starts; `--strings` finds the text inside a binary, a .NET build's string literals included: can this build write that log line?
 - **`locks`**: who holds a file open; `--object` who has a named mutex or event open: "it says it is already running"
-- **`follow`**: a log's new matching lines come with the answers of the commands that follow
+- **`follow`**: a log's new matching lines come with the answers of the commands that follow; a log that is rotated is read to its end first
 - **`keep`**: remembers an app's settings, files, folders and registry keys, and puts them back at the end of the session
 
 ### First look
@@ -261,9 +262,9 @@ If agentprobe itself is killed, `freeze` and `limit` have no chance to be put ba
 - **`elevate`**: asks the person at the tested PC to let the session go on with administrator rights
 - **`bundle`**: specs, crashes, errors, logs, dumps, stacks and screens in one zip
 - **`report`**: the session as one HTML page for a person: what was run, what passed and failed
-- **`result`**: the rest of the output and the exit code of a command whose connection dropped
+- **`result`**: the rest of the output and the exit code of a command whose connection dropped; 124 when it still runs after `--wait`
 - **`reboot --wait`**: restart it and wait until it is back
-- **`end`**: ends the session on that PC and puts back what it changed (`stop` ends the background process on this PC)
+- **`end`**: ends the session on that PC, stops the commands and jobs that still run there, and puts back what it changed (`stop` ends the background process on this PC)
 
 ### A leak hunt, start to finish
 

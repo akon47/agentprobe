@@ -110,7 +110,7 @@ internal static class BundleTools
 
             // ---- files: logs, and dumps
             var files = new List<(string path, string to, string why)>();
-            foreach (var f in ctx.Runtime.Followed.SelectMany(f => f.Cursors.Keys).ToList()) files.Add((f, "logs", "followed"));
+            foreach (var f in ctx.Runtime.Followed.SelectMany(f => f.ReadFrom()).Distinct(StringComparer.OrdinalIgnoreCase).ToList()) files.Add((f, "logs", "followed"));
             var left = new List<string>();
             foreach (var l in logs)
             {

@@ -21,17 +21,17 @@ try {
     $long = "$f\long.txt"; Put $long (('x' * 2500000) + "`nline two`nERROR on line 3`n")
     $r = AP -t local read $long --grep ERROR; $r2 = AP -t local read $long --lines 3; $r3 = AP -t local read $long --lines 9
     Check 'read: a line of more than 1 MB is one line (the numbers after it are right)' ($r.Out.Trim() -eq '3: ERROR on line 3' -and $r2.Out.Trim() -eq '3: ERROR on line 3' -and $r3.Out -match 'the file has 3 lines') "$($r.Out)`n$($r2.Out.Substring(0, [Math]::Min(80, $r2.Out.Length)))`n$($r3.Out)"
-    $missed = @(1048574, 1052670 | Where-Object { Put "$f\edge.txt" (('x' * $_) + 'ERROR' + ('y' * 9000) + "`n"); (AP -t local read "$f\edge.txt" --grep ERROR).Out -notmatch 'ERROR' })
+    $missed = @(1048574, 1052670 | Where-Object { Put "$f\edge.txt" (('x' * $_) + 'ERROR' + ('y' * 9000) + "`n"); (AP -t local read "$f\edge.txt" --grep ERROR --full).Out -notmatch 'ERROR' })
     Check 'read --grep finds what lies where a long line is cut into pieces' ($missed.Count -eq 0) "not at $missed"
     $ga = [string][char]0xAC00; $err = [string][char]0xC624 + [char]0xB958
     $missed = @(0, 1, 2 | Where-Object { Put "$f\korean.txt" (('a' * $_) + "$err ERROR42" + ($ga * 500000) + "`n"); $o = (AP -t local read "$f\korean.txt" --grep $err).Out; -not $o.Contains("$err ERROR42") })
     Check 'read --grep: a long line of Korean text is not cut in the middle of a character' ($missed.Count -eq 0) "shifted by $missed"
     Put "$f\one.json" ('{' + ('x' * 3000000) + '}'); Put "$f\wide.log" ((1..200 | ForEach-Object { "L$_ " + ('w' * 20000) }) -join "`n")
-    $r = AP -t local read "$f\one.json"; $r2 = AP -t local read "$f\wide.log"
+    $r = AP -t local read "$f\one.json"; $r2 = AP -t local read "$f\wide.log" --full
     $shown = @($r2.Out -split "`n" | Where-Object { $_ -match '^L\d+ ' }).Count
     Check 'read of a big file says how many lines it shows, not 200 whatever it is' ($r.Out -notmatch 'showing its last 200' -and $r.Out -match 'not shown' -and $shown -gt 0 -and $shown -lt 200 -and $r2.Out -match "showing its last $shown lines") "$($r.Out)`n$shown / $($r2.Out.Substring([Math]::Max(0, $r2.Out.Length - 160)))"
     Put "$f\tail.log" ((1..60 | ForEach-Object { "L$_ " + ('w' * 200000) }) -join "`n")
-    $r = AP -t local read "$f\tail.log" --tail 50
+    $r = AP -t local read "$f\tail.log" --tail 50 --full
     Check 'read --tail 50 gives 50 lines, however long they are' (@($r.Out -split "`n" | Where-Object { $_ -match '^L\d+ ' }).Count -eq 50) "$(@($r.Out -split "`n").Count) lines"
     Put "$f\access.log" "127.0.0.1 - - [31/Dec/2026:12:01:01 +0900] a`n127.0.0.1 - - [31/Dec/2026:12:02:02 +0900] b`n127.0.0.1 - - [31/Dec/2026:12:03:03 +0900] c`n"
     Put "$f\colon.log" "started 2026-12-31 11:59:00`n12:01:01:456 a`n12:02:02:456 b`n12:03:03:456 c`n"

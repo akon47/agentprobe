@@ -60,8 +60,14 @@ internal static partial class KeepTools
         /// <summary>The copy on disk (a folder, or a .reg file), if there is one.</summary>
         public string? Copy { get; init; }
 
+        public bool HasCopy => Copy != null && (File.Exists(Copy) || Directory.Exists(Copy));
+
+        /// <summary>It had a copy when it was remembered. Gone since (something cleaned up %TEMP%), it cannot be put back.</summary>
+        public bool HadCopy { get; set; }
+
         /// <summary>Tried for some seconds: a program that was just ended lets go of its files a moment later.</summary>
-        public List<string> Restore()
+        /// <param name="until">Not longer than until then, and once in any case.</param>
+        public List<string> Restore(DateTime? until = null)
         {
             for (var i = 0; ; i++)
             {
@@ -77,7 +83,7 @@ internal static partial class KeepTools
                     left = [ex.Message]; // also for one nobody thought of: the other settings, and the copy, still have their turn
                 }
 
-                if (left.Count == 0 || !again || i == 10) return left;
+                if (left.Count == 0 || !again || i == 10 || DateTime.UtcNow > until) return left;
                 Thread.Sleep(300);
             }
         }
@@ -85,12 +91,12 @@ internal static partial class KeepTools
         /// <summary>The end of a session that could not put it back: the copy must not go with the workspace. Says where it is.</summary>
         public string Rescue()
         {
-            if (Copy == null || !(File.Exists(Copy) || Directory.Exists(Copy))) return "";
+            if (!HasCopy) return "";
             try
             {
                 var to = Path.Combine(Path.GetTempPath(), AppInfo.Name, $"kept-{DateTime.Now:yyyyMMdd-HHmmss}-{Path.GetFileName(Copy)}");
                 Directory.CreateDirectory(Path.GetDirectoryName(to)!);
-                Directory.Move(Copy, to);
+                Directory.Move(Copy!, to);
                 return $"The copy of how it was is in {to}";
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -136,11 +142,17 @@ internal static partial class KeepTools
             item.Undo = () =>
             {
                 lock (Items) Items.Remove(item);
-                var left = item.Restore();
+                var left = item.Restore(ctx.Runtime.EndsUtc?.AddSeconds(-1.5));
                 if (left.Count > 0) throw new IOException($"{Some(left)}. {item.Rescue()}");
             };
+            item.HadCopy = item.HasCopy;
             lock (Items) Items.Add(item);
-            ctx.Runtime.AddUndo("settings " + item.Name, item.Undo, afterJobs: true);
+            ctx.Runtime.AddUndo("settings " + item.Name, item.Undo, afterJobs: true, atOnce: () =>
+            {
+                if (item.Restore(until: DateTime.MinValue).Count > 0) return false;
+                lock (Items) Items.Remove(item);
+                return true;
+            });
             ctx.Out.WriteLine($"{item.Name}: {item.What}, remembered");
         }
 
@@ -173,7 +185,8 @@ internal static partial class KeepTools
         for (var i = 0; i < items.Count; i++)
         {
             var d = items[i].Differences();
-            ctx.Out.WriteLine($"{i + 1}  {items[i].Name}  ({items[i].What}, {Format.Time(items[i].SinceUtc)}): {(d.Count == 0 ? "as it was" : Some(d))}");
+            ctx.Out.WriteLine($"{i + 1}  {items[i].Name}  ({items[i].What}, {Format.Time(items[i].SinceUtc)}): {(d.Count == 0 ? "as it was" : Some(d))}" +
+                              (items[i].HadCopy && !items[i].HasCopy ? $"  ! the copy of how it was is gone ({items[i].Copy} was deleted, not by agentprobe): what has changed can NOT be put back" : ""));
         }
 
         return 0;
@@ -206,7 +219,9 @@ internal static partial class KeepTools
             }
 
             var changed = item.Differences();
+            SessionNotes.BeforeRestore(ctx.Runtime, item.Name, ctx.Out);
             var left = item.Restore();
+            SessionNotes.AfterRestore(ctx.Runtime, item.Name);
             if (left.Count > 0)
             {
                 code = 1;
