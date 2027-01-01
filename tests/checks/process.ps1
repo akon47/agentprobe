@@ -253,7 +253,7 @@ static class Shop {
         if (-not (Test-Path "$p0\shop\out\ApShop.exe")) { Check 'a .NET program to sample could be built' $false $built }
         else {
             $shop = Start-Process "$p0\shop\out\ApShop.exe" -WindowStyle Hidden -PassThru; $pHelpers += $shop
-            Wait-Until { (Get-Process -Id $shop.Id).TotalProcessorTime.TotalSeconds -gt 0.5 }
+            Wait-Until { $shop.HasExited -or (Get-Process -Id $shop.Id).TotalProcessorTime.TotalSeconds -gt 0.5 }
             $r = AP -t local stacks $shop.Id --sample 5s --top 10
             $within = { param($name) if ($r.Out -match "(?m)^\s*([\d.]+)%\s+([\d.]+)%\s+\S*$name\(") { [double]$Matches[2] } else { 0 } }
             $import = & $within 'ImportOrders'; $save = & $within 'SaveInvoice'; $sleep = & $within 'Sleep'
