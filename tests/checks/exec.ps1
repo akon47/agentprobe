@@ -51,7 +51,7 @@ Write-Output 'after'
     $r = AP -t local exec "Write-Error 'ps-one' -ErrorAction Continue; cmd /c 'echo NATIVE-ERR 1>&2 & exit 5'"
     Check 'exec: what a program writes to stderr is kept when PowerShell reported an error before it' ($r.Code -eq 5 -and $r.Out -match 'ps-one' -and $r.Out -match '(?m)^NATIVE-ERR' -and $r.Out -notmatch 'CLIXML|<Objs') "$($r.Code) $($r.Out)"
 
-    $r = AP -t local exec '$s = New-Object Text.StringBuilder; $pad = "x" * 1000; foreach ($i in 1..3300) { [void]$s.Append("$i $pad`n") }; [Console]::Error.Write($s.ToString()); [Console]::Error.WriteLine("LAST-REASON"); exit 3'
+    $r = AP -t local exec --full '$s = New-Object Text.StringBuilder; $pad = "x" * 1000; foreach ($i in 1..3300) { [void]$s.Append("$i $pad`n") }; [Console]::Error.Write($s.ToString()); [Console]::Error.WriteLine("LAST-REASON"); exit 3'
     $leftOut = if ($r.Out -match '(?m)^\[(\d+) characters of the error output are left out here') { [int]$Matches[1] } else { 0 }
     Check 'exec: of more than 2 million characters of errors the end is kept, and the number left out is said' ($r.Code -eq 3 -and $r.Out -match 'LAST-REASON' -and $leftOut -gt 1000000 -and [Math]::Abs($r.Out.Length + $leftOut - 3300 * 1006) -lt 3000) "$($r.Code) length $($r.Out.Length), left out $leftOut"
     $script:lastRuns = @()   # megabytes that no later failure has to show

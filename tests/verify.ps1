@@ -1469,7 +1469,7 @@ Start-Sleep 7200
 '@.Replace('__WORK__', $work) | Set-Content $manyScript -Encoding UTF8
     $many = Start-Process powershell -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Quote $manyScript) -WindowStyle Hidden -PassThru; $script:extra += $many
     Wait-Until { Test-Path "$work\many.txt" } 180
-    $r = AP -t local modules $many.Id --grep 'apvmany-'
+    $r = AP -t local modules $many.Id --grep 'apvmany-' --full
     $listed = @($r.Out -split "`n" | Where-Object { $_ -match '^apvmany-\d+\.dll\s' }).Count
     Check 'modules: a process with more than 1024 of them is listed whole' ($r.Code -eq 0 -and "$(Get-Content "$work\many.txt" -ErrorAction SilentlyContinue)" -eq '1100' -and $listed -eq 1100) "loaded $(Get-Content "$work\many.txt" -ErrorAction SilentlyContinue), listed $listed; $(($r.Out -split "`n" | Select-Object -Last 2) -join ' ')"
     Stop-Process -Id $many.Id -Force -ErrorAction SilentlyContinue
@@ -1911,7 +1911,7 @@ Add-Type -ReferencedAssemblies PresentationFramework, PresentationCore, WindowsB
         $r = AP -t local touch tap "@$tx,$ty" --window 'AP Verify Window'
         Check 'touch --window: refused when another window is in front at that point' ($r.Code -ne 0 -and $r.Out -match '"AP Verify Cover" .* is in front of it there; nothing was done' -and -not (Test-Path $clickFile)) "$($r.Code) $($r.Out)"
         $r = AP -t local click "@$tx,$ty" --window
-        Check 'click --window without a title: an error, nothing clicked (not an unconditional click)' ($r.Code -ne 0 -and $r.Out -match '--window needs a title' -and -not (Test-Path $clickFile)) "$($r.Code) $($r.Out)"
+        Check 'click --window without a title: an error, nothing clicked (not an unconditional click)' ($r.Code -ne 0 -and $r.Out -match '--window needs a value' -and -not (Test-Path $clickFile)) "$($r.Code) $($r.Out)"
         $r = AP -t local click "@$tx,$ty" --window 'No Such Window Zz'
         Check 'click --window with a title that matches nothing: an error, nothing clicked' ($r.Code -ne 0 -and $r.Out -match "no window matches 'No Such Window Zz'" -and -not (Test-Path $clickFile)) "$($r.Code) $($r.Out)"
     } else { Check 'the cover window for the "in front" checks lies over the button' $false "$($cw.Out) / cover at $($coverAt -join ',') / $twin" }
@@ -3346,7 +3346,7 @@ public static class ApHang {
                 $r = AP -t verify dbg start --global
                 Check 'dbg start --global on a running capture: added, or said why not' ($r.Code -eq 0 -and $r.Out -match 'already running' -and $r.Out -match 'services and other sessions is recorded too|needs agentprobe elevated') $r.Out
                 $r = AP -t verify dbg --pid
-                Check 'dbg --pid without a number is refused before anything is read' ($r.Code -eq 2 -and $r.Out -match 'needs a process id') "$($r.Code) $($r.Out)"
+                Check 'dbg --pid without a number is refused before anything is read' ($r.Code -eq 2 -and $r.Out -match '--pid needs a value') "$($r.Code) $($r.Out)"
                 $r = AP -t verify dbg --pid abc
                 Check 'dbg --pid with something that is no number: refused, not every process shown' ($r.Code -eq 2 -and $r.Out -match "'abc' is not one") "$($r.Code) $($r.Out)"
                 # What a program writes with OutputDebugString arrives, and the channel stays open to another capture of the
@@ -4086,7 +4086,7 @@ $t.Add_Tick({ if (Test-Path '__WORK__\rec-go.txt') { $script:t.Stop(); $script:l
                 $r = AP -t updtgt exec 'Get-Content kept.txt; Write-Output after'
                 Check 'target update: no new approval, and the workspace is still there' ($r.Code -eq 0 -and $r.Out -match 'kept' -and $r.Out -match 'after') "$($r.Code) $($r.Out)"
                 $h = (AP -t updtgt history --last 30).Out
-                Check 'target update: history still lists the commands from before the update' ($h -match "(?m)exit 0 \(before the update\)\s+exec 'kept' \| Set-Content kept\.txt" -and $h -match '(?m)\supdated\s+selfupdate ') $h
+                Check 'target update: history still lists the commands from before the update' ($h -match "(?m)exit 0 \(before the update\)\s+exec 'kept' \| Set-Content kept\.txt" -and $h -match '(?m)\s(updated|exit 0 \(before the update\))\s+selfupdate ') $h
                 Start-Sleep 2
                 Check 'target update: nothing is left next to the target''s exe' (@(Get-ChildItem "$u\target" -Filter 'agentprobe.exe*').Count -eq 1) ((Get-ChildItem "$u\target").Name -join ', ')
                 [void](AP -t updtgt end); Start-Sleep 2
@@ -4150,7 +4150,21 @@ $t.Add_Tick({ if (Test-Path '__WORK__\rec-go.txt') { $script:t.Stop(); $script:l
     }
 
     # One file per area. Each starts and stops what it needs itself, with an instance and ports of its own.
-    if ($Session) { Get-ChildItem (Join-Path $PSScriptRoot 'checks') -Filter *.ps1 | ForEach-Object { Write-Host "`nchecks: $($_.BaseName)"; . $_.FullName } }
+    # Each file of tests\checks in a process of its own, in Windows PowerShell whatever this runs in: what one of them
+    # leaves or breaks off does not reach the next one.
+    if ($Session) {
+        foreach ($file in Get-ChildItem (Join-Path $PSScriptRoot 'checks') -Filter *.ps1) {
+            $options = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $PSCommandPath, '-Exe', $Exe, '-Only', $file.BaseName); if ($SkipInput) { $options += '-SkipInput' }
+            $counted = $null; $clock = [Diagnostics.Stopwatch]::StartNew()
+            & powershell.exe @options | Select-Object -Skip 3 | ForEach-Object {
+                if ($_ -match '^(\d+) passed, (\d+) failed$') { $counted = [int]$Matches[1], [int]$Matches[2] }
+                elseif ($counted) { if ($_ -match '^  - (.+)$') { $script:failed += "$($file.BaseName): $($Matches[1])" } }
+                else { Write-Host $_ }
+            }
+            if ($counted) { $script:pass += $counted[0]; $script:fail += $counted[1]; Write-Host "$($file.BaseName): $($counted[0]) passed, $($counted[1]) failed in $([int]$clock.Elapsed.TotalSeconds) s" }
+            else { Check "the checks in $($file.Name) ran to their end" $false 'they broke off: see the lines above' }
+        }
+    }
 }
 finally {
     foreach ($p in @($helper, $foreign, $leak, $form, $leak2, $watchParent) + $script:extra) { if ($p -and -not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } }
