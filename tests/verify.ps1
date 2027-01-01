@@ -682,7 +682,7 @@ Start-Sleep 7200
     Check 'vmmap --strings: finds a string the process holds in memory (UTF-16, a .NET string)' ($r.Code -eq 0 -and $r.Out -match "(?m)^\s*\d+\s+0x[0-9A-F]+\s+utf16\s+.*ApVerifyMemoryMarker-$guid") $r.Out
     Check 'vmmap --strings: says how much was searched, and that images were left out' ($r.Out -match 'searched \S+ of \S+ committed private and mapped memory \(EXE/DLL images left out: --images\)') $r.Out
     $r = AP -t local vmmap $named.Id --strings "ApVerifyNotThere-$([Guid]::NewGuid().ToString('N'))"
-    Check 'vmmap --strings: nothing found is exit 1 with 0 matches, not an error' ($r.Code -eq 1 -and $r.Out -match '; 0 distinct texts match, 0 times') "$($r.Code) $($r.Out)"
+    Check 'vmmap --strings: nothing found is exit 1 with 0 matches, not an error' ($r.Code -eq 1 -and $r.Out -match '; no text matches') "$($r.Code) $($r.Out)"
     Stop-Process -Id $named.Id -Force -ErrorAction SilentlyContinue
 
     # ------------------------------------------------------------------ GPU, kernel pool, atoms, DNS names

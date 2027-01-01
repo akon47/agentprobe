@@ -1082,7 +1082,7 @@ internal static partial class SystemTools
                 {
                     try
                     {
-                        version = " v" + System.Diagnostics.FileVersionInfo.GetVersionInfo(f).FileVersion;
+                        version = " v" + FileVersions.Of(f);
                     }
                     catch (FileNotFoundException)
                     {

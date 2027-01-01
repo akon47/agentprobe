@@ -372,6 +372,7 @@ internal static class RecordTools
                 nint hwnd = 0;
                 RECT area;
                 string what;
+                if (a.Has("window") && a.Has("region")) return ctx.Fail("record: --window or --region, not both (a region is in screen coordinates). Nothing is being recorded.");
                 if (a.Get("window") is { } title)
                 {
                     var w = UiTools.FindWindow(title, false, out var choice);

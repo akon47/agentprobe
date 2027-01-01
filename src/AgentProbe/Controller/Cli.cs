@@ -364,7 +364,7 @@ internal static partial class Cli
         {
             return await DispatchCoreAsync(argv);
         }
-        catch (Util.UsageException ex)
+        catch (Exception ex) when (ex is Util.UsageException or System.Text.RegularExpressions.RegexMatchTimeoutException)
         {
             // The command's name: the first word that is not a global option or its value (-t LAB-PC01 reboot ...).
             var name = "agentprobe";
@@ -378,7 +378,7 @@ internal static partial class Cli
                 }
             }
 
-            return Fail($"{name}: {ex.Message}");
+            return Fail($"{name}: {(ex is System.Text.RegularExpressions.RegexMatchTimeoutException slow ? Util.Patterns.Unfinished(slow) : ex.Message)}");
         }
     }
 
@@ -1503,7 +1503,7 @@ internal static class LocalRunner
         using var cts = new CancellationTokenSource();
         Console.CancelKeyPress += (_, e) =>
         {
-            e.Cancel = true;
+            e.Cancel = !cts.IsCancellationRequested; // a second one ends a command that does not listen to the first
             cts.Cancel();
         };
 
@@ -1543,6 +1543,10 @@ internal static class LocalRunner
         catch (Util.UsageException ex)
         {
             return Write(error, $"{tool.Name}: {ex.Message}");
+        }
+        catch (System.Text.RegularExpressions.RegexMatchTimeoutException ex)
+        {
+            return Write(error, $"{tool.Name}: {Util.Patterns.Unfinished(ex)}");
         }
     }
 

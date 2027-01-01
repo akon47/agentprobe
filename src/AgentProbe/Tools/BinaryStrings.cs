@@ -57,10 +57,10 @@ internal static class BinaryStrings
             if (text.Length >= minLength) Add(offset, "#US", text);
         }
 
-        foreach (var (offset, text) in Utf8Runs(bytes, minLength)) Add(offset, text.All(c => c < 128) ? "ascii" : "utf8", text);
+        foreach (var (offset, _, text) in Utf8Runs(bytes, minLength)) Add(offset, text.All(c => c < 128) ? "ascii" : "utf8", text);
         foreach (var align in new[] { 0, 1 })
         {
-            foreach (var (offset, text) in Utf16Runs(bytes, align, minLength))
+            foreach (var (offset, _, text) in Utf16Runs(bytes, align, minLength))
             {
                 if (offset >= heapFrom && offset < heapTo) continue; // the literals, read above with their real boundaries
                 Add(offset, "utf16", text);
@@ -71,12 +71,15 @@ internal static class BinaryStrings
         return result;
     }
 
-    /// <summary>Runs of printable text in a buffer: UTF-8/ASCII and UTF-16 (at even and odd bytes), with their offsets.</summary>
-    public static IEnumerable<(long offset, string kind, string text)> Runs(byte[] bytes, int minLength)
+    /// <summary>
+    /// Runs of printable text in a buffer: UTF-8/ASCII and UTF-16 (at even and odd bytes), with the offset where each
+    /// begins and the one where something else ended it (the buffer's length when nothing did).
+    /// </summary>
+    public static IEnumerable<(long offset, long end, string kind, string text)> Runs(byte[] bytes, int minLength)
     {
-        foreach (var (offset, text) in Utf8Runs(bytes, minLength)) yield return (offset, text.All(c => c < 128) ? "ascii" : "utf8", text);
+        foreach (var (offset, end, text) in Utf8Runs(bytes, minLength)) yield return (offset, end, text.All(c => c < 128) ? "ascii" : "utf8", text);
         foreach (var align in new[] { 0, 1 })
-            foreach (var (offset, text) in Utf16Runs(bytes, align, minLength)) yield return (offset, "utf16", text);
+            foreach (var (offset, end, text) in Utf16Runs(bytes, align, minLength)) yield return (offset, end, "utf16", text);
     }
 
     /// <summary>The string literals of a .NET assembly, with the file offset of each (after its length byte or bytes).</summary>
@@ -113,7 +116,7 @@ internal static class BinaryStrings
                                                        && CharUnicodeInfo.GetUnicodeCategory(c) is not (UnicodeCategory.Control or UnicodeCategory.OtherNotAssigned or UnicodeCategory.Format or UnicodeCategory.PrivateUse));
 
     /// <summary>Runs of printable text in UTF-8 (which covers ASCII).</summary>
-    private static IEnumerable<(long, string)> Utf8Runs(byte[] b, int minLength)
+    private static IEnumerable<(long start, long end, string text)> Utf8Runs(byte[] b, int minLength)
     {
         var sb = new StringBuilder();
         long start = 0;
@@ -136,18 +139,18 @@ internal static class BinaryStrings
             }
             else
             {
-                if (sb.Length >= minLength) yield return (start, sb.ToString());
+                if (sb.Length >= minLength) yield return (start, i, sb.ToString());
                 sb.Clear();
             }
 
             i += len;
         }
 
-        if (sb.Length >= minLength) yield return (start, sb.ToString());
+        if (sb.Length >= minLength) yield return (start, b.Length, sb.ToString());
     }
 
     /// <summary>Runs of printable UTF-16 (little-endian) text, starting at an even or an odd byte.</summary>
-    private static IEnumerable<(long, string)> Utf16Runs(byte[] b, int align, int minLength)
+    private static IEnumerable<(long start, long end, string text)> Utf16Runs(byte[] b, int align, int minLength)
     {
         var sb = new StringBuilder();
         long start = 0;
@@ -193,10 +196,10 @@ internal static class BinaryStrings
                 continue;
             }
 
-            if (Text(code is 0 or '\r' or '\n')) yield return (start, sb.ToString());
+            if (Text(code is 0 or '\r' or '\n')) yield return (start, i, sb.ToString());
             sb.Clear();
         }
 
-        if (Text(true)) yield return (start, sb.ToString());
+        if (Text(true)) yield return (start, b.Length, sb.ToString());
     }
 }

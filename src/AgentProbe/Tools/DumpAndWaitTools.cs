@@ -141,7 +141,8 @@ internal static class WaitTool
               --restart <name>         they have ended AND a new one of the same program (file name) runs: the
                                        end of an update. Its setup program (MyApp_Setup.exe) does not count; a
                                        new one from another folder counts, and the answer names the folder
-              --start <name>           a process with that name is running
+              --start <name>           a process with that name is running (here and for --exit, --restart and --idle:
+                                       its whole file name, with or without .exe; MyApp is not MyApp_Helper.exe)
               --window <title>         a window on the screen (or minimized) whose title contains the text exists. When that window is
                                        disabled under a dialog of its program (an update notice, a sign-in), or
                                        another window of the program is in front, the answer says so and what
@@ -154,7 +155,7 @@ internal static class WaitTool
               --file <path>            the file exists
               --file <path> --grep RE  ...and a line matches the pattern
               --job <id>               a background job finished
-              --idle <pid|name>        the process uses < 2% of a core for 3s (finished starting up / working)
+              --idle <pid|name>        the process used < 2% of a core over the last 3s (finished starting up / working)
               --below <percent>        with --idle: that limit instead of 2, in % of one core, for an app that is
                                        never quite idle (a video app at rest may sit at 15%: --idle app --below 25)
               --ui <name|#id>          a control with that name or id is on screen (found as `ui click` finds it)
@@ -187,6 +188,22 @@ internal static class WaitTool
         ? Task.FromResult(ctx.Fail("expect --looks-like is compared on the developer PC, with a picture that is there; this command reached the target instead (an older agentprobe on the developer PC?). Nothing was checked."))
         : CheckAsync(ctx, args, "expect");
 
+    /// <summary>What `expect --looks-like` takes besides the baseline: left out without a word, `expect --window X --control Y` answered "ok" without looking at Y.</summary>
+    private static readonly string[] ScreenshotOptions = ["control", "nth", "region", "display", "scale", "tolerance", "allow", "update", "raise"];
+
+    /// <summary>The processes a condition means: that pid, or those whose program file has exactly that name.</summary>
+    private static List<ProcessEntry> Meant(List<ProcessEntry> all, string spec) => int.TryParse(spec, out _) ? ProcessTools.Find(all, spec) : ProcessTools.Named(all, spec);
+
+    /// <summary>"MyApp_Helper.exe runs, which is another program", or "": what the name given may have been meant for.</summary>
+    private static string OnlySimilar(string spec)
+    {
+        if (int.TryParse(spec, out _) || ProcessTools.BareName(spec) is not { } bare) return "";
+        var all = ProcessSnapshot.Take();
+        if (ProcessTools.Named(all, spec).Count > 0) return "";
+        var others = all.Where(p => p.Pid != Environment.ProcessId && p.Name.Contains(bare, StringComparison.OrdinalIgnoreCase)).Select(p => p.Name).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        return others.Count == 0 ? "" : $"no {bare}.exe; {string.Join(", ", others.Take(4))}{(others.Count > 4 ? $" and {others.Count - 4} more" : "")} run{(others.Count == 1 ? "s" : "")}, which {(others.Count == 1 ? "is another program" : "are other programs")}";
+    }
+
     /// <summary><c>wait</c> and <c>expect</c>: the same conditions; they differ in how long they wait by default and in how they answer.</summary>
     private static async Task<int> CheckAsync(ToolContext ctx, string[] args, string tool)
     {
@@ -215,6 +232,8 @@ internal static class WaitTool
             if (a.Has(option) && a.GetAll(option).Count > 1) return ctx.Fail($"{tool}: --{option} is there {a.GetAll(option).Count} times, and only one is looked at: give each a `{tool}` of its own. Nothing was waited for.");
         }
 
+        if (a.Unknown([.. options, "timeout"]) is { } unknown)
+            return ctx.Fail($"{tool}: --{unknown} is no condition of `{tool}`{(expect && ScreenshotOptions.Contains(unknown, StringComparer.OrdinalIgnoreCase) ? ": it goes with --looks-like <baseline.png>, which compares a picture" : "")} (see `agentprobe help {tool}`). Nothing was waited for.");
         if (a.Has("grep") && !a.Has("file")) return ctx.Fail($"{tool}: --grep goes with --file <path>.");
         if (a.Has("has") && !a.Has("ui")) return ctx.Fail($"{tool}: --has goes with --ui <name|#id>.");
         if (a.Has("in") && !a.Has("ui") && !a.Has("no-ui")) return ctx.Fail($"{tool}: --in <window> goes with --ui or --no-ui.");
@@ -289,8 +308,12 @@ internal static class WaitTool
             if (a.Get(option) is { } program) ProcessTools.NeedName(program); // no process has an empty name: "ok" for --exit, and any process for --start
         if (a.Get("exit") is { } exit)
         {
-            if (expect) checks.Add(($"exit of {exit}", () => ProcessTools.Find(ProcessSnapshot.Take(), exit).Count == 0));
-            else ExitOf(exit, restart: false);
+            if (!expect) ExitOf(exit, restart: false);
+            else
+            {
+                checks.Add(($"exit of {exit}", () => Meant(ProcessSnapshot.Take(), exit).Count == 0));
+                if (OnlySimilar(exit).Length > 0) outcomes[$"exit of {exit}"] = () => OnlySimilar(exit) is { Length: > 0 } similar ? similar : "it runs now";
+            }
         }
 
         if (a.Get("restart") is { } again)
@@ -303,7 +326,8 @@ internal static class WaitTool
         {
             var atStart = ProcessSnapshot.Take();
             var running = atStart.Select(p => (p.Pid, p.CreateTime)).ToHashSet(); // what ran when the wait began: never "new"
-            var first = ProcessTools.Find(atStart, name).Where(p => p.Pid != Environment.ProcessId).ToList();
+            var first = Meant(atStart, name).Where(p => p.Pid != Environment.ProcessId).ToList();
+            var similar = first.Count == 0 ? OnlySimilar(name) : "";
             var handles = first.ToDictionary(p => (p.Pid, p.CreateTime), p => OpenSame(p));
             owned.AddRange(handles.Values.Where(h => h != 0));
             var ended = new Dictionary<(int, long), (DateTime at, bool exact, string code)>();
@@ -326,7 +350,7 @@ internal static class WaitTool
                     // When it ended, from Windows when the handle gives it (else when this look noticed, said as "by").
                     var h = handles[(p.Pid, p.CreateTime)];
                     var at = h != 0 && Win32.GetProcessTimes(h, out _, out var exitTime, out _, out _) && exitTime > 0 ? DateTime.FromFileTimeUtc(exitTime) : (DateTime?)null;
-                    ended[(p.Pid, p.CreateTime)] = (at ?? DateTime.UtcNow, at != null, h != 0 && Win32.GetExitCodeProcess(h, out var code) && code != Win32.STILL_ACTIVE ? ProcessDetails.ExitCodeName(code) : "");
+                    ended[(p.Pid, p.CreateTime)] = (at ?? DateTime.UtcNow, at != null, h != 0 && Win32.HasEnded(h, out var code) ? ProcessDetails.ExitCodeName(code) : "");
                 }
 
                 var matching = now.Where(p => p.Pid != Environment.ProcessId && programs.Contains(p.Name)).ToList();
@@ -340,7 +364,7 @@ internal static class WaitTool
             {
                 static string At(DateTime t) => t.ToLocalTime().ToString("HH:mm:ss", System.Globalization.CultureInfo.InvariantCulture);
                 var parts = new List<string>();
-                if (first.Count == 0) parts.Add($"none was running when the wait began{(restart ? ": it waited for one to start" : "")}");
+                if (first.Count == 0) parts.Add($"none was running when the wait began{(similar.Length > 0 ? $": {similar}" : "")}{(restart ? "; it waited for one to start" : "")}");
                 foreach (var p in first)
                 {
                     parts.Add(ended.TryGetValue((p.Pid, p.CreateTime), out var e)
@@ -359,7 +383,12 @@ internal static class WaitTool
             };
         }
 
-        if (a.Get("start") is { } start) checks.Add(($"start of {start}", () => ProcessTools.Find(ProcessSnapshot.Take(), start).Count > 0));
+        if (a.Get("start") is { } start)
+        {
+            checks.Add(($"start of {start}", () => Meant(ProcessSnapshot.Take(), start).Count > 0));
+            notes[$"start of {start}"] = () => OnlySimilar(start);
+        }
+
         List<WindowInfo>? windowsFound = null; // --window: the windows that have that title, once there is one
         if (a.Get("window") is { } win)
         {
@@ -441,34 +470,33 @@ internal static class WaitTool
         {
             var limit = a.GetDouble("below", 2);
             if (limit is <= 0 or > 6400) return ctx.Fail($"{tool}: --below needs a percentage of one core, for example 25.");
-            var quietSince = (DateTime?)null;
-            long lastCpu = -1;
-            var lastAt = Stopwatch.GetTimestamp();
-            var lastBusy = -1.0; // only ever a measured figure
+            // Judged over the last 3 seconds as a whole. Windows counts CPU time in steps of 16 ms: within one look of
+            // 0.3 s a single step is 5% of a core, and a program that uses 0.5% would never have been "below 2%".
+            var window = TimeSpan.FromSeconds(3);
+            var looks = new List<(long at, Dictionary<(int, long), long> cpu)>();
+            var (lastBusy, lastOver) = (-1.0, TimeSpan.Zero); // only ever a measured figure
             var running = true;
-            idleNote = () => !running ? $" ({idle} is not running)"
-                : lastBusy >= 0 ? $" ({idle} last used {Format.Pct(lastBusy)}% of a core; --below sets the limit)" : "";
+            idleNote = () => !running ? $" ({idle} is not running{(OnlySimilar(idle) is { Length: > 0 } similar ? ": " + similar : "")})"
+                : lastBusy >= 0 ? $" ({idle} used {Format.Pct(lastBusy)}% of a core over the last {Format.Duration(lastOver)}; --below sets the limit)" : "";
             checks.Add(($"{idle} to stay below {Format.Pct(limit)}% of a core for 3s", () =>
             {
-                var procs = ProcessTools.Find(ProcessSnapshot.Take(), idle);
-                running = procs.Count > 0;
+                var cpu = Meant(ProcessSnapshot.Take(), idle).ToDictionary(p => (p.Pid, p.CreateTime), p => p.CpuTime);
+                var now = Stopwatch.GetTimestamp();
+                running = cpu.Count > 0;
+                if (looks.Count > 0 && looks[^1].cpu.Keys.Any(k => !cpu.ContainsKey(k))) looks.Clear(); // one has ended: what it used at last is not known
                 if (!running)
                 {
-                    (lastCpu, lastBusy, quietSince) = (-1, -1, null); // gone: nothing measured counts any more
+                    lastBusy = -1; // gone: nothing measured counts any more
                     return false;
                 }
 
-                var cpu = procs.Sum(p => p.CpuTime);
-                var now = Stopwatch.GetTimestamp();
-                var elapsed = Stopwatch.GetElapsedTime(lastAt, now);
-                var measured = lastCpu >= 0 && elapsed.Ticks > 0 && cpu >= lastCpu; // the first look has nothing to compare with
-                var busy = measured ? 100.0 * (cpu - lastCpu) / elapsed.Ticks : 100;
-                lastCpu = cpu;
-                lastAt = now;
-                if (measured) lastBusy = busy;
-                if (busy >= limit) quietSince = null;
-                else quietSince ??= DateTime.UtcNow;
-                return quietSince != null && DateTime.UtcNow - quietSince >= TimeSpan.FromSeconds(3);
+                looks.Add((now, cpu));
+                while (looks.Count > 2 && Stopwatch.GetElapsedTime(looks[1].at, now) >= window) looks.RemoveAt(0);
+                var over = Stopwatch.GetElapsedTime(looks[0].at, now);
+                if (looks.Count < 2 || over.Ticks <= 0) return false; // the first look has nothing to compare with
+                var from = looks[0].cpu;
+                (lastBusy, lastOver) = (100.0 * cpu.Sum(p => p.Value - from.GetValueOrDefault(p.Key)) / over.Ticks, over); // one that started meanwhile counts from 0
+                return over >= window && lastBusy < limit;
             }));
         }
 
@@ -517,9 +545,10 @@ internal static class WaitTool
             if (sw.Elapsed >= timeout)
             {
                 var note = idleNote != null && pending.Any(c => Measured(c.name)) ? idleNote() : "";
+                var waited = sw.Elapsed - timeout > TimeSpan.FromSeconds(1) ? sw.Elapsed : timeout; // a look can take longer than the time it was given
                 ctx.Out.WriteLine(expect
-                    ? $"FAILED after {Format.Duration(timeout)}: {Missing(pending)}{note}"
-                    : $"timed out after {Format.Duration(timeout)}; still waiting for: {Missing(pending)}{note}");
+                    ? $"FAILED after {Format.Duration(waited)}: {Missing(pending)}{note}"
+                    : $"timed out after {Format.Duration(waited)}; still waiting for: {Missing(pending)}{note}");
                 if (windowChoice != null) ctx.Out.WriteLine(windowChoice);
 
                 // A program that does not end often waits at a dialog: its window is disabled under it.
@@ -571,9 +600,13 @@ internal static class WaitTool
     {
         if (!File.Exists(path)) throw new IOException("the file is not there, or its folder may not be looked at"); // said in the answer
         using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-        using var reader = new StreamReader(fs);
-        while (reader.ReadLine() is { } line)
-            if (re.IsMatch(line)) return true;
+        var carried = ""; // the end of a piece of a line of more than 1 MB: what is looked for may lie across the cut
+        foreach (var (text, _, _, more) in FileTools.Pieces(fs, 0, FileTools.DetectUtf16(fs)))
+        {
+            if (re.IsMatch(text) || (carried.Length > 0 && re.Matches(carried + text).Any(m => m.Index + m.Length > carried.Length))) return true;
+            carried = more ? text[^Math.Min(text.Length, 4096)..] : "";
+        }
+
         return false;
     }
 }

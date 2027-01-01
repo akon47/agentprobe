@@ -206,6 +206,9 @@ internal sealed class Watcher : IDisposable
                 seen.Add(key);
                 if (!_procs.TryGetValue(key, out var tr))
                 {
+                    // No thread: a copy of a program's memory (`heap` reads one), or a program that is not running
+                    // yet. A handle to such a copy would keep it there, as if the program still ran.
+                    if (p.Threads == 0) continue;
                     tr = new Tracked { Pid = p.Pid, CreateTime = p.CreateTime, Name = p.Name, FirstPrivate = p.PrivateBytes, FirstHandles = p.Handles, LastCpu = p.CpuTime, Focus = IsFocus(p) };
                     tr.Related = tr.Focus || (!first && StartedByRelated(p));
                     _procs[key] = tr;
@@ -285,7 +288,7 @@ internal sealed class Watcher : IDisposable
                 var crashed = false;
                 if (tr.Handle != 0)
                 {
-                    if (Win32.GetExitCodeProcess(tr.Handle, out var exit) && exit != Win32.STILL_ACTIVE)
+                    if (Win32.HasEnded(tr.Handle, out var exit))
                     {
                         code = " code " + ProcessDetails.ExitCodeName(exit);
                         crashed = IsCrashCode(exit);

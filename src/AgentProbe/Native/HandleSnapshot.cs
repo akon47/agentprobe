@@ -96,7 +96,7 @@ internal static unsafe partial class HandleSnapshot
     }
 
     /// <summary>Object type names indexed by the type index used in the handle table.</summary>
-    private static string[] TypeNames()
+    public static string[] TypeNames()
     {
         if (_typeNames != null) return _typeNames;
         var names = new string[256];

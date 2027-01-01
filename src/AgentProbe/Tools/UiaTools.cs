@@ -317,7 +317,7 @@ internal static unsafe partial class UiaTools
             }
             catch (Exception ex) when (ex is not OutOfMemoryException)
             {
-                result = (1, "ui: " + ex.Message);
+                result = (1, "ui: " + (ex is RegexMatchTimeoutException slow ? Patterns.Unfinished(slow) : ex.Message));
             }
             finally
             {

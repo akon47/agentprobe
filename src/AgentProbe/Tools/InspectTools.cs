@@ -775,10 +775,124 @@ internal static partial class InspectTools
         const long MaxBytes = 4L << 30;
         var limit = TimeSpan.FromSeconds(30);
         var clock = System.Diagnostics.Stopwatch.StartNew();
-        var found = new Dictionary<string, (int count, long address, string kind)>(StringComparer.Ordinal);
-        long searched = 0, unreadable = 0, total = 0;
+        const int MaxDistinct = 100_000, ChunkSize = 4 << 20, LongRun = 1 << 20;
+        var found = new Dictionary<(string shown, int length, int hash), (int count, long address, string kind)>();
+        long searched = 0, unreadable = 0, total = 0, times = 0, passedOver = 0, notListed = 0;
         var cut = "";
-        var chunk = new byte[4 << 20];
+        bool Stop()
+        {
+            if (cut.Length > 0) return true;
+            if (searched < MaxBytes && clock.Elapsed <= limit && !ctx.Ct.IsCancellationRequested) return false;
+            cut = searched >= MaxBytes ? $"stopped after {Format.Bytes(MaxBytes)}" : $"stopped after {Format.Duration(clock.Elapsed)}";
+            return true;
+        }
+
+        // Every match in the text, each with a little of the text around it: a run can be a whole JSON document.
+        // `from`: matches that begin before it are known already. `until`: the ones from there on come with the next part.
+        // Returns where the last one counted ends.
+        int Search(string text, string kind, long at, int from, int until)
+        {
+            var last = 0;
+            try
+            {
+                for (var m = re.Match(text); m.Success; m = m.NextMatch())
+                {
+                    if (m.Index >= until || Stop()) break;
+                    if (m.Index < from) continue;
+                    times++;
+                    last = m.Index + m.Length;
+                    var (left, right) = (Math.Max(0, m.Index - 40), Math.Min(text.Length, last + 40));
+                    var around = text.AsSpan(left, right - left);
+                    var shown = (left > 0 ? "…" : "") + (around.Length > 400 ? $"{around[..400]}…" : around.ToString()) + (right < text.Length && around.Length <= 400 ? "…" : "");
+                    var key = (shown, around.Length, around.Length > 400 ? string.GetHashCode(around) : 0);
+                    if (found.TryGetValue(key, out var f)) found[key] = (f.count + 1, f.address, f.kind);
+                    else if (found.Count >= MaxDistinct) notListed++;
+                    else found[key] = (1, at + (kind == "utf16" ? 2L * m.Index : System.Text.Encoding.UTF8.GetByteCount(text.AsSpan(0, m.Index))), kind);
+                    if (m.Length == 0) break; // a pattern that matches nothing matches everywhere: once is enough
+                }
+            }
+            catch (System.Text.RegularExpressions.RegexMatchTimeoutException)
+            {
+                passedOver++;
+            }
+
+            return last;
+        }
+
+        // Memory is read in parts, and a text may lie across two of them: one that reaches the end of a part is not
+        // searched yet but carried to the next, which begins with it. Only its last MB when it is longer than that.
+        void SearchRegion(long regionBase, long size)
+        {
+            byte[] carried = [];
+            long carriedAt = regionBase, before = long.MinValue; // `before`: what ended before it was searched with the part before
+            var resume = new Dictionary<(string kind, long parity), long>(); // a text longer than that: where its last match ended
+            for (long offset = 0; offset < size; offset += ChunkSize)
+            {
+                if (Stop()) return;
+                var want = (int)Math.Min(ChunkSize, size - offset);
+                var buffer = new byte[carried.Length + want];
+                carried.CopyTo(buffer, 0);
+                nuint read;
+                fixed (byte* b = buffer)
+                {
+                    if (!ReadProcessMemory(process, (nint)(regionBase + offset), b + carried.Length, (nuint)want, out read)) read = 0;
+                }
+
+                if (read < (nuint)want)
+                {
+                    unreadable += want - (long)read;
+                    Array.Resize(ref buffer, carried.Length + (int)read);
+                }
+
+                searched += (long)read;
+                var start = regionBase + offset - carried.Length;
+                var isLast = offset + want >= size || read < (nuint)want;
+                var open = buffer.Length - 4; // a run that ends from here on may go on in the next part
+                long keep = Math.Max(0, buffer.Length - 64);
+                var longOnes = new List<(long at, string kind, string text)>();
+                foreach (var (at, end, kind, text) in BinaryStrings.Runs(buffer, 4))
+                {
+                    if (Stop()) return;
+                    if (start + end < before) continue;
+                    if (!isLast && end >= open)
+                    {
+                        if (buffer.Length - at > LongRun) longOnes.Add((at, kind, text));
+                        else keep = Math.Min(keep, at);
+                        continue;
+                    }
+
+                    Search(text, kind, start + at, From(at, kind, text), int.MaxValue);
+                }
+
+                if (longOnes.Count > 0) keep = Math.Min(keep, buffer.Length - LongRun);
+                var next = new Dictionary<(string, long), long>();
+                foreach (var (at, kind, text) in longOnes)
+                {
+                    var from = From(at, kind, text);
+                    var last = Math.Max(from, Search(text, kind, start + at, from, CharAt(text, kind, keep - at)));
+                    next[Which(kind, start + at)] = start + at + (kind == "utf16" ? 2L * last : System.Text.Encoding.UTF8.GetByteCount(text.AsSpan(0, last)));
+                }
+
+                // The same text as one that was cut: of its kind, at the very start, and for UTF-16 at an even or odd address as before.
+                static (string, long) Which(string kind, long address) => (kind, kind == "utf16" ? address & 1 : 0);
+                int From(long at, string kind, string text) => at <= 3 && resume.TryGetValue(Which(kind, start + at), out var known) ? CharAt(text, kind, known - start - at) : 0;
+
+                resume = next;
+                before = start + open;
+                carried = isLast ? [] : buffer[(int)keep..];
+                if (isLast) (before, resume) = (long.MinValue, []);
+            }
+        }
+
+        static int CharAt(string text, string kind, long bytes)
+        {
+            if (bytes <= 0) return 0;
+            if (kind == "utf16") return (int)Math.Min(text.Length, (bytes + 1) / 2);
+            var i = 0;
+            for (long n = 0; i < text.Length && n < bytes; i++) n += text[i] < 0x80 ? 1 : text[i] < 0x800 || char.IsSurrogate(text[i]) ? 2 : 3;
+            return i;
+        }
+
         try
         {
             var info = stackalloc byte[48];
@@ -793,49 +907,11 @@ internal static partial class InspectTools
                 if (state != 0x1000 || (protect & 0x101) != 0 || protect == 0) continue; // committed, not NOACCESS/GUARD
                 if (type == 0x1000000 && !a.Flag("images")) continue;
                 total += size;
-                if (cut.Length > 0) continue;
-                for (long offset = 0; offset < size; offset += chunk.Length)
-                {
-                    if (searched >= MaxBytes || clock.Elapsed > limit || ctx.Ct.IsCancellationRequested)
-                    {
-                        cut = searched >= MaxBytes ? $"stopped after {Format.Bytes(MaxBytes)}" : $"stopped after {Format.Duration(clock.Elapsed)}";
-                        break;
-                    }
-
-                    var want = (int)Math.Min(chunk.Length, size - offset);
-                    nuint read;
-                    fixed (byte* b = chunk)
-                    {
-                        if (!ReadProcessMemory(process, (nint)(regionBase + offset), b, (nuint)want, out read) || read == 0)
-                        {
-                            unreadable += want;
-                            continue;
-                        }
-                    }
-
-                    searched += (long)read;
-                    var buffer = read == (nuint)chunk.Length ? chunk : chunk.AsSpan(0, (int)read).ToArray();
-                    foreach (var (at, kind, text) in BinaryStrings.Runs(buffer, 4))
-                    {
-                        System.Text.RegularExpressions.Match m;
-                        try
-                        {
-                            m = re.Match(text);
-                        }
-                        catch (System.Text.RegularExpressions.RegexMatchTimeoutException)
-                        {
-                            continue;
-                        }
-
-                        if (!m.Success) continue;
-                        // The match with a little of the text around it: a run can be a whole JSON document.
-                        var from = Math.Max(0, m.Index - 40);
-                        var to = Math.Min(text.Length, m.Index + m.Length + 40);
-                        var shown = (from > 0 ? "…" : "") + text[from..to] + (to < text.Length ? "…" : "");
-                        found[shown] = found.TryGetValue(shown, out var f) ? (f.count + 1, f.address, f.kind) : (1, regionBase + offset + at, kind);
-                    }
-                }
+                if (cut.Length == 0) SearchRegion(regionBase, size);
             }
+
+            if (Win32.GetProcessTimes(process, out _, out var exit, out _, out _) && exit != 0)
+                cut = $"INCOMPLETE: the process ended at {Format.Time(DateTime.FromFileTimeUtc(exit))}, during the search" + (cut.Length > 0 ? ", which was " + cut : "");
         }
         finally
         {
@@ -844,11 +920,12 @@ internal static partial class InspectTools
 
         ctx.Out.WriteLine($"{p.Name} ({p.Pid}): searched {Format.Bytes(searched)} of {Format.Bytes(total)} committed {(a.Flag("images") ? "memory" : "private and mapped memory (EXE/DLL images left out: --images)")}" +
                           (cut.Length > 0 ? $"; {cut}: NOT all of it was searched" : "") + (unreadable > 0 ? $"; {Format.Bytes(unreadable)} could not be read" : "") +
-                          $"; {found.Count} distinct texts match, {found.Values.Sum(v => v.count)} times");
+                          (passedOver > 0 ? $"; {passedOver} text{(passedOver == 1 ? " was" : "s were")} NOT searched to the end: the pattern takes too long on {(passedOver == 1 ? "it" : "them")}" : "") +
+                          (times == 0 ? "; no text matches" : $"; {times} match{(times == 1 ? "" : "es")} in {found.Count} distinct text{(found.Count == 1 ? "" : "s")}{(notListed > 0 ? $" (and {notListed} in others, which were too many to keep)" : "")}"));
         var top = a.GetInt("top", 30);
         if (found.Count == 0) return 1;
         var t = new Table(">COUNT", "ADDRESS", "KIND", "TEXT");
-        foreach (var (text, f) in found.OrderByDescending(kv => kv.Value.count).ThenBy(kv => kv.Value.address).Take(top)) t.Add(f.count, $"0x{f.address:X}", f.kind, Format.Clip(text.ReplaceLineEndings(" "), 200));
+        foreach (var (text, f) in found.OrderByDescending(kv => kv.Value.count).ThenBy(kv => kv.Value.address).Take(top)) t.Add(f.count, $"0x{f.address:X}", f.kind, Format.Clip(text.shown.ReplaceLineEndings(" "), 200));
         ctx.Out.Write(t.ToString());
         if (found.Count > top) ctx.Out.WriteLine($"… {found.Count - top} more distinct texts (--top, or a narrower pattern)");
         return 0;

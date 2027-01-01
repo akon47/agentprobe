@@ -16,6 +16,7 @@ internal static partial class Program
 {
     private static async Task<int> Main(string[] args)
     {
+        Util.Patterns.LimitTime();
         Util.Lang.WriteNumbersTheSameEverywhere();
 
         // agentprobe writes UTF-8, and the console's code page is changed for that. In somebody's shell that outlives

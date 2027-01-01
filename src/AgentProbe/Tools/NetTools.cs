@@ -124,6 +124,7 @@ internal static class NetTools
     private static Task<int> NetAsync(ToolContext ctx, string[] args)
     {
         var a = ArgParser.Parse(args, "listen", "all");
+        if (a.Flag("listen") && a.Flag("all")) return Task.FromResult(ctx.Fail("net: --all lists each connection, and --listen shows no connections: one or the other. Nothing was listed."));
         if (a.Positionals.Count > 0 && a.Positionals[0].Equals("check", StringComparison.OrdinalIgnoreCase)) return CheckAsync(ctx, a.Positionals.Skip(1).ToList());
 
         var names = ProcessSnapshot.Take().ToDictionary(p => p.Pid, p => p.Name);

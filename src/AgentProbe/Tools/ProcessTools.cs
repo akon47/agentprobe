@@ -68,7 +68,7 @@ internal static partial class ProcessTools
               Counts per object type (all types, or the --top N largest). With --interval, samples twice and
               shows what grew.
               --names: what the handles refer to, grouped by name with a count: file paths, registry keys, named
-              events/mutexes/sections (Local\X, Global\X), pipes (\\.\pipe\X), sockets, and the process or thread
+              events/mutexes/sections (Local\X, Global\X; a mutex is of type Mutant), pipes (\\.\pipe\X), sockets, and the process or thread
               a Process/Thread handle points at ("MyChild.exe, ended  x400" is a leak of handles to child processes
               that have ended). With --interval: which names grew. --type keeps those object types, --grep
               filters the names. Handles whose name could not be read are counted, never dropped.
@@ -176,7 +176,7 @@ internal static partial class ProcessTools
             {
                 var h = ProcessDetails.Open(p.Pid);
                 if (wantUser) cells.Add(h != 0 ? ProcessDetails.TokenInfo(h).user ?? "?" : "?");
-                if (wantCmd) cells.Add(h != 0 ? Format.Clip(ProcessDetails.CommandLine(h), 160) : "");
+                if (wantCmd) cells.Add(h != 0 && ProcessDetails.CommandLine(h) is { } line ? Format.Clip(line, 160) : "?"); // not readable is not "none"
                 if (h != 0) Win32.CloseHandle(h);
             }
 
@@ -235,6 +235,7 @@ internal static partial class ProcessTools
     private static async Task<int> TopAsync(ToolContext ctx, string[] args)
     {
         var a = ArgParser.Parse(args, "gpu");
+        var most = Top(a, 15);
         var interval = a.GetDuration("interval") ?? TimeSpan.FromSeconds(1);
         if (interval < TimeSpan.FromMilliseconds(200)) interval = TimeSpan.FromMilliseconds(200);
 
@@ -270,14 +271,16 @@ internal static partial class ProcessTools
 
         var rows = new List<(ProcessEntry p, double cpu, long dPriv, long io)>();
         var anyInflated = false;
+        bool Asked(ProcessEntry p) => p.Pid != 0 && (a.Positionals.Count == 0 || p.Name.Contains(a.Positionals[0].Replace(".exe", ""), StringComparison.OrdinalIgnoreCase) || p.Pid.ToString() == a.Positionals[0]);
+        var attributed = 0.0;
         foreach (var p in after)
         {
             if (p.Pid == 0) continue;
-            if (a.Positionals.Count > 0 && !p.Name.Contains(a.Positionals[0].Replace(".exe", ""), StringComparison.OrdinalIgnoreCase) && p.Pid.ToString() != a.Positionals[0]) continue;
-            before.TryGetValue((p.Pid, p.CreateTime), out var b);
+            before.TryGetValue((p.Pid, p.CreateTime), out var b); // null: started during the sample, and all it did was done in it
             var cpu = 100.0 * (p.CpuTime - (b?.CpuTime ?? 0)) / capacity;
-            var io = (p.ReadBytes + p.WriteBytes) - ((b?.ReadBytes ?? p.ReadBytes) + (b?.WriteBytes ?? p.WriteBytes));
-            rows.Add((p, cpu, p.PrivateBytes - (b?.PrivateBytes ?? p.PrivateBytes), io));
+            attributed += cpu;
+            if (!Asked(p)) continue;
+            rows.Add((p, cpu, p.PrivateBytes - (b?.PrivateBytes ?? 0), p.ReadBytes + p.WriteBytes - ((b?.ReadBytes ?? 0) + (b?.WriteBytes ?? 0))));
         }
 
         if (rows.Count == 0 && a.Positionals.Count > 0) return ctx.Fail($"top: no process matches '{a.Positionals[0]}'.");
@@ -289,7 +292,8 @@ internal static partial class ProcessTools
         var order = a.Flag("gpu")
             ? rows.OrderByDescending(r => engines.GetValueOrDefault(r.p.Pid).percent).ThenByDescending(r => video.GetValueOrDefault(r.p.Pid).dedicated + video.GetValueOrDefault(r.p.Pid).shared)
             : rows.OrderByDescending(r => r.cpu).ThenByDescending(r => r.p.PrivateBytes);
-        foreach (var (p, cpu, dPriv, io) in order.Take(a.GetInt("top", 15)))
+        var listed = order.Take(most).ToList();
+        foreach (var (p, cpu, dPriv, io) in listed)
         {
             if (a.Flag("gpu"))
             {
@@ -305,6 +309,20 @@ internal static partial class ProcessTools
         }
 
         ctx.Out.Write(t.ToString());
+        if (rows.Count > most)
+        {
+            var rest = order.Skip(most).ToList();
+            ctx.Out.WriteLine($"… {rest.Count} more{(a.Positionals.Count > 0 ? " that match" : "")}, {Format.Pct(rest.Sum(r => r.cpu))}% CPU together (--top)");
+        }
+
+        static string Some(IEnumerable<ProcessEntry> list) => list.ToList() is var all && all.Count > 6 ? $"{string.Join(", ", all.Take(6).Select(p => $"{p.Name}({p.Pid})"))} and {all.Count - 6} more" : string.Join(", ", all.Select(p => $"{p.Name}({p.Pid})"));
+        var born = listed.Where(r => !before.ContainsKey((r.p.Pid, r.p.CreateTime))).Select(r => r.p).ToList();
+        if (born.Count > 0) ctx.Out.WriteLine($"started during the sample, so all they did is counted: {Some(born)}");
+
+        // What ended meanwhile is in no row, and neither is the time Windows spends on interrupts.
+        var ended = before.Values.Where(p => Asked(p) && !after.Any(x => x.Pid == p.Pid && x.CreateTime == p.CreateTime)).ToList();
+        if (a.Positionals.Count > 0 ? ended.Count > 0 : busy - attributed >= 3)
+            ctx.Out.WriteLine($"in no row: {(a.Positionals.Count > 0 ? "" : $"{Format.Pct(busy - attributed)}% CPU, of processes that ended during the sample and of interrupts{(ended.Count > 0 ? "; " : "")}")}{(ended.Count > 0 ? "ended during the sample: " + Some(ended) : "")}");
         if (anyInflated)
             ctx.Out.WriteLine("! = more than the whole card holds: the per-process counter also counts textures the process opened that another process made (the desktop composer, for one, opens every window's); it is not memory the process holds. The gpu line above is what the card holds.");
         if (gpu == null) ctx.Out.WriteLine($"GPU% empty: {gpuProblem}");
@@ -317,6 +335,7 @@ internal static partial class ProcessTools
     {
         var a = ArgParser.Parse(args, "modules", "threads", "handles", "env");
         if (a.Flag("env")) return Task.FromResult(EnvOf(ctx, a));
+        if (a.Has("grep")) return Task.FromResult(ctx.Fail("proc: --grep goes with --env (modules, threads and handles --names have a --grep of their own). Nothing was read."));
         var all = ProcessSnapshot.Take(true);
         var p = Single(ctx, "proc", [.. a.Positionals], true);
         if (p == null) return Task.FromResult(2);
@@ -335,7 +354,7 @@ internal static partial class ProcessTools
         {
             var path = Win32.GetProcessImagePath(h);
             o.WriteLine($"  path     {path}");
-            o.WriteLine($"  cmdline  {Format.Clip(ProcessDetails.CommandLine(h), 600)}");
+            o.WriteLine($"  cmdline  {(ProcessDetails.CommandLine(h) is { } line ? Format.Clip(line, 600) : "(not readable)")}");
             var (user, integrity, elevated) = ProcessDetails.TokenInfo(h);
             var virtualized = ProcessDetails.Virtualized(h);
             if (user == null && integrity == null)
@@ -347,7 +366,7 @@ internal static partial class ProcessTools
                 try
                 {
                     var vi = FileVersionInfo.GetVersionInfo(path);
-                    if (!string.IsNullOrEmpty(vi.FileVersion)) o.WriteLine($"  version  {vi.FileVersion}  \"{Format.Clip(vi.FileDescription, 60)}\"  {Format.Clip(vi.CompanyName, 40)}");
+                    if (FileVersions.WithText(vi) is { Length: > 0 } version) o.WriteLine($"  version  {version}  \"{Format.Clip(vi.FileDescription, 60)}\"  {Format.Clip(vi.CompanyName, 40)}");
                 }
                 catch (FileNotFoundException)
                 {
@@ -489,16 +508,17 @@ internal static partial class ProcessTools
         var rows = threads.Select(t =>
         {
             // A thread that was born during the interval did all of its work inside it.
-            var delta = prev.TryGetValue(t.Tid, out var b) ? (t.KernelTime + t.UserTime) - (b.KernelTime + b.UserTime) : (before != null ? t.KernelTime + t.UserTime : 0);
+            var delta = prev.TryGetValue(t.Tid, out var b) && b.CreateTime == t.CreateTime ? (t.KernelTime + t.UserTime) - (b.KernelTime + b.UserTime) : (before != null ? t.KernelTime + t.UserTime : 0);
             return (t, pct: elapsed.Ticks > 0 ? 100.0 * delta / elapsed.Ticks : 0);
         }).OrderByDescending(r => r.pct).ThenByDescending(r => r.t.KernelTime + r.t.UserTime).ToList();
 
         var sumPct = rows.Sum(r => r.pct);
         var waiting = threads.Count(t => t.State == 5);
+        // The process's own figure: it also counts threads that came and went inside the interval, which no row can show.
+        var processBusy = before != null && elapsed.Ticks > 0 ? Math.Max(sumPct, 100.0 * (now.CpuTime - before.CpuTime) / elapsed.Ticks) : 0;
         ctx.Out.WriteLine($"{now.Name} ({now.Pid}): {threads.Count} threads, {waiting} waiting" +
-                          (before != null ? $", {Format.Pct(sumPct)}% of one core in use over {Format.Duration(elapsed)} ({cores} cores)" : ""));
-        // Process-level CPU also counts threads that came and went inside the interval, which the per-thread rows cannot show.
-        var processBusy = before != null && elapsed.Ticks > 0 ? 100.0 * (now.CpuTime - before.CpuTime) / elapsed.Ticks : 0;
+                          (before != null ? $", {Format.Pct(processBusy)}% of one core in use over {Format.Duration(elapsed)} ({cores} cores)" : "") +
+                          (processBusy - sumPct >= Math.Max(2, processBusy / 20) ? $"; {Format.Pct(processBusy - sumPct)} of that by threads that have ended since, which are not in the table" : ""));
         if (before != null && sumPct < 1 && processBusy < 1 && UiTools.EnumerateWindows().Any(w => w.Pid == now.Pid && w.Hung))
             ctx.Out.WriteLine("! a window of this process is not responding while its threads use no CPU: blocked/deadlocked, not busy. Take a `dump`.");
 
@@ -655,7 +675,7 @@ internal static partial class ProcessTools
     {
         try
         {
-            return FileVersionInfo.GetVersionInfo(path).FileVersion?.Split(' ')[0] ?? "";
+            return FileVersions.Of(path);
         }
         catch (Exception ex) when (ex is FileNotFoundException or ArgumentException)
         {
@@ -815,17 +835,7 @@ internal static partial class ProcessTools
                 continue;
             }
 
-            var version = "";
-            try
-            {
-                version = FileVersionInfo.GetVersionInfo(path).FileVersion?.Split(' ')[0] ?? "";
-            }
-            catch (Exception ex) when (ex is FileNotFoundException or ArgumentException)
-            {
-                version = "(file gone)";
-            }
-
-            shown.Add(Path.GetFileName(path), version, Format.Bytes(size), path);
+            shown.Add(Path.GetFileName(path), VersionOf(path), Format.Bytes(size), path);
         }
 
         ctx.Out.WriteLine($"{mods.Count} modules loaded in pid {pid}" + (hidden > 0 ? $"; {hidden} under {windir} hidden (--all shows them)" : ""));
@@ -914,12 +924,29 @@ internal static partial class ProcessTools
             return ctx.Fail("handles: bad --grep pattern: " + ex.Message);
         }
 
-        var types = a.Get("type")?.Split([',', ' '], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var interval = a.GetDuration("interval");
+        HashSet<string>? types = null;
+        if (a.Get("type") is { } typeList)
+        {
+            // By the names Windows has for them: one it does not have would be counted as "0 handles".
+            types = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var known = HandleSnapshot.TypeNames().Where(n => n != null).ToList();
+            foreach (var asked in typeList.Split([',', ' '], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            {
+                var wanted = asked.Equals("Mutex", StringComparison.OrdinalIgnoreCase) ? "Mutant" : asked;
+                var type = known.Find(n => n.Equals(wanted, StringComparison.OrdinalIgnoreCase));
+                if (type == null && known.Count > 0)
+                    return ctx.Fail($"handles: Windows has no type '{asked}'. It has: {string.Join(", ", known.Order(StringComparer.OrdinalIgnoreCase))}. Nothing was read.");
+                types.Add(type ?? wanted);
+            }
+
+            if (types.Count == 0) return ctx.Fail("handles: --type names no type. Nothing was read.");
+        }
+
         bool Want(string type) => types == null || types.Contains(type);
-        HandleNames.Result? Take() => HandleNames.Read(p.Pid, Want);
+        HandleNames.Result? Take() => HandleNames.Read(p.Pid, Want, remember: interval != null);
 
         HandleNames.Result? before = null;
-        var interval = a.GetDuration("interval");
         if (interval != null)
         {
             before = Take();
@@ -930,6 +957,26 @@ internal static partial class ProcessTools
 
         var now = Take();
         if (now == null) return ctx.Fail(WhyNotOpen("handles", p.Name, p.Pid));
+
+        // A handle whose name was read in only one of the two looks is no change: it would be counted as one that was
+        // opened or closed. It is taken out of the look that read it.
+        var oneSided = 0;
+        void LeaveOut(HandleNames.Result read, HandleNames.Result other)
+        {
+            foreach (var handle in other.Unread)
+            {
+                if (read.ByHandle == null || !read.ByHandle.TryGetValue(handle, out var key)) continue;
+                oneSided++;
+                if (--read.Counts[key] == 0) read.Counts.Remove(key);
+            }
+        }
+
+        if (before != null)
+        {
+            LeaveOut(before, now);
+            LeaveOut(now, before);
+        }
+
         var rows = now.Counts.Select(kv => (kv.Key.type, kv.Key.name, count: kv.Value, change: before == null ? 0 : kv.Value - before.Counts.GetValueOrDefault(kv.Key)))
             .Concat(before == null ? [] : before.Counts.Where(kv => !now.Counts.ContainsKey(kv.Key)).Select(kv => (kv.Key.type, kv.Key.name, count: 0, change: -kv.Value)))
             .Where(r => grep == null || grep.IsMatch(r.name))
@@ -938,10 +985,10 @@ internal static partial class ProcessTools
         var matching = rows.Sum(r => r.count); // all that match, before the rows are cut to those that changed
         if (before != null) rows = rows.Where(r => r.change != 0).ToList();
 
-        var named = now.Total - now.NotRead.Values.Sum() - now.Blocked;
+        var named = now.Total - now.NotRead.Values.Sum() - now.Blocked - now.NotAsked;
         ctx.Out.WriteLine($"{p.Name} ({p.Pid}): {now.Total} handles{(types != null ? " of type " + string.Join(",", types) : "")}" +
                           (before != null ? $" ({now.Total - before.Total:+0;-0;+0} over {Format.Duration(interval!.Value)})" : "") +
-                          $", {named} of them looked at" + (grep != null ? $"; {matching} have a name matching --grep" : ""));
+                          $", {named} of them looked at" + (oneSided > 0 ? $"; {oneSided} are left out below: their names could be read in only one of the two looks" : "") + (grep != null ? $"; {matching} have a name matching --grep" : ""));
         if (rows.Count == 0)
         {
             ctx.Out.WriteLine(before != null ? "[no name changed its count during the interval]" : grep != null ? "[no handle name matches]" : "[no handles]");
@@ -959,7 +1006,12 @@ internal static partial class ProcessTools
             if (rows.Count > top) ctx.Out.WriteLine($"… {rows.Count - top} more names, {rows.Skip(top).Sum(r => r.count)} handles (--top, --type, --grep)");
         }
 
-        if (now.Blocked > 0) ctx.Out.WriteLine($"{now.Blocked} File handles not looked at: asking for the name did not answer within 0.5 s (a pipe or console with a read waiting on it)");
+        if (now.Blocked + now.NotAsked > 0)
+            ctx.Out.WriteLine($"{now.Blocked + now.NotAsked} File handles not looked at: " + string.Join("; ", new[]
+            {
+                now.Blocked > 0 ? $"{now.Blocked} did not answer within 0.5 s (a pipe or console with a read waiting on it)" : "",
+                now.NotAsked > 0 ? $"{now.NotAsked} were not asked, because 8 questions were still waiting for such an answer" : "",
+            }.Where(x => x.Length > 0)));
         if (now.NotRead.Count > 0) ctx.Out.WriteLine($"{now.NotRead.Values.Sum()} handles could not be copied to read their names: " + string.Join(", ", now.NotRead.OrderByDescending(kv => kv.Value).Select(kv => $"{kv.Key} {kv.Value}")));
         return 0;
     }
@@ -980,7 +1032,8 @@ internal static partial class ProcessTools
         if (before != null) sb.Append($" ({now.Values.Sum() - before.Values.Sum():+0;-0;+0} during the interval)");
         ctx.Out.WriteLine(sb.ToString());
         var t = before != null ? new Table("TYPE", ">COUNT", ">CHANGE") : new Table("TYPE", ">COUNT");
-        var rows = now.OrderByDescending(kv => kv.Value).ToList();
+        var rows = now.Concat((before ?? []).Where(kv => !now.ContainsKey(kv.Key)).Select(kv => KeyValuePair.Create(kv.Key, 0))) // all closed meanwhile: a change too
+            .OrderByDescending(kv => kv.Value).ToList();
         foreach (var (type, count) in rows.Take(top))
         {
             if (before != null)

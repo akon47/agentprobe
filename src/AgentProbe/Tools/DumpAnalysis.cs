@@ -145,7 +145,7 @@ internal static unsafe partial class DumpAnalysis
                     string version;
                     try
                     {
-                        version = System.Diagnostics.FileVersionInfo.GetVersionInfo(local).FileVersion ?? "?";
+                        version = FileVersions.Of(local) is { Length: > 0 } v ? v : "?";
                     }
                     catch (IOException)
                     {
