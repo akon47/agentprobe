@@ -181,7 +181,7 @@ internal static partial class InspectTools
                         if (!OpenSymbols(process, modules, wow)) return Task.FromResult(ctx.Fail($"stacks: could not read the module list of {p.Name} (0x{Marshal.GetLastPInvokeError():X})."));
                         try
                         {
-                            var dbghelp = NativeLibrary.Load("dbghelp.dll");
+                            var dbghelp = NativeLibrary.Load(AppInfo.WindowsProgram("dbghelp.dll"));
                             var functionTable = NativeLibrary.GetExport(dbghelp, "SymFunctionTableAccess64");
                             var moduleBase = NativeLibrary.GetExport(dbghelp, "SymGetModuleBase64");
                             foreach (var t in threads)
@@ -971,6 +971,9 @@ internal static partial class InspectTools
             }
         }
     }
+
+    /// <summary>Is every thread of the process suspended? False when that cannot be read.</summary>
+    internal static bool AllSuspended(int pid) => SuspendCounts(pid) is { Count: > 0 } counts && counts.Values.All(c => c > 0);
 
     /// <summary>How often each thread of a process is suspended now (0: it runs).</summary>
     private static unsafe Dictionary<int, uint> SuspendCounts(int pid)

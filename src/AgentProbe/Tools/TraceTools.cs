@@ -478,7 +478,7 @@ internal static class TraceTools
 
     private static (int code, string output) RunWpr(string arguments, int timeoutMs = 120000)
     {
-        var psi = new ProcessStartInfo("wpr.exe", arguments) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
+        var psi = new ProcessStartInfo(AppInfo.WindowsProgram("wpr.exe"), arguments) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
         try
         {
             using var p = Process.Start(psi)!;

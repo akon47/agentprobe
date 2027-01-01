@@ -1207,7 +1207,7 @@ internal sealed partial class ShareHost
     private static void ScheduleSelfDelete()
     {
         // The exe cannot delete itself while running: let cmd do it a moment after we exit.
-        Process.Start(new ProcessStartInfo("cmd.exe", $"/d /c ping -n 3 127.0.0.1 >nul & del /f /q \"{AppInfo.ExePath}\"")
+        Process.Start(new ProcessStartInfo(AppInfo.WindowsProgram("cmd.exe"), $"/d /c ping -n 3 127.0.0.1 >nul & del /f /q \"{AppInfo.ExePath}\"")
         {
             UseShellExecute = false,
             CreateNoWindow = true,

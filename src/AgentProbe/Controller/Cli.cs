@@ -1647,7 +1647,7 @@ internal static partial class Setup
 
     private static bool Netsh(string arguments)
     {
-        using var p = Process.Start(new ProcessStartInfo("netsh.exe", arguments) { UseShellExecute = false, CreateNoWindow = true });
+        using var p = Process.Start(new ProcessStartInfo(AppInfo.WindowsProgram("netsh.exe"), arguments) { UseShellExecute = false, CreateNoWindow = true });
         p!.WaitForExit();
         return p.ExitCode == 0;
     }

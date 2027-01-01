@@ -134,7 +134,12 @@ internal static class NetTools
             : a.Get(option) == null ? throw new UsageException($"--{option} wants a number. Nothing was listed.")
             : a.GetInt(option, 0);
         if (Number("pid") is { } pid) conns = conns.Where(c => c.Pid == pid);
-        if (a.Get("name") is { } name) conns = conns.Where(c => names.GetValueOrDefault(c.Pid, "").Contains(name.Replace(".exe", ""), StringComparison.OrdinalIgnoreCase));
+        if (a.Get("name") is { } name)
+        {
+            var bare = ProcessTools.NeedName(name);
+            conns = conns.Where(c => names.GetValueOrDefault(c.Pid, "").Contains(bare, StringComparison.OrdinalIgnoreCase));
+        }
+
         if (Number("port") is { } port) conns = conns.Where(c => c.LocalPort == port || c.RemotePort == port);
         var all = conns.ToList();
         // A connection that is closed and only waited out (time-wait) belongs to no process any more: Windows gives pid 0.

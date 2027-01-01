@@ -54,7 +54,7 @@ internal static class ScreenText
             return null;
         }
 
-        var script = Script.Replace("__PATH__", png.Replace("'", "''")).Replace("__LANG__", language ?? "");
+        var script = Script.Replace("__PATH__", Shell.PsEscape(png)).Replace("__LANG__", language ?? "");
         var psi = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe"))
         {
             UseShellExecute = false,

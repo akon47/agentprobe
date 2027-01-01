@@ -214,6 +214,7 @@ internal static class HangTools
                 if (after < TimeSpan.FromMilliseconds(250) || after > TimeSpan.FromSeconds(5)) return Task.FromResult(ctx.Fail("hangs on: --after is from 250ms to 5s (after 5s Windows itself calls a window hung)."));
                 if (after < TimeSpan.FromSeconds(5) && names.Count == 0) return Task.FromResult(ctx.Fail("hangs on: --after below 5s needs the names of the programs to ask."));
                 if (a.Flag("no-dump") && a.Flag("full")) return Task.FromResult(ctx.Fail("hangs on: --no-dump and --full exclude each other."));
+                foreach (var name in names) ProcessTools.NeedName(name);
                 var before = watch?.Captures().Count ?? 0;
                 watch?.Dispose();
                 ctx.Runtime.HangWatch = watch = new HangWatch(ctx.Runtime, names, after, !a.Flag("no-dump"), a.Flag("full"));

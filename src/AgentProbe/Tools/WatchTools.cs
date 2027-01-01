@@ -555,6 +555,7 @@ internal static class WatchTools
         {
             case "start":
                 var interval = a.GetDuration("interval") ?? TimeSpan.FromSeconds(2); // before the running watch is ended: a bad value changes nothing
+                foreach (var name in a.Positionals.Skip(1)) ProcessTools.NeedName(name);
                 watcher?.Dispose();
                 ctx.Runtime.Watcher = null;
                 if (interval < TimeSpan.FromMilliseconds(250)) interval = TimeSpan.FromMilliseconds(250);
