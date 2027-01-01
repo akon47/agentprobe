@@ -27,6 +27,20 @@ internal sealed class PerCaller<T>(int most) where T : class
         lock (_entries) return _entries.Count == 0 ? null : _entries.Select((e, i) => (e.value, i, common: e.by.Count(by.Contains))).OrderByDescending(e => e.common).ThenByDescending(e => e.i).First().value;
     }
 
+    public List<(string[] by, T value)> All()
+    {
+        lock (_entries) return [.. _entries];
+    }
+
+    public void Replace(List<(string[] by, T value)> entries)
+    {
+        lock (_entries)
+        {
+            _entries.Clear();
+            _entries.AddRange(entries);
+        }
+    }
+
     public void Put(string[] by, T value)
     {
         lock (_entries)
@@ -1205,7 +1219,7 @@ internal static partial class UiTools
         }
         else
         {
-            if (!ctx.ForComparison) Shots.Put(ctx.By, new Shot(area.Left, area.Top, scale)); // click coordinates follow the agent's own screenshots only
+            if (!ctx.ForComparison) Keep(ctx, new Shot(area.Left, area.Top, scale)); // click coordinates follow the agent's own screenshots only
             ctx.Runtime.Audit.Write($"screenshot of {what}");
             ctx.Out.WriteLine($"{width}x{height} PNG of {what}{shrunk} ({Method(fromScreen)}); click/drag take coordinates in this image");
             if (diffNote.Length > 0) ctx.Out.WriteLine(diffNote);
@@ -1322,7 +1336,62 @@ internal static partial class UiTools
     // ------------------------------------------------------------------ input
 
     /// <summary>The screenshot that plain coordinates of this caller are pixels of: its own latest one.</summary>
-    private static Shot ShotOf(ToolContext ctx) => Shots.Latest(ctx.By) ?? new Shot(0, 0, 1);
+    private static Shot ShotOf(ToolContext ctx)
+    {
+        if (OnThisPc(ctx)) ReadShots();
+        return Shots.Latest(ctx.By) ?? new Shot(0, 0, 1);
+    }
+
+    private static void Keep(ToolContext ctx, Shot shot)
+    {
+        if (!OnThisPc(ctx))
+        {
+            Shots.Put(ctx.By, shot);
+            return;
+        }
+
+        ReadShots();
+        Shots.Put(ctx.By, shot);
+        try
+        {
+            Directory.CreateDirectory(AppInfo.StateDir);
+            var fresh = $"{ShotsFile}.{Environment.ProcessId}";
+            File.WriteAllLines(fresh, Shots.All().Select(e => string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{e.value.X}|{e.value.Y}|{e.value.Scale:R}|{string.Join(';', e.by)}")));
+            File.Move(fresh, ShotsFile, overwrite: true);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            ctx.Out.WriteLine($"[where this picture was taken could not be kept ({ex.Message.TrimEnd('.')}): give click and drag coordinates of the screen, with --screen]");
+        }
+    }
+
+    // With -t local a picture can be taken by one process and the click come from another one: without a session each command
+    // is a process of its own, and a click may start the session. So on this PC they are kept in a file, for the same day.
+    private static bool OnThisPc(ToolContext ctx) => ctx.Runtime.OneCommand || Target.LocalSession.IsThisProcess;
+
+    private static string ShotsFile => Path.Combine(AppInfo.StateDir, "local-screenshots.txt");
+
+    private static void ReadShots()
+    {
+        try
+        {
+            if (!File.Exists(ShotsFile) || DateTime.UtcNow - File.GetLastWriteTimeUtc(ShotsFile) > TimeSpan.FromHours(12)) return;
+            var read = new List<(string[] by, Shot value)>();
+            foreach (var line in File.ReadAllLines(ShotsFile))
+            {
+                var f = line.Split('|', 4);
+                if (f.Length == 4 && int.TryParse(f[0], out var x) && int.TryParse(f[1], out var y)
+                    && double.TryParse(f[2], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var scale) && scale > 0)
+                    read.Add((f[3].Split(';', StringSplitOptions.RemoveEmptyEntries), new Shot(x, y, scale)));
+            }
+
+            Shots.Replace(read);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // being replaced this moment, or not to be read: what this process knows itself counts
+        }
+    }
 
     private static (int x, int y) ToScreen(ToolContext ctx, double x, double y, bool raw)
         => raw ? ((int)x, (int)y) : ShotOf(ctx) is var shot ? (shot.X + (int)Math.Round(x / shot.Scale), shot.Y + (int)Math.Round(y / shot.Scale)) : default;

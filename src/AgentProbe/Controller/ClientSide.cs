@@ -51,7 +51,7 @@ internal static class ClientSide
     {
         var text = new StringWriter();
         if (Target.LocalSession.IsName(target) && !Target.LocalSession.Takes(ToolRegistry.Find(tool)!, args))
-            return (await LocalRunner.RunAsync(ToolRegistry.Find(tool)!, args, text, text, localPath), text.ToString());
+            return (await LocalRunner.RunAsync(ToolRegistry.Find(tool)!, args, text, text, localPath, by: by), text.ToString());
         var code = await Cli.DaemonAsync(new PipeMsg { Op = "run", Target = target, Tool = tool, Args = args, LocalPath = localPath, By = by }, tool, true, text);
         return (code, text.ToString());
     }

@@ -1672,7 +1672,7 @@ internal static class LocalRunner
 
     /// <param name="onSaved">Called for each file the tool gave back and that was saved.</param>
     /// <exception cref="OperationCanceledException"><see cref="Cli.CallCancelled"/>: nobody waits for the answer.</exception>
-    public static async Task<int> RunAsync(Tool tool, string[] args, TextWriter output, TextWriter error, string? outPath, Action? onSaved = null)
+    public static async Task<int> RunAsync(Tool tool, string[] args, TextWriter output, TextWriter error, string? outPath, Action? onSaved = null, string[]? by = null)
     {
         var cancelled = Cli.CallCancelled.Value;
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancelled);
@@ -1689,6 +1689,7 @@ internal static class LocalRunner
             Err = error,
             Ct = cts.Token,
             Runtime = Runtime.Value,
+            By = by ?? (tool.Name is "screenshot" or "click" or "drag" or "touch" or "scroll" ? Caller.Programs() : []),
             SendFile = (name, path, zip, delete) =>
             {
                 // Where it lands is the same as for a file that comes from another PC (Daemon's Download): in a folder

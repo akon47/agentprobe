@@ -160,11 +160,16 @@ try {
 
         # Plain click coordinates are pixels of the picture the same agent took.
         $agents = New-Agents
-        [void](As-Agent 0 "-t local screenshot --window `"$seenTitle`""); [void](As-Agent 1 "-t local screenshot --window `"Over $uiTag`"")
+        $o0 = (As-Agent 0 "-t local screenshot --window `"$seenTitle`"") + "`n" + (As-Agent 1 "-t local screenshot --window `"Over $uiTag`"")
         $o = As-Agent 0 '-t local click 20 15 --hover --no-watch'; $o2 = As-Agent 1 '-t local click 20 15 --hover --no-watch'; $agents | ForEach-Object { $_.StandardInput.Close() }
         $left = @($o, $o2 | ForEach-Object { if ($_ -match 'pointer at screen (\d+),') { [int]$Matches[1] } else { -1 } })   # the one window is more than 500 pixels to the right of the other
-        Check 'click: the coordinates of two agents each refer to their own latest screenshot' ($left[0] -ge 20 -and $left[1] -ge $left[0] + 400) "$o`n$o2"
+        Check 'click: the coordinates of two agents each refer to their own latest screenshot' ($left[0] -ge 20 -and $left[1] -ge $left[0] + 400) "$o0`n$o`n$o2"
     }
+
+    # Without a session each command is a process of its own: where the picture was taken has to reach the click all the same.
+    [void](AP -t local end)
+    $r = AP -t local screenshot --window "Paint $uiTag" -o (Join-Path $u 'paint.png'); $r2 = AP -t local click 99999 99999
+    Check 'click -t local without a session: the coordinates are those of the picture taken before' ($r.Code -eq 0 -and $r2.Code -eq 2 -and $r2.Out -match 'taken at -1\d{4},') "$($r.Out)`n$($r2.Out)"
 } finally {
     foreach ($p in @($helper, $slow, $screen)) { if ($p -and -not $p.HasExited) { try { $p.Kill() } catch { } } }
     [void](AP -t local end); [void](AP stop)

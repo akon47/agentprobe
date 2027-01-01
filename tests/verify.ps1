@@ -978,8 +978,8 @@ Start-Sleep 7200
         Check 'boots: as many unexpected ends as Kernel-Power 41 / EventLog 6008 say' ($unexpected -ge [Math]::Max($kp41.Count, $el6008.Count) -and $unexpected -le $kp41.Count + $el6008.Count) "boots $unexpected, Windows 41 x$($kp41.Count), 6008 x$($el6008.Count)"
         $latest = $kg12 | Sort-Object TimeCreated | Select-Object -Last 1
         if ($latest -and -not ($kb27 | Where-Object { $_.TimeCreated -gt $latest.TimeCreated.AddMinutes(5) })) {
-            $began = ([datetime](([xml]$latest.ToXml()).Event.EventData.Data | Where-Object Name -eq 'StartTime').'#text').ToString('MM-dd HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture)
-            Check 'boots: the start that runs now began when the kernel says' ($r.Out -match "(?m)^$began\s+up (\d+d )?\S+\s+running now") "$began / $(($r.Out -split "`n") -match 'running now')"
+            $bootBegan = ([datetime](([xml]$latest.ToXml()).Event.EventData.Data | Where-Object Name -eq 'StartTime').'#text').ToString('MM-dd HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture)
+            Check 'boots: the start that runs now began when the kernel says' ($r.Out -match "(?m)^$bootBegan\s+up (\d+d )?\S+\s+running now") "$bootBegan / $(($r.Out -split "`n") -match 'running now')"
         }
     } else { Check 'boots summary line' $false $r.Out }
     # --logs: the file of a folder last written during the current start, its lines and its last line. UTF-16 with

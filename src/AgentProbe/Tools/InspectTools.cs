@@ -390,6 +390,7 @@ internal static partial class InspectTools
     /// What each module of a process (by path) is called in a frame: its file name without the extension, as long as
     /// no other module of the process would be called the same. "engine.dll" and "engine.exe", or two files of one
     /// name from two folders, are told apart, or the functions of one would be looked up in the other.
+    /// Every 32-bit program has two ntdll.dll, its own and the 64-bit one that Windows runs it with: the name is its own one's.
     /// </summary>
     private static Dictionary<string, string> ModuleLabels(List<(nint baseAddr, uint size, string path)> modules)
     {
@@ -400,7 +401,14 @@ internal static partial class InspectTools
             foreach (var group in same.GroupBy(ways[0], StringComparer.OrdinalIgnoreCase))
             {
                 var list = group.ToList();
-                if (list.Count > 1 && ways.Length > 1) Name(list, ways[1..]);
+                if (ways.Length == 4 && list.Count == 2 && group.Key.Equals("ntdll", StringComparison.OrdinalIgnoreCase)
+                    && list.Find(p => p.Contains(@"\SysWOW64\", StringComparison.OrdinalIgnoreCase)) is { } own)
+                {
+                    labels[own] = group.Key;
+                    list.Remove(own);
+                    foreach (var path in list) labels[path] = ways[2](path);
+                }
+                else if (list.Count > 1 && ways.Length > 1) Name(list, ways[1..]);
                 else foreach (var path in list) labels[path] = ways[0](path);
             }
         }
