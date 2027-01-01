@@ -54,14 +54,22 @@ internal static partial class SystemTools
               HKLM/SOFTWARE/MyApp works too; a / in a path written with \ belongs to a key's name (...\MIME\text/html).
             """, RegAsync) { Quiet = true },
         new("svc", "System", "Windows services: state, start type, process",
-            "svc [filter] [--running] [--stopped]", SvcAsync) { Quiet = true },
+            """
+            svc [filter] [--running | --stopped]
+              One line per service: name, state, start type (auto, auto(delayed), manual, disabled, boot), pid and display
+              name. The filter is a part of the name or the display name. It only looks: start or stop one with
+              `exec` (Start-Service, Stop-Service; needs administrator rights).
+            """, SvcAsync) { Quiet = true },
         new("envsnap", "System", "Machine fingerprint as key=value lines; diff two PCs, or one PC before/after",
             """
             envsnap [--dir FOLDER] [--reg KEY] [--save NAME | --diff NAME] [--grep REGEX]
               OS, locale, hardware, drivers, runtimes, environment variables, PATH, installed programs, services.
               --dir adds every file of a folder (size + version), --reg adds a registry subtree.
               --save NAME remembers the snapshot on the target; --diff NAME prints only what changed since
-              (run it before and after an installer, an update or a reboot). A --dir or --reg that does not exist is
+              (run it before and after an installer or an update of the app; give the same --dir and --reg both times).
+              A saved snapshot is kept in agentprobe's memory there: it is gone after a reboot, `end`, `elevate` or an
+              update of agentprobe. To compare across a reboot, write the output of `envsnap --full` to a file on the
+              developer PC before and after, and compare the files. A --dir or --reg that does not exist is
               an error; with --save and --diff it is said, and counts as empty (what an installer is about to make).
               A long value is cut and ends with [sha256 ...], which differs when what was cut differs.
               To compare two PCs use: agentprobe compare <target-a> <target-b|local>

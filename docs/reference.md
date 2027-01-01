@@ -159,7 +159,8 @@ If agentprobe itself is killed, `freeze` and `limit` have no chance to be put ba
 - **`push`** / **`pull`**: send and fetch files and folders
   - pushing a folder again sends only the files whose content differs
   - a new file gets the permissions of its folder, and one that is replaced keeps its own
-  - a fetched file never overwrites one that is there: it becomes `name (2).ext`. Another name or place can be given
+  - `pull` works like `copy`: a file of the same name on the developer PC is replaced, a folder is merged into the one that is there. Another name or place can be given
+  - a name that only the tested PC chose (the path you gave has none of its own) replaces nothing: it becomes `name (2).ext`
   - links inside a folder are named, not followed; `pull` then ends with 1
 - **`changes`**: which files an install, a start or a click created, changed, renamed or deleted
 - **`ls`**: what is in a folder; `-r` with its subfolders
@@ -349,7 +350,8 @@ in one line. Installing first checks the release's signature (below), downloads 
 signed one and starts, moves the running exe aside (a running file cannot be overwritten, but it can be
 renamed), puts the new one in its place and restarts the background process from it. What was moved aside is deleted
 once nothing runs from it any more (at the latest when agentprobe is started the next time), so no second file stays
-behind. An open dashboard page reloads itself as the new
+behind. Should the power fail in the instant between those two renames, the exe is missing under its name: the previous one
+lies beside it as `agentprobe.exe.old-...` and only needs its name back. An open dashboard page reloads itself as the new
 version.
 
 Connected PCs keep their sessions through this: they reconnect by themselves within seconds and commands running
@@ -391,6 +393,9 @@ agentprobe gives a remote machine command execution on a PC, so the design assum
 
 - **Consent is local and explicit.** Someone at the tested PC must start the exe and approve one specific developer PC.
   The prompt says whose rights are being handed over (and says so loudly when it is administrator rights).
+- **The approval is the tested PC's.** The developer PC is not asked: every PC on which somebody shares with it appears in
+  `agentprobe list`, and as the only one connected it gets the commands without `-t` (not when another PC was in use before).
+  What is sent to a PC is seen by that PC, so on a network with PCs you do not know, name the target (`-t`).
 - **It is always visible.** While a developer PC is connected, a banner sits in the top-left corner of the screen:
   *Remote control active*. It cannot be switched off, locally or remotely. It is click-through and, from
   Windows 10 2004 on, excluded from screen capture (older versions show it in screenshots), so it does not disturb the app under test. agentprobe's window there says at its top who controls the

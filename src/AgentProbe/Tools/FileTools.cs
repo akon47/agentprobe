@@ -60,6 +60,10 @@ internal static partial class FileTools
             pull <remote-path> [local-path]
               Like `copy`: into local-path\<name> when local-path is an existing folder (default: the current
               folder), otherwise local-path itself becomes the copy. Folders travel zipped.
+              A file that is there already under that name is REPLACED, and a folder is merged into the one that is
+              there (files of the same name replaced, others left). Only when the path you gave has no name of its
+              own (it ends in a variable, a drive or ..) is nothing replaced: the copy is then "name (2).ext".
+              The answer says where it went.
               Files of a folder that are open in a program are copied as they are at that moment. One that cannot
               be read at all is named in the answer (exit code 1): the copy is then the folder without it. So is a link
               to another folder (a junction): it is not followed.

@@ -891,7 +891,12 @@ internal static class ExecTools
               The answer names the folder the job started in (cwd=): an app can behave differently from another
               folder. A program started with --exe or --lnk that is gone within moments is reported with its exit code.
             """, StartAsync),
-        new("jobs", "Run", "List background jobs", "jobs", JobsAsync) { Quiet = true },
+        new("jobs", "Run", "List background jobs",
+            """
+            jobs
+              What was started with `start` in this session: job id, name, pid, state (running, or its exit code with a
+              crash code named), how long it has run or ran, and its command.
+            """, JobsAsync) { Quiet = true },
         new("logs", "Run", "Output of a background job (only what is new since the last call)",
             """
             logs <job> [--all] [--tail N] [--grep REGEX] [--no-fold]

@@ -38,6 +38,9 @@ try {
     [void](cWrite 'src\data\a.txt' 'new'); [void](cWrite 'work\a.txt' 'mine')
     $r = AP -t local pull "$c\src\data" "$c\work"
     Check '-t local pull <folder> into a folder that is there: under its own name, and no file of that folder is replaced' ($r.Code -eq 0 -and [IO.File]::ReadAllText("$c\work\a.txt") -eq 'mine' -and (Test-Path "$c\work\data\a.txt") -and [IO.File]::ReadAllText("$c\work\data\a.txt") -eq 'new') "$($r.Code) $($r.Out)"
+    [void](cWrite 'to\a.txt' 'old'); [void](cWrite 'to\data\a.txt' 'old'); [void](cWrite 'to\data\b.txt' 'mine')
+    $r = AP -t local pull "$c\src\data\a.txt" "$c\to"; $r2 = AP -t local pull "$c\src\data" "$c\to"
+    Check 'pull does what its help says: a file of that name is replaced, a folder is merged into the one that is there' ($r.Code -eq 0 -and $r2.Code -eq 0 -and [IO.File]::ReadAllText("$c\to\a.txt") -eq 'new' -and [IO.File]::ReadAllText("$c\to\data\a.txt") -eq 'new' -and [IO.File]::ReadAllText("$c\to\data\b.txt") -eq 'mine') "$($r.Code) $($r.Out)`n$($r2.Code) $($r2.Out)"
     $r = AP -t local pull "$c\src\data\a.txt" "$c\not\yet\b.txt"; $r2 = AP -t local pull "$c\src\data\a.txt" "$c\new folder\"
     Check '-t local pull to a folder that is not there yet makes it, as from another PC' ($r.Code -eq 0 -and (Test-Path "$c\not\yet\b.txt") -and $r2.Code -eq 0 -and (Test-Path "$c\new folder\a.txt")) "$($r.Code) $($r.Out)`n$($r2.Code) $($r2.Out)"
     $r = AP -t local pull "$c\src\data\a.txt" "$c\work\a.txt\x.txt"

@@ -257,11 +257,16 @@ internal static partial class Cli
                 push [-t target] <local-path> [remote-path]
                   Sends a file or a folder of this PC to the target. Without a remote path it goes into the session's
                   workspace under its own name; a push into a folder that exists merges. The answer says where it went.
+                  A file that is there already is replaced and keeps its permissions; of a folder only the files whose
+                  content differs are sent, and files that only the target has are left. One file pushed to a name
+                  without an extension goes into a folder of that name.
                 """,
                 """
                 push [-t 대상] <로컬 경로> [원격 경로]
                   이 PC의 파일이나 폴더를 대상 PC로 보냅니다. 원격 경로가 없으면 세션 작업 폴더에 같은 이름으로 들어가고,
                   이미 있는 폴더로 보내면 합쳐집니다. 어디에 들어갔는지 답에 나옵니다.
+                  이미 있는 파일은 바뀌고 그 파일의 권한은 그대로입니다. 폴더는 내용이 다른 파일만 보내며, 대상에만
+                  있는 파일은 그대로 둡니다. 파일 하나를 확장자 없는 이름으로 보내면 그 이름의 폴더에 들어갑니다.
                 """)),
             ["setup"] = new(["--remove", "--no-path", "--path-only", "--firewall-only"], false, T(
                 $"""

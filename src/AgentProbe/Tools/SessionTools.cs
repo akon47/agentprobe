@@ -49,6 +49,8 @@ internal static class SessionTools
               --delay is the seconds until Windows restarts, from 3 to 600.
               Unattended PCs need Windows auto-logon, otherwise someone has to log on after the reboot.
               Background jobs do not survive a reboot; the session workspace and trust do.
+              What this session changed (keep, crashdumps, a firewall rule, display ...) is put back before the reboot,
+              and captures (watch, trace, blackbox) end: the answer names them, turn them on again afterwards.
             """, RebootAsync),
         new("selfupdate", "Session", "Replace agentprobe on the target with a pushed exe and resume (run by `-t <name> update`)",
             """
@@ -70,7 +72,10 @@ internal static class SessionTools
         new("end", "Session", "End the session: stop jobs, delete the workspace, close agentprobe on the target",
             """
             end [--remove-exe]
-              Commands that still run are stopped too, and counted in the answer.
+              Commands that still run are stopped too, and counted in the answer. Settings this session changed (keep,
+              display, limit, freeze, a firewall rule ...) are put back; the answer names them, and what could not be
+              stopped, deleted or put back. What was changed with `exec` is not known and stays. agentprobe closes
+              there: a new session needs a person at that PC to share it again.
               --remove-exe also deletes agentprobe.exe from the target. The activity log stays: it belongs to that PC's owner.
             """, EndAsync) { Flags = ["remove-exe"] },
     ];

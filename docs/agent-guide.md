@@ -133,6 +133,8 @@ agentprobe kill app            # by force
   (`push .\pub\Probe.exe probe` gives `probe\Probe.exe`); the answer says where it went. A pushed `.ps1` that is
   UTF-8 with non-ASCII text and no byte-order mark gets one (Windows PowerShell 5.1 reads it wrongly without), and
   the answer says so. Rights are those of whoever started agentprobe on the target; only the person there can raise them (`elevate` asks).
+- `pull <remote> [local]` works like `copy`: a file of that name on this PC is replaced, a folder is merged into the
+  one that is there. Give another local name to keep what you have.
 - Lengths of time are written 30s, 10m, 2h, 6h30m or 7d.
 
 ## A test as one command
@@ -557,7 +559,8 @@ agentprobe history                        # confirm where you were
 ```
 Unattended targets need Windows auto-logon; background jobs do not survive a reboot, the workspace does.
 Settings this session changed (`crashdumps on`, `keep`, a firewall rule) are put back before the reboot, and the
-answer names them: turn them on again afterwards if you still need them. With `keep` in use, commands and jobs that
+answer names them: turn them on again afterwards if you still need them. Snapshots of `envsnap --save` are
+gone too. With `keep` in use, commands and jobs that
 still run are ended first: they could write those settings again.
 History also survives a reboot of the target and an update of agentprobe there (those entries have no output any
 more). `orphaned` runs finished after the connection dropped; `agentprobe result <#>` returns their output.
@@ -701,6 +704,10 @@ Set `AGENTPROBE_TARGET=local` to leave the `-t` out, also for `run steps.txt`.
 
 <!-- topic: targets | several targets at once, which PC a command goes to, versions and updates -->
 ## Several targets, versions and updates
+
+Approval is given at the tested PC, not here: every PC on which somebody shares with this developer PC appears in
+`list`, without a question on this side. While it is the only one connected, a command without `-t` goes to it, unless
+another PC was in use before (below). So look at `list` first, and name the target for work that changes something.
 
 With one target you can omit `-t`. When another PC connects while you work, commands without `-t` keep going to the
 PC you were using and say so in a `[...]` line (for half an hour after the last one; `end` and `reboot` always need

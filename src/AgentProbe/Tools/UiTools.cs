@@ -171,8 +171,22 @@ internal static partial class UiTools
               does for a touch anyway (except for the first one after logon: without this, that tap reached a
               button and did not press it). An app can see that as the mouse arriving there a moment earlier.
             """, TouchAsync),
-        new("drag", "Desktop", "Drag from one position to another", "drag <x1> <y1> <x2> <y2> [--screen] [--no-watch]", DragAsync),
-        new("scroll", "Desktop", "Turn the mouse wheel", "scroll <notches> [x y] [--screen] [--no-watch]     positive = up, negative = down", ScrollAsync),
+        new("drag", "Desktop", "Drag from one position to another", 
+            """
+            drag <x1> <y1> <x2> <y2> [--screen] [--no-watch]
+            drag @<x1>,<y1> @<x2>,<y2>       screen coordinates, exactly as `ui --pos` prints them
+              Presses the left button at the first point, moves to the second in about 0.2 s and lets go. Coordinates
+              are those of `click`: pixels of your latest screenshot, or screen coordinates with --screen or @x,y (both
+              ends are then taken as such). A point outside the desktop or on agentprobe's own window is refused.
+              The answer says what changed on the screen; --no-watch leaves that out. By touch: `touch drag`.
+            """, DragAsync),
+        new("scroll", "Desktop", "Turn the mouse wheel", 
+            """
+            scroll <notches> [x y] [--screen] [--no-watch]     positive = up, negative = down
+              Turns the wheel for the window under the pointer, which need not be the one in front. With x y the pointer is
+              moved there first (pixels of your latest screenshot; screen coordinates with --screen or as @x,y);
+              without, it turns where the pointer happens to be. The answer says what changed.
+            """, ScrollAsync),
         new("type", "Desktop", "Type text into the focused window",
             """
             type <text> [--no-watch]
@@ -190,7 +204,12 @@ internal static partial class UiTools
               letter is its key whatever its case (ctrl+S is ctrl+s), and so is a digit in a shortcut with Ctrl, Alt
               or Win. For text use `type`.
             """, KeyAsync),
-        new("focus", "Desktop", "Bring a window to the foreground", "focus <TITLE|HWND>     exit 1 when Windows did not bring it to the front", FocusAsync),
+        new("focus", "Desktop", "Bring a window to the foreground", 
+            """
+            focus <TITLE|HWND>     exit 1 when Windows did not bring it to the front
+              TITLE is a part of the window's title, HWND its handle as `windows` prints it. On exit 1 the answer names the
+              window that is in front instead: do not go on typing then.
+            """, FocusAsync),
     ];
 
     public static unsafe List<WindowInfo> EnumerateWindows()
