@@ -19,7 +19,7 @@ internal sealed unsafe partial class AudioMeters : IDisposable
         public bool Muted;
         public bool Active;
 
-        public float Peak() => Meter == 0 ? 0 : ReadPeak(Meter);
+        public float Peak() => Meter == 0 ? 0 : ReadPeak(Meter) ?? 0;
 
         public void Refresh()
         {
@@ -40,7 +40,16 @@ internal sealed unsafe partial class AudioMeters : IDisposable
         public nint Device;
         public List<Stream> Streams = [];
 
-        public float Peak() => Meter == 0 ? 0 : ReadPeak(Meter);
+        /// <summary>Its meter stopped answering: it was unplugged, switched off or taken over.</summary>
+        public bool Lost { get; private set; }
+
+        public float Peak()
+        {
+            if (Meter == 0 || Lost) return 0;
+            var peak = ReadPeak(Meter);
+            Lost = peak == null;
+            return peak ?? 0;
+        }
     }
 
     private readonly List<nint> _owned = [];
@@ -157,10 +166,10 @@ internal sealed unsafe partial class AudioMeters : IDisposable
 
     public AudioLoopback? Listen(Endpoint e) => AudioLoopback.Open(e.Device, Activate, _owned.Add);
 
-    private static float ReadPeak(nint meter)
+    private static float? ReadPeak(nint meter)
     {
         float peak;
-        return ((delegate* unmanaged[Stdcall]<nint, float*, int>)Slot(meter, 3))(meter, &peak) == 0 ? peak : 0;
+        return ((delegate* unmanaged[Stdcall]<nint, float*, int>)Slot(meter, 3))(meter, &peak) == 0 ? peak : null;
     }
 
     private static void* Slot(nint com, int index) => (*(void***)com)[index];

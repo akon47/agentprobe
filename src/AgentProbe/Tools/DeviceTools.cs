@@ -514,7 +514,7 @@ internal static unsafe partial class DeviceTools
         if (d.Present && Link(d, present) is { } link) o.WriteLine($"  link      {link}");
         o.WriteLine($"  driver    {(d.Service.Length > 0 ? $"service {d.Service}, " : "")}{(d.DriverProvider.Length > 0 ? d.DriverProvider + " " : "")}{(d.DriverVersion.Length > 0 ? d.DriverVersion : "no driver installed")}" +
                     (d.DriverDate != null ? $" dated {DriverDay(d.DriverDate)}" : "") + (d.DriverInf.Length > 0 ? $", {d.DriverInf}" : "") + (d.Manufacturer.Length > 0 ? $"; made by {d.Manufacturer}" : ""));
-        o.WriteLine($"  dates     installed {Day(d.Installed)}, first installed {Day(d.FirstInstalled)}, last arrived {(d.LastArrival is { } la ? Format.Time(la) : "?")}, last removed {(d.LastRemoval is { } lr ? Format.Time(lr) : "never recorded")}");
+        o.WriteLine($"  dates     installed {Day(d.Installed)}, first installed {Day(d.FirstInstalled)}, last arrived {(d.LastArrival is { } la ? Format.Dated(la) : "?")}, last removed {(d.LastRemoval is { } lr ? Format.Dated(lr) : "never recorded")}");
 
         // Its own events: configured, started, removed, problems while starting.
         var id = d.Id.Replace("'", "");
@@ -527,7 +527,7 @@ internal static unsafe partial class DeviceTools
 
         o.WriteLine("  pnp log   " + (events.Count == 0 ? "no events for it in Kernel-PnP/Configuration"
             : string.Join("; ", events.GroupBy(e => e.Id).OrderByDescending(g => g.Max(e => e.TimeUtc))
-                .Select(g => $"#{g.Key} x{g.Count()} (last {Format.Time(g.Max(e => e.TimeUtc))}: {Format.Clip(g.First().Message, 80)})")) + (events.Count >= 200 ? " (the newest 200 events)" : "")));
+                .Select(g => $"#{g.Key} x{g.Count()} (last {Format.Dated(g.Max(e => e.TimeUtc))}: {Format.Clip(g.First().Message, 80)})")) + (events.Count >= 200 ? " (the newest 200 events)" : "")));
     }
 
     // ------------------------------------------------------------------ drivers

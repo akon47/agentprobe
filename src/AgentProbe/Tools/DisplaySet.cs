@@ -71,12 +71,15 @@ internal static partial class DisplayTools
         }
 
         Changed change;
+        bool earlier;
+        DisplaySwitch.Mode? earlierMode;
+        int? earlierScale;
+        var scaleNow = path != null ? DisplaySwitch.Scale(path)?.now : null;
         lock (Changes)
         {
             // A second change keeps what the display had before the first.
             change = Changes.FirstOrDefault(c => c.Gdi == d.Name) ?? new Changed { Gdi = d.Name };
-            change.Timer?.Dispose();
-            change.Timer = null;
+            (earlier, earlierMode, earlierScale) = (Changes.Contains(change), change.Mode, change.Scale);
             if (change.Mode == null && mode != before) change.Mode = before;
             change.Scale ??= scaleBefore;
             if (!Changes.Contains(change))
@@ -104,9 +107,16 @@ internal static partial class DisplayTools
 
         if (problem != null)
         {
-            var left = Back(change, ctx.Runtime);
-            return ctx.Fail($"display set: {problem}. {(left == null ? "The display is as it was." : left)}");
+            if (!earlier) return ctx.Fail($"display set: {problem}. {Back(change, ctx.Runtime) ?? "The display is as it was."}");
+
+            // What an earlier command of this session changed stays changed, and its --for goes on.
+            if (PutBack(d.Name, before, scaleNow, mode != before) is { } stuck) return ctx.Fail($"display set: {problem}. The display could NOT be put back to what it was before this command: {stuck}. `display reset` puts back what it was before the session");
+            lock (Changes) (change.Mode, change.Scale) = (earlierMode, earlierScale);
+            return ctx.Fail($"display set: {problem}. The display is as it was before this command, with what this session changed earlier (`display reset` puts that back).");
         }
+
+        change.Timer?.Dispose(); // the time of this command counts now, or none
+        change.Timer = null;
 
         if (time is { } wait)
         {
@@ -187,20 +197,28 @@ internal static partial class DisplayTools
         lock (OneAtATime) return BackNow(c, runtime);
     }
 
+    /// <summary>Gives a display a mode and a scale it had. Returns what did not work, or null.</summary>
+    private static string? PutBack(string gdi, DisplaySwitch.Mode? mode, int? scale, bool settle)
+    {
+        string? problem = null;
+        if (mode is { } m && DisplaySwitch.Current(gdi) != m) problem = DisplaySwitch.Set(gdi, m);
+        if (scale is { } s)
+        {
+            if (settle) Thread.Sleep(1000); // the scales on offer follow the resolution
+            var path = DisplayInfo.ActivePaths(out _).FirstOrDefault(p => p.GdiName.Equals(gdi, StringComparison.OrdinalIgnoreCase));
+            if (path == null) problem ??= "the display is not there any more";
+            else if (DisplaySwitch.Scale(path)?.now != s) problem ??= DisplaySwitch.SetScale(path, s);
+        }
+
+        return problem;
+    }
+
     private static string? BackNow(Changed c, TargetRuntime runtime)
     {
         lock (Changes)
             if (!Changes.Contains(c)) return null;
         c.Timer?.Dispose();
-        string? problem = null;
-        if (c.Mode is { } mode && DisplaySwitch.Current(c.Gdi) != mode) problem = DisplaySwitch.Set(c.Gdi, mode);
-        if (c.Scale is { } scale)
-        {
-            if (c.Mode != null) Thread.Sleep(1000);
-            var path = DisplayInfo.ActivePaths(out _).FirstOrDefault(p => p.GdiName.Equals(c.Gdi, StringComparison.OrdinalIgnoreCase));
-            if (path == null) problem ??= "the display is not there any more";
-            else if (DisplaySwitch.Scale(path)?.now != scale) problem ??= DisplaySwitch.SetScale(path, scale);
-        }
+        var problem = PutBack(c.Gdi, c.Mode, c.Scale, c.Mode != null);
 
         // What did not work stays on the list: `display reset` and the end of the session try again.
         if (problem != null) return $"it could NOT be put back as it was: {problem}";

@@ -26,7 +26,7 @@ internal static partial class SensorTools
     private static async Task<int> SensorsAsync(ToolContext ctx, string[] args)
     {
         var a = ArgParser.Parse(args);
-        var since = a.GetDuration("since") ?? TimeSpan.FromDays(7);
+        var since = EventTools.Since(a) ?? TimeSpan.FromDays(7);
         var o = ctx.Out;
 
         var disks = Disks();

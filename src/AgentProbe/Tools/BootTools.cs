@@ -56,7 +56,10 @@ internal sealed class BootSession
     public int WheaBootErrors { get; set; }
 
     /// <summary>A shutdown or restart had begun (1074 or Kernel-Power 109) but the next start says it did not finish.</summary>
-    public bool ShutdownUnderway { get; set; }
+    public bool ShutdownUnderway => ShutdownAskedUtc is { } asked && (LastAliveUtc is not { } alive || asked > alive - TimeSpan.FromMinutes(10));
+
+    /// <summary>When the last shutdown or restart that nobody called off was asked for. Long before the end it has nothing to do with it.</summary>
+    internal DateTime? ShutdownAskedUtc { get; set; }
 
     internal DateTime? CleanEndUtc { get; set; }
 
@@ -114,7 +117,7 @@ internal static class BootHistory
     public static Result Load(TimeSpan since, out string? error)
     {
         var result = new Result { SinceUtc = DateTime.UtcNow - since };
-        var xpath = "*[System[(EventID=12 or EventID=13 or EventID=27 or EventID=41 or EventID=42 or EventID=109 or EventID=1001 or EventID=1074 or EventID=6005 or EventID=6006 or EventID=6008)" +
+        var xpath = "*[System[(EventID=12 or EventID=13 or EventID=27 or EventID=41 or EventID=42 or EventID=109 or EventID=1001 or EventID=1074 or EventID=1075 or EventID=6005 or EventID=6006 or EventID=6008)" +
                     $" and TimeCreated[timediff(@SystemTime) <= {(long)since.TotalMilliseconds}]]]";
         var events = EventTools.Query("System", xpath, 100_000, out error, _ => false, newestFirst: false).Where(Relevant).OrderBy(e => e.TimeUtc).ToList();
         var oldest = EventTools.Query("System", "*", 1, out _, _ => false, newestFirst: false);
@@ -124,25 +127,27 @@ internal static class BootHistory
         // that resets a minute after it started has started twice. Kernel-Boot 27 (the kind of start) and EventLog
         // 6005 come a few seconds after the start they belong to; one that belongs to no start is a start of its
         // own (a fast startup, or a Windows that does not log 12).
-        var starts = new List<(DateTime at, int? type, bool has27, bool has6005)>();
+        var starts = new List<(DateTime at, int? type, bool has27, bool has6005, bool kernel)>();
         foreach (var e in events.Where(e => e.Is(KernelGeneral, 12)))
         {
             var start = DateTime.TryParse(e.Field("StartTime", 6), CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out var t) && Math.Abs((t - e.TimeUtc).TotalMinutes) < 10 ? t : e.TimeUtc;
-            starts.Add((start, null, false, false));
+            starts.Add((start, null, false, false, true));
         }
 
         starts.Sort((x, y) => x.at.CompareTo(y.at));
         void Attach(DateTime at, int? type, bool is27, TimeSpan within)
         {
             var i = starts.FindLastIndex(s => s.at <= at + TimeSpan.FromSeconds(5));
-            if (i >= 0 && at - starts[i].at <= within && !(is27 ? starts[i].has27 : starts[i].has6005))
+            // The event log's service can come long after the kernel (a disk check before it): its first 6005 after a
+            // kernel's start belongs to that start, however late.
+            if (i >= 0 && (at - starts[i].at <= within || (!is27 && starts[i].kernel)) && !(is27 ? starts[i].has27 : starts[i].has6005))
             {
                 var s = starts[i];
-                starts[i] = (s.at, s.type ?? type, s.has27 || is27, s.has6005 || !is27);
+                starts[i] = (s.at, s.type ?? type, s.has27 || is27, s.has6005 || !is27, s.kernel);
                 return;
             }
 
-            starts.Add((at, type, is27, !is27));
+            starts.Add((at, type, is27, !is27, false));
             starts.Sort((x, y) => x.at.CompareTo(y.at));
         }
 
@@ -220,7 +225,11 @@ internal static class BootHistory
                 if (process.EndsWith(')') && process.LastIndexOf(" (", StringComparison.Ordinal) is >= 0 and var bracket) process = process[..bracket];
                 own.By = process.Length > 0 ? Path.GetFileName(process) : null;
                 own.Action ??= e.Field("param5", 4) is { Length: > 0 } type ? type : null;
-                own.ShutdownUnderway = true;
+                own.ShutdownAskedUtc = e.TimeUtc;
+            }
+            else if (e.Is("User32", 1075))
+            {
+                (own.By, own.Action, own.ShutdownAskedUtc) = (null, null, null); // called off (shutdown /a)
             }
             else if (e.Is(KernelPower, 109))
             {
@@ -233,7 +242,7 @@ internal static class BootHistory
                     "6" => "power off",
                     _ => own.Action,
                 };
-                own.ShutdownUnderway = true;
+                own.ShutdownAskedUtc = e.TimeUtc;
             }
             else if (e.Is(KernelPower, 42))
             {
@@ -278,7 +287,7 @@ internal static class BootHistory
         KernelBoot => e.Id == 27,
         KernelPower => e.Id is 41 or 42 or 109,
         "EventLog" => e.Id is 6005 or 6006 or 6008,
-        "User32" => e.Id == 1074,
+        "User32" => e.Id is 1074 or 1075,
         BugcheckProvider => e.Id == 1001,
         _ => false,
     };
@@ -314,14 +323,14 @@ internal static class BootHistory
         if (s.Bugcheck != null) sb.Append($"; BLUE SCREEN, bugcheck {s.Bugcheck}");
         if (s.PowerButton) sb.Append("; the power button was held");
         if (s.SleepInProgress) sb.Append("; while going to sleep or waking");
-        if (s.ShutdownUnderway) sb.Append($"; a {s.Action ?? "shutdown"}{(s.By != null ? $" by {s.By}" : "")} had begun");
+        if (s.ShutdownUnderway) sb.Append($"; a {s.Action ?? "shutdown"}{(s.By != null ? $" by {s.By}" : "")} had begun at {(s.LastAliveUtc is { } la ? Format.TimeAfter(s.ShutdownAskedUtc!.Value, la) : Format.Time(s.ShutdownAskedUtc!.Value))}");
         return sb.ToString();
     }
 
     private static Task<int> BootsAsync(ToolContext ctx, string[] args)
     {
         var a = ArgParser.Parse(args);
-        var since = a.GetDuration("since") ?? TimeSpan.FromDays(30);
+        var since = EventTools.Since(a) ?? TimeSpan.FromDays(30);
         var max = EventTools.AtLeastOne(a, "max", 40);
         var history = Load(since, out var error);
         if (error != null && history.Sessions.Count == 0) return Task.FromResult(ctx.Fail("boots: could not read the System log: " + error));
@@ -497,7 +506,8 @@ internal static class BootHistory
 
     /// <summary>
     /// A line for `triage` when the PC ended unexpectedly in the last 30 days, and what to run about it; also when the
-    /// System log could not be read (to the end), since no line at all means that there was nothing.
+    /// System log could not be read (to the end) or does not go back that far, since no line at all means that there was
+    /// nothing. <paramref name="finding"/> can be null with a line.
     /// </summary>
     public static string? TriageLine(out string? finding)
     {
@@ -508,7 +518,7 @@ internal static class BootHistory
         var unread = error != null ? $"the System log could not be read to the end ({error})" : "";
         if (unexpected.Count == 0)
         {
-            if (error == null) return null;
+            if (error == null) return history.Truncated ? $"resets   none in the System log, which reaches back only to {Format.Dated(history.LogStartsUtc!.Value)}" : null;
             finding = $"{unread}: unexpected shutdowns are not known";
             return $"resets   ? {unread}: whether there were unexpected shutdowns is not known";
         }
@@ -603,16 +613,20 @@ internal static class BootHistory
         const int reportCap = 50_000;
         List<EventRecord> Reports(string name, out string? why) => EventTools.Query("Application",
             $"*[System[Provider[@Name='Windows Error Reporting'] and EventID=1001 and TimeCreated[timediff(@SystemTime) <= {ms}]] and EventData[Data='{name}']]", reportCap, out why, _ => false);
-        string Counted(List<EventRecord> list) => list.Count >= reportCap ? $"{reportCap}+" : list.Count.ToString(CultureInfo.InvariantCulture);
-        var blue = Reports("BlueScreen", out var werError);
-        var live = Reports("LiveKernelEvent", out var liveError);
+
+        // The same report is logged again each time it is queued or sent: counted once, by its id.
+        List<EventRecord> Distinct(List<EventRecord> list) => list.DistinctBy(e => e.Field("ReportId", 19) is { Length: > 0 } id ? id : "#" + e.RecordId, StringComparer.OrdinalIgnoreCase).ToList();
+        var (blueEvents, liveEvents) = (Reports("BlueScreen", out var werError), Reports("LiveKernelEvent", out var liveError));
+        string Counted(List<EventRecord> events, int reports) => (events.Count >= reportCap ? "at least " : "") + reports.ToString(CultureInfo.InvariantCulture);
+        var blue = Distinct(blueEvents);
+        var live = Distinct(liveEvents);
         var byCode = live.GroupBy(e => e.Field("P1", 5) ?? "?").OrderByDescending(g => g.Count()).ToList();
         var codes = byCode.Take(3).Select(g => $"0x{g.Key} x{g.Count()}").Concat(byCode.Count > 3 ? [$"+{byCode.Count - 3} more codes"] : []);
         if (liveError != null) o.WriteLine($"live kernel events: ? the Application log could not be read to the end ({liveError})");
         o.WriteLine($"blue screens recorded: {bugchecked.Count}" + (bugchecked.Count > 0 ? $" ({string.Join(", ", bugchecked.Select(s => s.Bugcheck).Distinct().Take(4))})" : "") +
-                    $"; error reports filed as BlueScreen {(werError != null ? "? (" + werError + ")" : Counted(blue))}");
+                    $"; error reports filed as BlueScreen {(werError != null ? "? (" + werError + ")" : Counted(blueEvents, blue.Count))}");
         if (live.Count > 0)
-            o.WriteLine($"live kernel events: {Counted(live)} error reports (codes {string.Join(", ", codes)}): a driver or device stopped responding and Windows took a dump of the kernel without restarting (0x141 and 0x117 are the display driver)");
+            o.WriteLine($"live kernel events: {Counted(liveEvents, live.Count)} error report{(live.Count == 1 ? "" : "s")} (codes {string.Join(", ", codes)}): a driver or device stopped responding and Windows took a dump of the kernel without restarting (0x141 and 0x117 are the display driver)");
 
         // Dumps, and whether one could have been written.
         var dumps = KernelDumps.Find();
@@ -620,9 +634,9 @@ internal static class BootHistory
         var dumpParts = new List<string>
         {
             dumps.MinidumpError != null ? $"{dumps.MinidumpDir} not listed (needs an elevated target)"
-                : dumps.Minidumps.Count == 0 ? $"{dumps.MinidumpDir} none" : $"{dumps.MinidumpDir} {dumps.Minidumps.Count} (newest {Format.Time(dumps.Minidumps[0].LastWriteTimeUtc)}, {inSpan} in this time)",
-            dumps.MemoryDmp != null ? $"{dumps.MemoryDmpPath} {Format.Bytes(dumps.MemoryDmp.Length)} from {Format.Time(dumps.MemoryDmp.LastWriteTimeUtc)}" : $"{dumps.MemoryDmpPath} none",
-            dumps.LiveError != null ? "LiveKernelReports not listed (needs an elevated target)" : $"LiveKernelReports {dumps.LiveReports.Count}" + (dumps.LiveReports.Count > 0 ? $" (newest {Format.Time(dumps.LiveReports[0].LastWriteTimeUtc)} {dumps.LiveReports[0].Directory?.Name})" : ""),
+                : dumps.Minidumps.Count == 0 ? $"{dumps.MinidumpDir} none" : $"{dumps.MinidumpDir} {dumps.Minidumps.Count} (newest {Format.Dated(dumps.Minidumps[0].LastWriteTimeUtc)}, {inSpan} in this time)",
+            dumps.MemoryDmp != null ? $"{dumps.MemoryDmpPath} {Format.Bytes(dumps.MemoryDmp.Length)} from {Format.Dated(dumps.MemoryDmp.LastWriteTimeUtc)}" : $"{dumps.MemoryDmpPath} none",
+            dumps.LiveError != null ? "LiveKernelReports not listed (needs an elevated target)" : $"LiveKernelReports {dumps.LiveReports.Count}" + (dumps.LiveReports.Count > 0 ? $" (newest {Format.Dated(dumps.LiveReports[0].LastWriteTimeUtc)} {dumps.LiveReports[0].Directory?.Name})" : ""),
         };
         o.WriteLine("kernel dumps: " + string.Join(", ", dumpParts));
         var setup = DumpSetup(out var dumpsOff, out var noPageFile);
@@ -632,7 +646,11 @@ internal static class BootHistory
         string Found(List<EventRecord> list, string? why) => (list.Count > 0 ? Grouped(list) : why == null ? "none" : "?") +
                                                              (list.Count >= most ? $" (only the newest {most} were counted)" : "") + (why != null ? $" (the log could not be read to the end: {why})" : "");
         var volmgr = EventTools.Query("System", $"*[System[Provider[@Name='volmgr'] and (Level=1 or Level=2 or Level=3) and TimeCreated[timediff(@SystemTime) <= {ms}]]]", most, out var volmgrError);
-        o.WriteLine("dump write problems (volmgr warnings and errors): " + Found(volmgr, volmgrError));
+        var volmgrCut = volmgr.Count >= most;
+        var written = volmgr.Where(e => e.Id == 162).ToList(); // "dump file generation succeeded", which Windows logs as an error
+        volmgr.RemoveAll(e => e.Id == 162);
+        o.WriteLine("dump write problems (volmgr warnings and errors): " + Found(volmgr, volmgrError) + (volmgrCut && volmgr.Count < most ? $" (only the newest {most} events were looked at)" : "") +
+                    (written.Count > 0 ? $"; dumps written without a problem (#162): {written.Count}, last {Format.Time(written.Max(e => e.TimeUtc))}" : ""));
         var whea = EventTools.Query("System", $"*[System[Provider[@Name='Microsoft-Windows-WHEA-Logger'] and TimeCreated[timediff(@SystemTime) <= {ms}]]]", most, out var wheaError);
         var wheaErrors = EventTools.Query("Microsoft-Windows-Kernel-WHEA/Errors", $"*[System[TimeCreated[timediff(@SystemTime) <= {ms}]]]", most, out var wheaLogError, _ => false);
         o.WriteLine("hardware errors (WHEA-Logger): " + Found(whea, wheaError) +
@@ -643,7 +661,7 @@ internal static class BootHistory
         if (File.Exists(srt))
         {
             var ran = File.GetLastWriteTimeUtc(srt);
-            o.WriteLine($"startup repair: last ran {Format.Time(ran)}{(ran < history.SinceUtc ? " (before this time span)" : "")}: `read {srt}`. Its screen is blue too, and a person can take it for a blue screen");
+            o.WriteLine($"startup repair: last ran {Format.Dated(ran)}{(ran < history.SinceUtc ? " (before this time span)" : "")}: `read {srt}`. Its screen is blue too, and a person can take it for a blue screen");
         }
 
         // What it adds up to, and what it cannot rule out.
@@ -707,8 +725,11 @@ internal static class BootHistory
 
         using var mm = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management");
         var existing = (mm?.GetValue("ExistingPageFiles") as string[] ?? []).Select(p => p.Replace(@"\??\", "")).ToList();
-        var setting = (mm?.GetValue("PagingFiles") as string[] ?? []).FirstOrDefault(p => p.Trim().Length > 0) ?? "";
         var boot = Path.GetPathRoot(Environment.SystemDirectory) ?? @"C:\";
+
+        // One line per page file: "C:\pagefile.sys 1000 2000"; "?:\pagefile.sys" leaves drive and size to Windows.
+        var settings = (mm?.GetValue("PagingFiles") as string[] ?? []).Select(p => p.Trim()).ToList();
+        var setting = settings.FirstOrDefault(p => p.StartsWith(boot, StringComparison.OrdinalIgnoreCase)) ?? settings.FirstOrDefault(p => p.StartsWith("?:", StringComparison.Ordinal));
         var onBoot = existing.FirstOrDefault(p => p.StartsWith(boot, StringComparison.OrdinalIgnoreCase));
         noPageFile = onBoot == null && dedicated == null && !off;
         string page;
@@ -725,7 +746,8 @@ internal static class BootHistory
                 // size unknown
             }
 
-            var managed = setting.StartsWith("?:", StringComparison.Ordinal) || setting.EndsWith(" 0 0", StringComparison.Ordinal) || setting.Split(' ').Length == 1 ? "system managed" : $"set to {string.Join("-", setting.Split(' ').Skip(1))} MB";
+            var managed = setting == null ? "the settings have none on this drive any more: it goes at the next start"
+                : setting.StartsWith("?:", StringComparison.Ordinal) || setting.EndsWith(" 0 0", StringComparison.Ordinal) || setting.Split(' ').Length == 1 ? "system managed" : $"set to {string.Join("-", setting.Split(' ').Skip(1))} MB";
             page = $"page file {onBoot}{(size >= 0 ? " " + Format.Bytes(size) + " now" : "")} ({managed})";
         }
         else

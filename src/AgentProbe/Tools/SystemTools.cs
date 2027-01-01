@@ -50,6 +50,7 @@ internal static partial class SystemTools
             reg <key> [--depth 1] [--grep REGEX]
               e.g. reg HKLM\SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full
               Use --view 32 for the 32-bit (WOW6432Node) view (64 is the default).
+              --grep looks through whole values, also where a long one is cut in the output.
               HKLM/SOFTWARE/MyApp works too; a / in a path written with \ belongs to a key's name (...\MIME\text/html).
             """, RegAsync) { Quiet = true },
         new("svc", "System", "Windows services: state, start type, process",
@@ -62,6 +63,7 @@ internal static partial class SystemTools
               --save NAME remembers the snapshot on the target; --diff NAME prints only what changed since
               (run it before and after an installer, an update or a reboot). A --dir or --reg that does not exist is
               an error; with --save and --diff it is said, and counts as empty (what an installer is about to make).
+              A long value is cut and ends with [sha256 ...], which differs when what was cut differs.
               To compare two PCs use: agentprobe compare <target-a> <target-b|local>
             """, EnvSnapAsync) { Quiet = true },
     ];
@@ -554,6 +556,7 @@ internal static partial class SystemTools
         var windows = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
         string Owner(string tag)
         {
+            if (!PoolTags.Searchable(tag)) return "(too short a tag to search for)";
             if (!owners.TryGetValue(tag, out var list) || list.Count == 0) return searched < files.Count ? "?" : "-";
             return string.Join(" ", list.Take(3)) + (list.Count > 3 ? $" +{list.Count - 3}" : "");
         }
@@ -664,7 +667,7 @@ internal static partial class SystemTools
         if (BootHistory.TriageLine(out var resetFinding) is { } resets)
         {
             o.WriteLine(resets);
-            findings.Add(resetFinding!);
+            if (resetFinding != null) findings.Add(resetFinding);
         }
 
         var crashes = EventTools.Crashes(TimeSpan.FromHours(24), 5, null, out var moreCrashes, out var crashProblem);
@@ -674,6 +677,8 @@ internal static partial class SystemTools
             foreach (var c in crashes) o.WriteLine("  " + c);
             findings.Add("recent crashes: `crashes` for details and dump files, `events --level error` for context");
         }
+
+        if (!moreCrashes && EventTools.Reach(DateTime.UtcNow.AddHours(-24), ["Application"]) is { } crashReach) o.WriteLine($"crashes  {(crashes.Count > 0 ? "! " : "none seen in the last 24h; ! ")}{crashReach}");
 
         // A log that could not be read is an error, never "nothing found".
         if (crashProblem != null) o.WriteLine($"crashes  ? the Application log was not read to the end ({crashProblem}): there may be {(crashes.Count > 0 ? "more" : "crashes that are not listed")}");
@@ -855,12 +860,36 @@ internal static partial class SystemTools
         return (sub.Length == 0 ? root : root.OpenSubKey(sub), spec);
     }
 
-    private static string RegValue(object? v) => v switch
+    /// <summary>A value as text. <paramref name="whole"/>: nothing left out, to search or compare it; else long binary data is cut.</summary>
+    private static string RegValue(RegistryKey key, string name, bool whole)
     {
-        null => "",
+        if (key.GetValue(name, null, RegistryValueOptions.DoNotExpandEnvironmentNames) is { } v) return RegValue(v, whole);
+
+        // .NET reads only the usual types and gives nothing for the others: not the same as an empty value.
+        var (type, data) = RawValue(key, name);
+        var kind = type switch { 6 => "REG_LINK", 8 => "REG_RESOURCE_LIST", 9 => "REG_FULL_RESOURCE_DESCRIPTOR", 10 => "REG_RESOURCE_REQUIREMENTS_LIST", _ => $"type {type}" };
+        return data == null ? "(could not be read)" : data.Length == 0 ? $"({kind}, empty)" : $"({kind}) {RegValue(data, whole)}";
+    }
+
+    private static unsafe (uint type, byte[]? data) RawValue(RegistryKey key, string name)
+    {
+        uint size = 0;
+        if (RegQueryValueExW(key.Handle.DangerousGetHandle(), name, 0, out var type, null, ref size) != 0) return (type, null);
+        var data = new byte[size];
+        fixed (byte* p = data)
+            if (size > 0 && RegQueryValueExW(key.Handle.DangerousGetHandle(), name, 0, out type, p, ref size) != 0) return (type, null);
+        return (type, data[..(int)Math.Min(size, (uint)data.Length)]);
+    }
+
+    [System.Runtime.InteropServices.LibraryImport("advapi32.dll", StringMarshalling = System.Runtime.InteropServices.StringMarshalling.Utf16)]
+    private static unsafe partial int RegQueryValueExW(nint key, string name, nint reserved, out uint type, byte* data, ref uint size);
+
+    private static string RegValue(object v, bool whole) => v switch
+    {
         string[] arr => string.Join(" | ", arr),
-        byte[] b => b.Length <= 32 ? Convert.ToHexString(b) : $"{Convert.ToHexString(b, 0, 32)}… ({b.Length} bytes)",
+        byte[] b => whole || b.Length <= 32 ? Convert.ToHexString(b) : $"{Convert.ToHexString(b, 0, 32)}… ({b.Length} bytes)",
         int i => $"{(uint)i} (0x{(uint)i:X})", // REG_DWORD is unsigned
+        long l => $"{(ulong)l} (0x{(ulong)l:X})", // and so is REG_QWORD
         _ => Convert.ToString(v, CultureInfo.InvariantCulture) ?? "",
     };
 
@@ -874,26 +903,51 @@ internal static partial class SystemTools
             "32" => RegistryView.Registry32,
             var other => throw new UsageException($"--view wants 32 or 64; '{other}' is not one. Nothing was done."),
         };
-        _ = EventTools.Pattern(a); // a pattern that cannot be read is refused, not answered with nothing
+        var re = EventTools.Pattern(a); // a pattern that cannot be read is refused, not answered with nothing
         var (key, path) = OpenKey(string.Join(' ', a.Positionals), view);
         if (key == null) return Task.FromResult(ctx.Fail($"reg: {path} does not exist (or the hive name is unknown){(path.Contains('/') ? "; tried with / as a part of a key's name and as a separator" : "")}."));
         using var opened = key;
-        var sb = new StringBuilder();
-        DumpKey(key, path, a.GetInt("depth", 1), sb, 0);
-        ctx.Out.Write(TextFilter.Apply(sb.ToString(), a.Get("grep"), null, null, ctx.Err));
+        var lines = new RegLines(re);
+        DumpKey(key, path, a.GetInt("depth", 1), lines, 0);
+        ctx.Out.Write(lines.Text.Length > 0 ? lines.Text.ToString() : $"no match in {lines.Count} lines (--depth goes further down)\n");
         return Task.FromResult(0);
     }
 
-    private static void DumpKey(RegistryKey key, string path, int depth, StringBuilder sb, int level)
+    /// <summary>The lines of `reg`. --grep looks at each as it is in the registry, not as it was cut for the output.</summary>
+    private sealed class RegLines(System.Text.RegularExpressions.Regex? re)
+    {
+        public StringBuilder Text { get; } = new();
+
+        public int Count { get; private set; }
+
+        public void Add(string start, string shown, string whole, int most)
+        {
+            Count++;
+            var line = start + Format.Clip(shown, most);
+            if (re != null && !re.IsMatch(line))
+            {
+                whole = start + Format.Clip(whole, int.MaxValue); // on one line, as it is printed
+                if (re.Match(whole) is not { Success: true } m) return;
+                var from = Math.Max(0, m.Index - 20);
+                line += $" [matches further on: …{whole.Substring(from, Math.Min(whole.Length - from, Math.Min(m.Length, 100) + 40))}…]";
+            }
+
+            Text.Append(line).Append('\n');
+        }
+
+        public void Add(string line) => Add(line, "", "", 0);
+    }
+
+    private static void DumpKey(RegistryKey key, string path, int depth, RegLines lines, int level)
     {
         var pad = new string(' ', level * 2);
-        sb.Append(pad).Append('[').Append(level == 0 ? path : path[(path.LastIndexOf('\\') + 1)..]).Append("]\n");
+        lines.Add($"{pad}[{(level == 0 ? path : path[(path.LastIndexOf('\\') + 1)..])}]");
         foreach (var name in key.GetValueNames().OrderBy(n => n, StringComparer.OrdinalIgnoreCase))
-            sb.Append(pad).Append("  ").Append(name.Length == 0 ? "(default)" : name).Append(" = ").Append(Format.Clip(RegValue(key.GetValue(name, null, RegistryValueOptions.DoNotExpandEnvironmentNames)), 400)).Append('\n');
+            lines.Add($"{pad}  {(name.Length == 0 ? "(default)" : name)} = ", RegValue(key, name, whole: false), RegValue(key, name, whole: true), 400);
         var subs = key.GetSubKeyNames();
         if (depth <= 0)
         {
-            if (subs.Length > 0) sb.Append(pad).Append($"  ({subs.Length} subkeys: {Format.Clip(string.Join(", ", subs), 300)})\n");
+            if (subs.Length > 0) lines.Add($"{pad}  ({subs.Length} subkeys: ", Format.Clip(string.Join(", ", subs), 300) + ")", string.Join(", ", subs) + ")", int.MaxValue);
             return;
         }
 
@@ -902,11 +956,11 @@ internal static partial class SystemTools
             try
             {
                 using var sub = key.OpenSubKey(s);
-                if (sub != null) DumpKey(sub, path + "\\" + s, depth - 1, sb, level + 1);
+                if (sub != null) DumpKey(sub, path + "\\" + s, depth - 1, lines, level + 1);
             }
             catch (System.Security.SecurityException)
             {
-                sb.Append(pad).Append("  [").Append(s).Append("] (access denied)\n");
+                lines.Add($"{pad}  [{s}] (access denied)");
             }
         }
     }
@@ -1038,7 +1092,7 @@ internal static partial class SystemTools
                 }
                 else
                 {
-                    s[$"env/{scope}/{name}"] = Format.Clip(value, 300);
+                    s[$"env/{scope}/{name}"] = Kept(value, value, 300);
                 }
             }
         }
@@ -1052,7 +1106,9 @@ internal static partial class SystemTools
             {
                 using var k = uninstall.OpenSubKey(sub);
                 if (k?.GetValue("DisplayName") is not string name || k.GetValue("SystemComponent") is 1) continue;
-                s[$"program/{name}{tag}"] = k.GetValue("DisplayVersion") as string ?? "?";
+                var program = $"program/{name}{tag}";
+                var version = k.GetValue("DisplayVersion") as string ?? "?";
+                s[program] = s.TryGetValue(program, out var others) ? string.Join(", ", others.Split(", ").Append(version).Order(StringComparer.Ordinal)) : version; // two of one name are both there
             }
         }
 
@@ -1061,7 +1117,7 @@ internal static partial class SystemTools
         {
             using var run = hive.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Run");
             if (run == null) continue;
-            foreach (var v in run.GetValueNames()) s[$"autorun/{tag}/{v}"] = Format.Clip(run.GetValue(v) as string, 200);
+            foreach (var v in run.GetValueNames()) s[$"autorun/{tag}/{v}"] = Fact(run, v, 200);
         }
 
         if (dir != null && !Directory.Exists(dir)) missing.Add(File.Exists(dir) ? $"--dir {dir} is a file, not a folder" : $"--dir {dir} does not exist on the target");
@@ -1114,11 +1170,35 @@ internal static partial class SystemTools
         return s;
     }
 
+    private const string CutMark = " [sha256 ";
+
+    /// <summary>A value of a snapshot: whole, or cut with a hash of all of it, so that two that differ only in what was cut are not the same.</summary>
+    private static string Kept(string shown, string whole, int most)
+    {
+        var clipped = Format.Clip(shown, most);
+        return clipped == whole ? whole : clipped + CutMark + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(whole)), 0, 6) + "]";
+    }
+
+    /// <summary>A registry value as it is stored: %NAME% is not filled in, and a type that would be filled in is said.</summary>
+    private static string Fact(RegistryKey key, string name, int most)
+        => Kept(RegValue(key, name, whole: false), RegValue(key, name, whole: true), most) + (key.GetValue(name, null, RegistryValueOptions.DoNotExpandEnvironmentNames) is string && key.GetValueKind(name) == RegistryValueKind.ExpandString ? " (REG_EXPAND_SZ)" : "");
+
+    /// <summary>What --grep did not find, or could not look at, in a snapshot's lines: null when there is nothing to say.</summary>
+    private static string? NotFound(string text, string found, string? grep)
+    {
+        if (grep == null) return null;
+        static List<string> Lines(string t) => t.Split('\n', StringSplitOptions.RemoveEmptyEntries).ToList();
+        var all = Lines(text);
+        var cut = all.Count(l => l.Contains(CutMark, StringComparison.Ordinal)) - Lines(found).Count(l => l.Contains(CutMark, StringComparison.Ordinal));
+        var unseen = cut > 0 ? $"{cut} long value{(cut == 1 ? " was" : "s were")} searched only as far as a snapshot keeps them" : "";
+        return found.Length == 0 ? $"--grep: no match in {all.Count} lines{(cut > 0 ? "; " + unseen : "")}" : cut > 0 ? $"--grep: {unseen}" : null;
+    }
+
     private static void SnapKey(RegistryKey key, string path, SortedDictionary<string, string> s, int depth, ref int deeper, ref int denied)
     {
         if (depth > MostRegDepth) deeper++;
         if (depth > MostRegDepth || s.Count > MostFacts) return;
-        foreach (var name in key.GetValueNames()) s[$"{path}\\{(name.Length == 0 ? "(default)" : name)}"] = Format.Clip(RegValue(key.GetValue(name)), 300);
+        foreach (var name in key.GetValueNames()) s[$"{path}\\{(name.Length == 0 ? "(default)" : name)}"] = Fact(key, name, 300);
         foreach (var sub in key.GetSubKeyNames())
         {
             try
@@ -1183,7 +1263,10 @@ internal static partial class SystemTools
             if (old == null) return Task.FromResult(ctx.Fail($"envsnap: no saved snapshot '{diffName}' (snapshots do not survive a reboot of the target)."));
             var lines = Diff(old, snap, "before", "now");
             ctx.Out.WriteLine(lines.Count == 0 ? $"no differences{left}" : $"{lines.Count} differences since '{diffName}'{left}:");
-            ctx.Out.Write(TextFilter.Apply(string.Join('\n', lines) + (lines.Count > 0 ? "\n" : ""), a.Get("grep"), null, null, ctx.Err));
+            var changed = string.Join('\n', lines) + (lines.Count > 0 ? "\n" : "");
+            var matching = TextFilter.Apply(changed, a.Get("grep"), null, null, ctx.Err);
+            ctx.Out.Write(matching);
+            if (lines.Count > 0 && NotFound(changed, matching, a.Get("grep")) is { } not) ctx.Out.WriteLine(not);
             return Task.FromResult(0);
         }
 
@@ -1194,7 +1277,9 @@ internal static partial class SystemTools
         var tabs = a.Has("tabs");
         if (tabs) sb.Append("#tabs\n");
         foreach (var (k, v) in snap) sb.Append(tabs ? k.Replace('\t', ' ') : k).Append(tabs ? '\t' : '=').Append(v).Append('\n');
-        ctx.Out.Write(TextFilter.Apply(sb.ToString(), a.Get("grep"), null, null, ctx.Err));
+        var facts = TextFilter.Apply(sb.ToString(), a.Get("grep"), null, null, ctx.Err);
+        ctx.Out.Write(facts);
+        if (!tabs && NotFound(sb.ToString(), facts, a.Get("grep")) is { } missed) ctx.Err.WriteLine(missed); // not a fact: not on stdout
         return Task.FromResult(0);
     }
 }

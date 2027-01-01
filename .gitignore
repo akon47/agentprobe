@@ -9,3 +9,5 @@ publish/
 *.etl
 *.log
 screenshot-*.png
+# never commit a private key (signing/new-update-key.ps1 -ReserveKeyFile)
+*.key

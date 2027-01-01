@@ -37,7 +37,8 @@ internal static class FirewallTools
                                      out and in are refused, as with the cable pulled for that one program
                                      (127.0.0.1 keeps working). Connections that are already open stay open.
                                      `firewall unblock <exe>` or the end of the session takes it back.
-            firewall show <exe>      the inbound rules that exist for that program, and what they do
+            firewall show <exe>      the inbound rules for that program in this PC's own firewall store, and what they do
+                                     (not the rules for a port or for every program, nor those of group policy)
             firewall leftovers       the rules in this PC's local firewall rule store for programs in agentprobe
                                      workspaces. After prompts were closed, block rules for those programs were
                                      found there: a closed prompt does not take them back.
@@ -74,13 +75,24 @@ internal static class FirewallTools
             if (Blocks.ContainsKey(name)) return ctx.Fail($"firewall block: this session already blocks {path}; `firewall unblock` takes it back.");
         }
 
-        lock (ctx.Runtime.SessionFirewallRules) ctx.Runtime.SessionFirewallRules.Add(name); // this session's own: gone again at its end, so not a leftover
+        bool fresh;
+        lock (ctx.Runtime.SessionFirewallRules) fresh = ctx.Runtime.SessionFirewallRules.Add(name); // this session's own: gone again at its end, so not a leftover
         foreach (var dir in new[] { "out", "in" })
         {
             var (code, text) = await RunAsync(ctx, "netsh.exe", $"advfirewall firewall add rule name=\"{name}\" dir={dir} action=block program=\"{path}\" enable=yes profile=any");
             if (code == 0) continue;
-            RunBlocking("netsh.exe", $"advfirewall firewall delete rule name=\"{name}\"");
-            return ctx.Fail($"firewall block: the rule could not be added (netsh exit {code}): {text.Trim()}. Nothing was changed.");
+            var left = "Nothing was changed.";
+            try
+            {
+                DeleteRule(name); // the rule for the other direction, when that one was added
+            }
+            catch (InvalidOperationException)
+            {
+                left = $"It is not known whether a block rule \"{name}\" is left: it could not be removed.";
+            }
+
+            if (fresh) lock (ctx.Runtime.SessionFirewallRules) ctx.Runtime.SessionFirewallRules.Remove(name); // not made: what is left of it is a leftover
+            return ctx.Fail($"firewall block: the rule could not be added (netsh exit {code}): {text.Trim().TrimEnd('.')}. {left}");
         }
 
         Action remove = () =>
@@ -113,7 +125,7 @@ internal static class FirewallTools
         if (verb == "dismiss") return a.Positionals.Count > 1 ? Dismiss(ctx, a.Positionals[1]) : DismissAll(ctx);
 
         var path = ctx.Runtime.ResolvePath(a.Positionals[1]);
-        if (!File.Exists(path)) return ctx.Fail($"firewall {verb}: {path} does not exist on the target.");
+        if (verb != "unblock" && !File.Exists(path)) return ctx.Fail($"firewall {verb}: {path} does not exist on the target."); // a program that was deleted can still be blocked
         if (verb is "block" or "unblock") return await BlockAsync(ctx, path, verb == "block");
         var (found, rules) = await RulesAsync(ctx, path);
         if (!found) return ctx.Fail($"firewall {verb}: could not read the firewall rules: {rules.FirstOrDefault().name}");
@@ -122,7 +134,7 @@ internal static class FirewallTools
         {
             if (rules.Count == 0)
             {
-                ctx.Out.WriteLine($"no inbound rule for {path}: other PCs cannot connect to it (127.0.0.1 works), and Windows asks the person at the PC the first time it listens.");
+                ctx.Out.WriteLine($"no inbound rule for {path} in this PC's own firewall rules: unless a rule for a port, for every program or from group policy lets them in (not looked at), other PCs cannot connect to it (127.0.0.1 works), and Windows asks the person at the PC the first time it listens.");
                 return 0;
             }
 
@@ -218,6 +230,9 @@ internal static class FirewallTools
     private const string AfterClosing = "Nothing was allowed. Windows may keep block rules for that program's path all the same (seen after prompts were closed this way; `firewall leftovers` lists them, removing them needs administrator rights), and may ask again when the program listens the next time: " +
                                         "`firewall dismiss --auto` closes every further prompt of this session, `firewall allow <exe>` prevents them on an elevated target.";
 
+    /// <summary>What the end of the session does about `dismiss --auto`; taken off its list when that is switched off.</summary>
+    private static Action? _stopAuto;
+
     /// <summary><c>firewall dismiss --auto</c>: a watch for the rest of the session that closes such prompts as they appear.</summary>
     private static int Auto(ToolContext ctx, bool off)
     {
@@ -226,6 +241,7 @@ internal static class FirewallTools
         {
             var was = Interlocked.Exchange(ref runtime.PromptWatch, null);
             was?.Cancel();
+            if (Interlocked.Exchange(ref _stopAuto, null) is { } undo) runtime.RemoveUndo(undo);
             if (was != null) runtime.Audit.Write("firewall: prompts are no longer closed automatically");
             ctx.Out.WriteLine(was != null ? $"prompts are no longer closed automatically ({runtime.PromptsClosed} were closed in this session)" : "it was not on");
             return 0;
@@ -243,7 +259,9 @@ internal static class FirewallTools
 
         // Reverted with everything else the session changed: at its end, and before a reboot or an update (which
         // then say so), since the watch does not carry over to the next start of agentprobe.
-        runtime.AddUndo("closing firewall prompts automatically", () => Interlocked.Exchange(ref runtime.PromptWatch, null)?.Cancel());
+        Action stop = () => Interlocked.Exchange(ref runtime.PromptWatch, null)?.Cancel();
+        if (Interlocked.Exchange(ref _stopAuto, stop) is { } old) runtime.RemoveUndo(old); // of a watch that ended by itself
+        runtime.AddUndo("closing firewall prompts automatically", stop);
         _ = Task.Run(async () =>
         {
             try
@@ -488,12 +506,36 @@ internal static class FirewallTools
     private static string RuleName(string path) =>
         $"agentprobe session {Path.GetFileName(path)} {Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(path.ToUpperInvariant())), 0, 4)}";
 
+    /// <summary>
+    /// A program's path in every spelling the local rule store has of it. Windows keeps "%SystemRoot%\system32\x.exe" as
+    /// it was written, and its cmdlets compare that letter by letter with the path they are asked for.
+    /// </summary>
+    private static List<string> Spellings(string path)
+    {
+        var all = new List<string> { path };
+        try
+        {
+            using var key = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\FirewallRules");
+            foreach (var id in key?.GetValueNames() ?? [])
+            {
+                if ((key!.GetValue(id) as string)?.Split('|').FirstOrDefault(f => f.StartsWith("App=", StringComparison.OrdinalIgnoreCase)) is { } app
+                    && Environment.ExpandEnvironmentVariables(app[4..]).Equals(path, StringComparison.OrdinalIgnoreCase)) all.Add(app[4..]);
+            }
+        }
+        catch (Exception ex) when (ex is System.Security.SecurityException or UnauthorizedAccessException or IOException)
+        {
+            // asked by the plain path alone
+        }
+
+        return all.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+    }
+
     /// <summary>The inbound rules for one program. Read through the firewall cmdlets: their output does not depend on the display language.</summary>
     private static async Task<(bool ok, List<(string name, string display, bool block, bool enabled)> rules)> RulesAsync(ToolContext ctx, string path)
     {
         // "No rule for that program" is an ordinary answer, not a failure: only the DONE line at the end says that
         // the rules were really read.
-        var script = "$ProgressPreference='SilentlyContinue'; $filters = @(Get-NetFirewallApplicationFilter -Program " + Shell.PsLiteral(path) + " -ErrorAction SilentlyContinue); " +
+        var script = "$ProgressPreference='SilentlyContinue'; $filters = @(" + string.Join(", ", Spellings(path).Select(Shell.PsLiteral)) + " | ForEach-Object { Get-NetFirewallApplicationFilter -Program $_ -ErrorAction SilentlyContinue }); " +
                      "foreach ($f in $filters) { $r = $f | Get-NetFirewallRule; if ($r.Direction -eq 'Inbound') { 'RULE|' + $r.Name + '|' + $r.Action + '|' + $r.Enabled + '|' + $r.DisplayName } }; 'DONE'; exit 0";
         var (code, text, errors) = await RunBothAsync(ctx, "powershell.exe", "-NoProfile -NonInteractive -EncodedCommand " + Convert.ToBase64String(Encoding.Unicode.GetBytes(script)));
         var rules = new List<(string, string, bool, bool)>();

@@ -21,7 +21,7 @@ internal static unsafe partial class CrashNotes
         try
         {
             var since = runtime.CrashesSeenUtc;
-            var xpath = $"*[System[(EventID=1000 or EventID=1002 or EventID=1026) and TimeCreated[@SystemTime>'{since.ToString("yyyy-MM-ddTHH:mm:ss.fffffffZ", System.Globalization.CultureInfo.InvariantCulture)}']]]";
+            var xpath = $"*[System[(EventID=1000 or EventID=1002 or (Provider[@Name='.NET Runtime'] and (EventID=1023 or EventID=1025 or EventID=1026))) and TimeCreated[@SystemTime>'{since.ToString("yyyy-MM-ddTHH:mm:ss.fffffffZ", System.Globalization.CultureInfo.InvariantCulture)}']]]";
             var xml = Query("Application", xpath, 8);
             if (xml.Length == 0) return;
             var events = EventTools.Parse(xml, "Application").Where(e => e.TimeUtc > since).OrderBy(e => e.TimeUtc).ToList();

@@ -35,6 +35,11 @@ param(
 $ErrorActionPreference = 'Stop'
 
 if (-not (Get-Command gh -ErrorAction SilentlyContinue)) { throw 'This needs the gh command line (https://cli.github.com).' }
+# A path as it is meant: from the folder this shell is in. .NET would take it from the folder the shell was started in,
+# which `cd` does not change.
+function Get-FullPath([string]$path) { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($path) }
+$KeysDir = Get-FullPath $KeysDir
+if ($ReserveKeyFile) { $ReserveKeyFile = Get-FullPath $ReserveKeyFile }
 function Get-PlainText($s) { [Runtime.InteropServices.Marshal]::PtrToStringBSTR([Runtime.InteropServices.Marshal]::SecureStringToBSTR($s)) }
 
 # Bytes straight into gh's standard input: a string sent through a PowerShell pipe can get a byte-order mark.
@@ -78,11 +83,11 @@ if ($Name -notmatch '^[A-Za-z0-9_-]+$') { throw 'A name has letters, digits, - a
 New-Item -ItemType Directory -Force $KeysDir | Out-Null
 $publicFile = Join-Path $KeysDir "$Name.pub"
 $reservePublic = Join-Path $KeysDir "$Name-reserve.pub"
-foreach ($there in @($publicFile) + @(if ($ReserveKeyFile) { $reservePublic; $ReserveKeyFile })) { if (Test-Path $there) { throw "Already there: $there. Existing keys are never overwritten; give another -Name." } }
+foreach ($there in @($publicFile) + @(if ($ReserveKeyFile) { $reservePublic; $ReserveKeyFile })) { if (Test-Path -LiteralPath $there) { throw "Already there: $there. Existing keys are never overwritten; give another -Name." } }
 
 # Asked before anything is made: stopping at the password later would leave half of it done.
 if ($ReserveKeyFile) {
-    if (-not (Test-Path (Split-Path ([IO.Path]::GetFullPath($ReserveKeyFile))))) { throw "The folder for $ReserveKeyFile does not exist. Nothing was made." }
+    if (-not (Test-Path -LiteralPath ([IO.Path]::GetDirectoryName($ReserveKeyFile)))) { throw "The folder for $ReserveKeyFile does not exist. Nothing was made." }
     if (-not $ReservePassword) {
         $ReservePassword = Read-Host 'Password for the reserve key file (8 characters or more)' -AsSecureString
         if ((Get-PlainText $ReservePassword) -cne (Get-PlainText (Read-Host 'Once more' -AsSecureString))) { throw 'The passwords differ. Nothing was made.' }
