@@ -149,9 +149,17 @@ internal static partial class InspectTools
             if (NativeSamples(process, length, clocks, profile, wow, ctx.Ct, out how) is { } problem) return ctx.Fail($"stacks --sample: {problem}");
         }
 
-        if (Win32.HasEnded(process, out _) && clocks.Ended == 0) clocks.Look(); // it ended right after the last one
+        // It ended right after the last look, or is ending: Windows gives the exit code first, and the time only when the last
+        // thread is gone.
+        var gone = Win32.HasEnded(process, out _);
+        for (var wait = 0; gone && clocks.Ended == 0 && wait < 200; wait++)
+        {
+            if (wait > 0) Thread.Sleep(10);
+            if (wait == 0 || (Win32.GetProcessTimes(process, out _, out var exit, out _, out _) && exit != 0)) clocks.Look();
+        }
+
         var (used, over) = clocks.Time;
-        var ended = clocks.Ended != 0 ? $"; then it ENDED (at {DateTime.FromFileTimeUtc(clocks.Ended).ToLocalTime().ToString("HH:mm:ss", System.Globalization.CultureInfo.InvariantCulture)})" : "";
+        var ended = clocks.Ended != 0 ? $"; then it ENDED (at {DateTime.FromFileTimeUtc(clocks.Ended).ToLocalTime().ToString("HH:mm:ss", System.Globalization.CultureInfo.InvariantCulture)})" : gone ? "; then it ENDED" : "";
         var cpu = used / (double)Math.Max(1, over.Ticks) * 100;
 
         // What the whole process used against what the looks could give to a function: threads that had ended or waited
