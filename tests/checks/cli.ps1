@@ -164,7 +164,8 @@ try {
 
     $round = cWrite 'round.txt' 'exec Write-Output 1'
     $r = AP run $round --no-evidence --on 'clia,clib' --repeat 2 --watch ApVerifyNone
-    Check 'run --on --repeat --watch: a PC that passed has its rounds'' times and its watch report, too' ($r.Code -eq 0 -and $r.Out -match '(?s)\[clia\]\na round took .*watching ApVerifyNone.*\[clib\]\na round took .*watching ApVerifyNone') $r.Out
+    # Two PCs that took exactly as long give the same text, which is printed once for both.
+    Check 'run --on --repeat --watch: a PC that passed has its rounds'' times and its watch report, too' ($r.Code -eq 0 -and $r.Out -match '(?s)(\[clia\]\na round took .*watching ApVerifyNone.*\[clib\]|\[clia, clib\])\na round took .*watching ApVerifyNone') $r.Out
     [void](AP -t clib watch start ApVerifyMine); $r = AP -t clib run $round --no-evidence --repeat 2 --watch ApVerifyNone; $r2 = AP -t clib watch; $r3 = AP -t clib watch start ApVerifyOther; [void](AP -t clib watch stop)
     Check 'run --watch does not end a watch that is running: it says so and runs nothing; watch start says that it ends one' ($r.Code -ne 0 -and $r.Out -match 'running already \(of ApVerifyMine.*Nothing was run' -and $r2.Code -eq 0 -and $r2.Out -match 'watching ApVerifyMine' -and $r3.Out -match 'of ApVerifyMine.* has ended') "$($r.Out)`n$($r2.Out)`n$($r3.Out)"
 

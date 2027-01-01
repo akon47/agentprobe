@@ -3968,7 +3968,7 @@ $t.Add_Tick({ if (Test-Path '__WORK__\rec-go.txt') { $script:t.Stop(); $script:l
                 Wait-Until { (AP -t verify record).Out -match 'a picture again' }
                 $r = AP -t verify record
                 Check 'record: looks without a picture are counted in the first line and marked in the timeline' (($r.Out -split "`n")[0] -match '\d+ of \d+ looks got no picture' -and $r.Out -match '(?m)s  ! no picture from here on \(the window is minimized\)' -and $r.Out -match '(?m)s  ! a picture again, after \d+ look' -and $r.Out -notmatch 'nothing changed in what was recorded') $r.Out
-                Set-Content "$quietGo.flash" 'go'; Wait-Until { (AP -t verify record).Out -match '(?m)s  changed.*of the picture|changed its size' }
+                Set-Content "$quietGo.flash" 'go'; Wait-Until { (AP -t verify record).Out -match '(?m)s  changed.*: 100(\.0)?% of the picture|changed its size' }   # not the title bar, which is drawn anew as the window comes back
                 $r = AP -t verify record stop -o (Join-Path $work 'rec-flash')
                 Check 'record: a window that changes all over is a change of 100% of the picture, not a new size' ($r.Out -match '(?m)s  changed.*: 100(\.0)?% of the picture' -and $r.Out -notmatch 'changed its size') $r.Out
 

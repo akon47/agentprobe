@@ -87,7 +87,8 @@ try {
     $psi = New-Object System.Diagnostics.ProcessStartInfo 'powershell.exe', "-NoProfile -ExecutionPolicy Bypass -File `"$db\host.ps1`""
     $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
     $dbScreen = [System.Diagnostics.Process]::Start($psi); $script:extra += $dbScreen
-    function Get-Screen { try { [IO.File]::ReadAllText("$db\screen.txt") -replace '\s+', ' ' } catch { '' } }
+    # The file is replaced several times a second: for a moment it is not there, or not to be read. That is no empty screen.
+    function Get-Screen { for ($i = 0; $i -lt 20; $i++) { try { return [IO.File]::ReadAllText("$db\screen.txt") -replace '\s+', ' ' } catch { Start-Sleep -Milliseconds 50 } }; '' }
     function Send-Keys([string]$line) { Wait-Until { -not (Test-Path "$db\keys.txt") } 10; Set-Content "$db\keys.new" $line; Move-Item "$db\keys.new" "$db\keys.txt" }
     Wait-Until { (Get-Screen) -match 'Connected now' } 60
 
