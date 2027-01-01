@@ -148,7 +148,7 @@ internal sealed partial class OutputLimiter
     }
 
     [System.Text.RegularExpressions.GeneratedRegex(@"^== \d+ targets? \(exit -?\d+\): ")]
-    private static partial System.Text.RegularExpressions.Regex GroupHeader();
+    internal static partial System.Text.RegularExpressions.Regex GroupHeader();
 
     private void CloseFile()
     {

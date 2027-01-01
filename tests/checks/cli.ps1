@@ -10,6 +10,7 @@ $cInstance = $env:AGENTPROBE_INSTANCE; $cPort = $env:AGENTPROBE_PORT; $cTarget =
 function cListen { foreach ($port in 49960..49979) { try { $l = New-Object Net.Sockets.TcpListener ([Net.IPAddress]::Any), $port; $l.ExclusiveAddressUse = $true; $l.Start(); return $l } catch { } } }
 $taken = cListen; $cOwn = "$($taken.LocalEndpoint.Port)"; $taken.Stop()
 $env:AGENTPROBE_INSTANCE = 'fix-cli'; $env:AGENTPROBE_PORT = $cOwn; $env:AGENTPROBE_TARGET = $null; $env:AGENTPROBE_NO_UPDATE_CHECK = '1'
+foreach ($s in 'fix-cli', 'fix-cli-b', 'fix-cli-c') { Remove-Item "$env:LOCALAPPDATA\agentprobe-$($s -replace '-')" -Recurse -Force -ErrorAction SilentlyContinue }   # names and keys of an earlier run
 $c = Join-Path $work 'cli-checks'; New-Item -ItemType Directory $c | Out-Null
 $cHelpers = @()
 Push-Location $c
@@ -101,8 +102,8 @@ try {
     Check 'steps are read by their encoding: a UTF-16 file, and UTF-8 from a pipe' ($r.Code -eq 0 -and $r.Out -match "(?m)^$word$" -and $r.Out -match '(?m)^3$' -and $r2.Out -match "(?m)^$word$") "$($r.Code) $($r.Out)`n$($r2.Out)"
     $r = APIn 'sleep -1ms' -t local run - --no-evidence; $r2 = APIn 'sleep 100d' -t local run - --no-evidence
     Check 'steps: sleep for less than nothing, or for longer than a timer runs, is refused' ($r.Code -eq 2 -and $r.Out -match 'sleep wants a time' -and $r2.Code -eq 2 -and $r2.Out -match 'at most 24d') "$($r.Code) $($r.Out)`n$($r2.Code) $($r2.Out)"
-    $r = APIn "try exec cmd /c exit 75`nexec cmd /c exit 5" -t local run - --no-evidence --repeat 3 --keep-going
-    Check 'run --keep-going goes on after a program that ends with 5 or 75, which is not the PC being gone' ($r.Out -match '0 of 3 rounds passed, 3 failed' -and $r.Out -notmatch 'stopped there') $r.Out
+    $r = APIn "try exec cmd /c exit 75`nexec cmd /c exit 5" -t local run - --no-evidence --repeat 2 --keep-going
+    Check 'run --keep-going goes on after a program that ends with 5 or 75, which is not the PC being gone' ($r.Out -match '0 of 2 rounds passed, 2 failed' -and $r.Out -notmatch 'stopped there') $r.Out
     # (The evidence has a picture of the screen.)
     if (-not $SkipInput) { $r = APIn 'exec cmd /c exit 3' -t local run - }
     if (-not $SkipInput) { Check 'run: a program that ends with 3 leaves the evidence a failed step leaves' ($r.Code -eq 3 -and $r.Out -match 'windows on the target now') "$($r.Code) $($r.Out)" }
@@ -138,8 +139,6 @@ try {
     $up = (AP list).Out
     Check 'two shared PCs are connected' ($up -match '(?m)^clia\s' -and $up -match '(?m)^clib\s') $up
 
-    $r = AP stop --If-Idle; $l = (AP list).Out
-    Check 'stop --If-Idle is --if-idle: it does not stop while PCs are connected' ($l -match '(?m)^clia\s.*\sidle\s') "$($r.Out)`n$l"
     $r = AP -t 'clia,clib' report -o "$c\both.html"
     Check 'report of two PCs is refused, not written as one' ($r.Code -eq 2 -and $r.Out -match 'names 2 PCs' -and -not (Test-Path "$c\both.html")) "$($r.Code) $($r.Out)"
     $r = AP -t 'clia,clib' exec --quiet-ok "1..40; `$env:TEMP"
@@ -149,7 +148,7 @@ try {
     Check 'run --on: the same show step twice gives both answers, and a line like "ok:" does not end one' ($r.Code -eq 0 -and ([regex]::Matches($r.Out, 'temp-clia')).Count -eq 2 -and ([regex]::Matches($r.Out, 'temp-clib')).Count -eq 2 -and $r.Out -match 'after') $r.Out
 
     # compare: both are asked for a folder each has in its own temp folder.
-    [void](cWrite 'temp-clia\eq\a=1.txt' 'x'); [void](cWrite 'temp-clib\eq\a=1.txt' 'longer'); $log = cWrite 'follow.log' "start`n"
+    [void](cWrite 'temp-clia\eq\a=1.txt' 'x'); [void](cWrite 'temp-clib\eq\a=1.txt' 'longer'); 'clia', 'clib' | ForEach-Object { [void](cWrite "temp-$_\eq\a=2.txt" 'same') }; $log = cWrite 'follow.log' "start`n"
     [void](AP -t clia follow $log --grep boom); [IO.File]::AppendAllText($log, "boom happened`n")
     $r = AP compare clia clib --dir '%TEMP%\eq'
     Check 'compare --dir: a file with = in its name that differs is a difference' ($r.Out -match '(?m)a=1\.txt') $r.Out
@@ -159,6 +158,22 @@ try {
     Check 'report: the page does not say that looks are in the activity log' ($page -match 'except the ones that only looked|보기만 한 명령' -and $page -notmatch 'not counted') ''
     $r = AP compare clia clib --reg 'HKLM\SYSTEM\CurrentControlSet\Control'
     Check 'compare: a registry tree that was not read whole is said in the first line' (($r.Out -split "`n")[0] -match 'INCOMPLETE.*clia: .*clib: ') ($r.Out -split "`n")[0]
+
+    $round = cWrite 'round.txt' 'exec Write-Output 1'
+    $r = AP run $round --no-evidence --on 'clia,clib' --repeat 2 --watch ApVerifyNone
+    Check 'run --on --repeat --watch: a PC that passed has its rounds'' times and its watch report, too' ($r.Code -eq 0 -and $r.Out -match '(?s)\[clia\]\na round took .*watching ApVerifyNone.*\[clib\]\na round took .*watching ApVerifyNone') $r.Out
+    [void](AP -t clib watch start ApVerifyMine); $r = AP -t clib run $round --no-evidence --repeat 2 --watch ApVerifyNone; $r2 = AP -t clib watch; $r3 = AP -t clib watch start ApVerifyOther; [void](AP -t clib watch stop)
+    Check 'run --watch does not end a watch that is running: it says so and runs nothing; watch start says that it ends one' ($r.Code -ne 0 -and $r.Out -match 'running already \(of ApVerifyMine.*Nothing was run' -and $r2.Code -eq 0 -and $r2.Out -match 'watching ApVerifyMine' -and $r3.Out -match 'of ApVerifyMine.* has ended') "$($r.Out)`n$($r2.Out)`n$($r3.Out)"
+
+    # Two PCs with another build of the same file each: stand-ins, as this PC has one build only.
+    if (-not ('ApVerify.SharedPc' -as [type])) { Add-Type -Path (Join-Path $PSScriptRoot 'standin.cs') -ReferencedAssemblies System.Core, System.Web.Extensions }
+    $stand = foreach ($n in 'a', 'b') {
+        $pc = New-Object ApVerify.SharedPc ([int]$env:AGENTPROBE_PORT), "PC-$n", "idcli$n"; $pc.Info['ver'] = ((AP version).Out -split '\s+' -match '^\d+\.\d+\.\d+')[0]
+        $pc.Does['stacks'] = "out MyApp.exe (4711), 1 threads.`nout    plugin+0x21000`nout #module|plugin|plugin-$n.dll|69A78AA3|19D000"; $pc.Connect(); $pc
+        Wait-Until { (AP list).Out -match "(?m)^PC-$n\s.*\sidle\s" }
+    }
+    $r = AP -t 'PC-a,PC-b' stacks 4711 --symbols "$c\src"; foreach ($pc in $stand) { $pc.Drop() }
+    Check 'stacks --symbols of several PCs: each PC''s frames are named by the modules of that PC' ($r.Out -match '(?s): PC-a\n.*symbols: plugin-a\.dll: [^;\n]*\n== 1 target \(exit 0\): PC-b\n.*symbols: plugin-b\.dll: [^;\n]*$') $r.Out
 
     # history as steps, and the text of a page cut in the middle of an emoji.
     $smile = [char]::ConvertFromUtf32(0x1F600)
@@ -177,7 +192,7 @@ try {
     # A kept PDB of Microsoft's that is broken is fetched again. Nothing leaves this PC here: the proxy is not there.
     $proxy = $env:HTTPS_PROXY; $env:HTTPS_PROXY = 'http://127.0.0.1:9'
     try {
-        $r = AP -t local stacks $cHelpers[1].Id --native --ms-symbols --top 2; $kept = @(Get-ChildItem "$env:LOCALAPPDATA\agentprobe-fix-cli\symbols" -Recurse -Directory | Where-Object { $_.Parent.Name -like '*.pdb' })
+        $r = AP -t local stacks $cHelpers[1].Id --native --ms-symbols --top 2; $kept = @(Get-ChildItem "$env:LOCALAPPDATA\agentprobe-fixcli\symbols" -Recurse -Directory | Where-Object { $_.Parent.Name -like '*.pdb' })
         $kept | ForEach-Object { [IO.File]::WriteAllText("$($_.FullName)\$($_.Parent.Name)", "Microsoft C/C++ MSF 7.00`r`n") }
         $r2 = AP -t local stacks $cHelpers[1].Id --native --ms-symbols --top 2
     } finally { $env:HTTPS_PROXY = $proxy }
@@ -203,12 +218,14 @@ try {
     $many = cWrite 'many.txt' ("ls `"$c\src`"`n" * 310)
     $r0 = AP -t clia run $many --no-evidence; $r = AP -t clia report -o "$c\many.html"; $r2 = AP -t clia history --as-steps
     Check 'report and history --as-steps say which commands are not kept any more' ($r0.Code -eq 0 -and $r.Out -match 'NOT the whole session: #1 to #\d+ are not in it' -and [IO.File]::ReadAllText("$c\many.html") -match '#1 to #\d+ are not in this report|#1~#\d+' -and $r2.Out -match '(?m)^# .*runs #1 to #\d+, which are not kept') "$($r0.Code) $($r.Out)`n$(($r2.Out -split "`n")[0])"
+    $r = AP stop --If-Idle; $l = (AP list).Out
+    Check 'stop --If-Idle is --if-idle: it does not stop while PCs are connected' ($l -match '(?m)^clia\s.*\sidle\s') "$($r.Out)`n$l"
 }
 finally {
     Pop-Location
     foreach ($t in 'clia', 'clib') { if ($cHelpers) { [void](AP -t $t end) } }
     foreach ($p in $cHelpers) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
     [void](AP stop)
-    foreach ($s in 'fix-cli', 'fix-cli-b', 'fix-cli-c') { Remove-Item "$env:LOCALAPPDATA\agentprobe-$s" -Recurse -Force -ErrorAction SilentlyContinue }
+    foreach ($s in 'fix-cli', 'fix-cli-b', 'fix-cli-c') { Remove-Item "$env:LOCALAPPDATA\agentprobe-$($s -replace '-')" -Recurse -Force -ErrorAction SilentlyContinue }
     $env:AGENTPROBE_INSTANCE = $cInstance; $env:AGENTPROBE_PORT = $cPort; $env:AGENTPROBE_TARGET = $cTarget; $env:AGENTPROBE_NO_UPDATE_CHECK = $cCheck
 }

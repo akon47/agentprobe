@@ -246,8 +246,26 @@ internal static class ClientSide
         var missing = folders.Where(f => !Directory.Exists(f)).ToList();
         if (missing.Count > 0) return (2, $"stacks --symbols: {string.Join(", ", missing)} is not a folder on this PC (it is the developer PC's build output, where the PDBs are).\n");
         var (code, text) = await RemoteAsync(target, "stacks", [.. args, .. folders.Count > 0 ? ["--rva"] : Array.Empty<string>(), .. microsoft ? ["--pdbs"] : Array.Empty<string>()], Environment.CurrentDirectory);
-        if (code != 0) return (code, text);
 
+        // Several PCs: each answer is read with the modules in it. Another PC can run another build of the same file.
+        var groups = text.Split('\n').ToList();
+        var starts = Enumerable.Range(0, groups.Count).Where(i => OutputLimiter.GroupHeader().IsMatch(groups[i])).ToList();
+        if (starts.Count == 0) return (code, code == 0 ? await NamedAsync(text, folders, microsoft) : text);
+        var all = new StringBuilder();
+        for (var g = 0; g < starts.Count; g++)
+        {
+            var end = g + 1 < starts.Count ? starts[g + 1] : groups.Count;
+            var answer = string.Join('\n', groups.Take(new Range(starts[g] + 1, end)));
+            all.Append(groups[starts[g]]).Append('\n');
+            all.Append(groups[starts[g]].Contains("(exit 0)", StringComparison.Ordinal) ? await NamedAsync(answer, folders, microsoft) : answer.TrimEnd() + "\n");
+        }
+
+        return (code, all.ToString());
+    }
+
+    /// <summary>One PC's stacks with the names this PC's PDBs give, and the line that says how that went.</summary>
+    private static async Task<string> NamedAsync(string text, List<string> folders, bool microsoft)
+    {
         var lines = text.Split('\n').ToList();
         var modules = lines.Where(l => l.StartsWith("#module|", StringComparison.Ordinal)).Select(l => l.TrimEnd().Split('|')).Where(p => p.Length == 5).ToList();
         lines.RemoveAll(l => l.StartsWith("#module|", StringComparison.Ordinal));
@@ -282,7 +300,7 @@ internal static class ClientSide
         }
 
         var result = string.Join('\n', lines).TrimEnd() + "\n" + windows;
-        if (folders.Count == 0) return (0, result);
+        if (folders.Count == 0) return result;
 
         // .NET methods come from the runtime, by name only: that they have no line is not the fault of the folder.
         var net = lines.Count > 0 && lines[0].Contains("frames without '!' are .NET methods", StringComparison.Ordinal);
@@ -290,7 +308,7 @@ internal static class ClientSide
         result += notes.Count == 0
             ? "symbols: no thread was in a module of the app itself (outside the Windows folder), so there was nothing to name from this PC's PDBs\n"
             : "symbols: " + string.Join("; ", notes) + "\n";
-        return (0, result);
+        return result;
     }
 
     // ------------------------------------------------------------------ expect --looks-like

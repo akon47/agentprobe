@@ -48,7 +48,7 @@ internal static partial class Steps
           that answered differently. The exit code is 0 when all passed. --watch MyApp adds `watch`'s report of that program over all rounds: its memory and handles per
           minute, and whether it leaks. --on takes 2 to 16 PCs, and no step may name a target itself. --keep-going
           still stops when the PC is gone (exit 3, 75) or paused (5), and says so. Ctrl+C ends --repeat and --for after the
-          round that is running, with the report; a second one ends it at once.
+          round that is running, with the report; a second one ends it at once. --watch is refused while a `watch` runs there.
           Quotes: 'text' or "text"; inside them a doubled quote is one ('it''s'), and \" is refused: '{"a": 1}'.
         """;
 
@@ -212,6 +212,10 @@ internal static partial class Steps
                 }
             }
 
+            // What a run says after its "ok": how long the rounds took, and the report of --watch.
+            foreach (var g in runs.Where(r => r.code == 0).Select(r => (r.target, text: AfterOk(r.text))).Where(r => r.text.Length > 0).GroupBy(r => r.text))
+                output.WriteLine($"[{string.Join(", ", g.Select(x => x.target))}]\n{g.Key}");
+
             output.WriteLine(failed.Count == 0 ? $"ok on all {runs.Length} PCs" : $"{runs.Length - failed.Count} of {runs.Length} PCs passed");
             return failed.Count == 0 ? 0 : failed[0].code;
         }
@@ -312,6 +316,13 @@ internal static partial class Steps
         return result;
     }
 
+    private static string AfterOk(string text)
+    {
+        var lines = text.TrimEnd('\n').Split('\n').ToList();
+        var end = lines.FindLastIndex(l => OkLine().IsMatch(l));
+        return end < 0 ? "" : string.Join('\n', lines.Skip(end + 1).Where(l => !NoteLine().IsMatch(l))); // notes are printed above
+    }
+
     [System.Text.RegularExpressions.GeneratedRegex(@"^ok: \d+ (step|round)s? ")]
     private static partial System.Text.RegularExpressions.Regex OkLine();
 
@@ -358,7 +369,7 @@ internal static partial class Steps
     {
         if (rounds.Watch != null)
         {
-            var (code, all, _) = await RunOneAsync(["watch", "start", rounds.Watch], target);
+            var (code, all, _) = await RunOneAsync(["watch", "start", rounds.Watch, "--if-none"], target);
             if (code != 0)
             {
                 output.WriteLine($"run --watch: {all.TrimEnd()} Nothing was run.");
