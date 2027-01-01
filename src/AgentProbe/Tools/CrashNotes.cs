@@ -16,22 +16,32 @@ namespace AgentProbe.Tools;
 /// </summary>
 internal static unsafe partial class CrashNotes
 {
-    public static void Report(TargetRuntime runtime, TextWriter notes)
+    private static readonly object Gate = new(); // two commands can end at the same time: each event is told once
+    private const int Shown = 8, MostRead = 100;
+
+    /// <param name="said">What the command printed: a crash it listed itself (`crashes`, `triage`) is not told again. One that it did not show, asked about another app, is.</param>
+    public static void Report(TargetRuntime runtime, TextWriter notes, Func<string> said)
+    {
+        lock (Gate) ReportNow(runtime, notes, said);
+    }
+
+    private static void ReportNow(TargetRuntime runtime, TextWriter notes, Func<string> said)
     {
         try
         {
             var since = runtime.CrashesSeenUtc;
             var xpath = $"*[System[(EventID=1000 or EventID=1002 or EventID=1026) and TimeCreated[@SystemTime>'{since.ToString("yyyy-MM-ddTHH:mm:ss.fffffffZ", System.Globalization.CultureInfo.InvariantCulture)}']]]";
-            var xml = Query("Application", xpath, 8);
+            var xml = Query("Application", xpath, MostRead);
             if (xml.Length == 0) return;
             var events = EventTools.Parse(xml, "Application").Where(e => e.TimeUtc > since).OrderBy(e => e.TimeUtc).ToList();
             if (events.Count == 0) return;
             runtime.CrashesSeenUtc = events[^1].TimeUtc;
-            foreach (var e in events)
-            {
-                if (EventTools.CrashLine(e) is { } line)
-                    notes.WriteLine($"[Windows logged this on the target since the last command: {Util.Format.Time(e.TimeUtc)} {line}. `crashes` has the details]");
-            }
+            var printed = said();
+            var lines = events.Select(e => EventTools.CrashLine(e) is { } line ? $"{Util.Format.Time(e.TimeUtc)} {line}" : null).Where(l => l != null && !printed.Contains(l, StringComparison.Ordinal)).ToList();
+            if (lines.Count > Shown)
+                notes.WriteLine($"[Windows logged {(events.Count >= MostRead ? "at least " : "")}{lines.Count} crashes and hangs on the target since the last command; the newest {Shown} follow. `crashes --since {Util.Format.Duration(DateTime.UtcNow - since + TimeSpan.FromMinutes(1)).Replace(" ", "")} --max {MostRead}` lists the others too]");
+            foreach (var line in lines.TakeLast(Shown))
+                notes.WriteLine($"[Windows logged this on the target since the last command: {line}. `crashes` has the details]");
         }
         catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException or System.Xml.XmlException or InvalidOperationException)
         {
@@ -49,7 +59,8 @@ internal static unsafe partial class CrashNotes
         try
         {
             var handles = stackalloc nint[max];
-            if (!EvtNext(results, (uint)max, handles, 2000, 0, out var count)) return "";
+            uint count = 0;
+            while (count < max && EvtNext(results, (uint)max - count, handles + count, 2000, 0, out var got) && got > 0) count += got; // it may hand them out in parts
             var buffer = new byte[32 * 1024];
             for (var i = 0; i < count; i++)
             {

@@ -99,7 +99,7 @@ internal sealed class PipeMsg
 /// <summary>What a target writes to disk before a reboot so it can come back without asking again.</summary>
 internal sealed class ResumeState
 {
-    /// <summary>"" for a reboot; "update" when agentprobe restarted itself from a new exe (no reboot happened).</summary>
+    /// <summary>"" for a reboot; "update" when agentprobe restarted itself from a new exe (no reboot happened), "elevate" when it did with administrator rights.</summary>
     public string Reason { get; set; } = "";
 
     /// <summary>The number of the newest run when the state was written; the next instance counts on from it.</summary>
