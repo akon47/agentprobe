@@ -180,7 +180,7 @@ try {
     $one = Start-Doomed; $script:said = ''; Wait-Until { $script:said = (AP -t local ps $PID).Out; $script:said -match "cmd\.exe\($($one.Id)\) ended with" }
     $first = $script:said
     $two = Start-Doomed; $script:said = ''; Wait-Until { $script:said = (AP -t local ps $PID).Out; $script:said -match "cmd\.exe\($($two.Id)\) ended with" } 30
-    Check 'blackbox: a second program that crashes soon after the first is told of, too' ($first -match "\[blackbox .*cmd\.exe\($($one.Id)\) ended with" -and $script:said -match "\[blackbox.*cmd\.exe\($($two.Id)\) ended with.*blackbox show \d") "$first / $($script:said)"
+    Check 'blackbox: a second program that crashes soon after the first is told of, too' ($first -match "\[blackbox.*cmd\.exe\($($one.Id)\) ended with" -and $script:said -match "\[blackbox.*cmd\.exe\($($two.Id)\) ended with.*blackbox show \d") "$first / $($script:said)"
     $no = [regex]::Match($first, 'blackbox show (\d+)').Groups[1].Value
     1..30 | ForEach-Object { Start-Process cmd -ArgumentList '/c', 'ping -n 2 127.0.0.1 >nul' -WindowStyle Hidden }
     Wait-Until { (AP -t local blackbox show $no --all-events).Out -match '(?m)^\d+ \w+ events are not listed' } 20

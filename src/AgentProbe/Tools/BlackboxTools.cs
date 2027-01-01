@@ -23,6 +23,7 @@ internal sealed class Blackbox : IDisposable
         public int No;
         public DateTime AtUtc;
         public List<string> Whats = [];
+        public List<DateTime> When = []; // the look that saw each of them
         public List<Look> Looks = [];
         public List<Happening> Events = [];
         public (DateTime own, DateTime others) Lost;
@@ -62,6 +63,8 @@ internal sealed class Blackbox : IDisposable
         (Names, Keep, Interval) = (names, keep, interval);
         new Thread(Loop) { IsBackground = true, Name = "blackbox" }.Start();
     }
+
+    internal object Gate => _gate;
 
     public List<string> Names { get; }
 
@@ -294,6 +297,7 @@ internal sealed class Blackbox : IDisposable
                     if (last.Whats.Contains(what)) continue;
                     if (pid != 0 && !last.Whats.Any(w => w.Contains($"(pid {pid})", StringComparison.Ordinal))) last.Untold.Add(what); // another one than was told of
                     last.Whats.Add(what);
+                    last.When.Add(now);
                     continue;
                 }
 
@@ -303,7 +307,7 @@ internal sealed class Blackbox : IDisposable
                     continue;
                 }
 
-                _incidents.Add(new Incident { No = _incidents.Count + 1, AtUtc = now, Whats = [what], Looks = [.. _looks], Events = [.. _events, .. _others], Lost = _lost });
+                _incidents.Add(new Incident { No = _incidents.Count + 1, AtUtc = now, Whats = [what], When = [now], Looks = [.. _looks], Events = [.. _events, .. _others], Lost = _lost });
                 _runtime.Audit.Write($"blackbox kept the minutes before: {Format.Clip(what, 100)}");
             }
         }
@@ -409,13 +413,15 @@ internal static class BlackboxTools
                 var no = a.Positionals.Count > 1 && int.TryParse(a.Positionals[1].TrimStart('#'), out var n) ? n : incidents.Count;
                 if (incidents.FirstOrDefault(x => x.No == no) is not { } i) return Task.FromResult(ctx.Fail($"blackbox show: which one? 1 to {incidents.Count}."));
                 ctx.Out.WriteLine($"#{i.No} {Format.Time(i.AtUtc)} {i.What}");
-                var (until, near) = (DateTime.MaxValue, i.AtUtc);
+                var until = DateTime.MaxValue;
+                List<DateTime> near;
+                lock (box.Gate) near = [.. i.When];
                 if (a.Get("at") is { } moment)
                 {
                     if (EventTools.ParseLocalTime(moment) is not { } time) return Task.FromResult(ctx.Fail($"blackbox: --at '{moment}' is not a time: \"14:32:10\" or \"2026-11-24 14:32:10\", the target's local time."));
                     if (i.Looks.Count == 0 || time < i.Looks[0].At - box.Interval || time > i.Looks[^1].At + box.Interval)
                         return Task.FromResult(ctx.Fail($"blackbox: {Format.Time(time)} is not in #{i.No}{(i.Looks.Count == 0 ? ", which has no look" : $": {Format.Time(i.Looks[0].At)} to {Format.Time(i.Looks[^1].At)} (the target's local time)")}."));
-                    (until, near) = (time + TimeSpan.FromSeconds(10), time);
+                    (until, near) = (time + TimeSpan.FromSeconds(10), [time]);
                 }
 
                 var from = (until == DateTime.MaxValue ? i.AtUtc : until) - (last ?? TimeSpan.FromMinutes(5));
@@ -443,7 +449,7 @@ internal static class BlackboxTools
 
                 var start = to - (last ?? TimeSpan.FromMinutes(5));
                 var (looks, events, lost) = box.Window(start, to);
-                Print(ctx.Out, box, looks, events, a.Flag("all-events"), null, around, start, lost);
+                Print(ctx.Out, box, looks, events, a.Flag("all-events"), null, around is { } there ? [there] : null, start, lost);
                 var kept = box.Incidents();
                 foreach (var i in kept) ctx.Out.WriteLine($"kept #{i.No} {Format.Time(i.AtUtc)} {i.Short}");
                 if (box.NotKept > 0) ctx.Out.WriteLine($"{box.NotKept} more after those were not kept (the limit is {kept.Count})");
@@ -455,7 +461,7 @@ internal static class BlackboxTools
         }
     }
 
-    private static void Print(TextWriter output, Blackbox box, List<Blackbox.Look> looks, List<Blackbox.Happening> events, bool everything, DateTime? incident, DateTime? near, DateTime from, (DateTime own, DateTime others) lost)
+    private static void Print(TextWriter output, Blackbox box, List<Blackbox.Look> looks, List<Blackbox.Happening> events, bool everything, DateTime? incident, List<DateTime>? near, DateTime from, (DateTime own, DateTime others) lost)
     {
         if (looks.Count == 0)
         {
@@ -471,7 +477,7 @@ internal static class BlackboxTools
         var unlisted = events.Count - listed.Count;
         var dropped = Math.Max(0, listed.Count - MostEvents);
         // The newest, or the nearest to the moment that is asked about; of one look those that are worth a line first.
-        if (near is { } centre) listed = listed.OrderBy(e => (e.At - centre).Duration()).ThenBy(e => !e.Own).Take(MostEvents).OrderBy(e => e.At).ToList();
+        if (near != null) listed = listed.OrderBy(e => near.Min(n => (e.At - n).Duration())).ThenBy(e => !e.Own).Take(MostEvents).OrderBy(e => e.At).ToList();
         else listed = listed.Skip(dropped).ToList();
         var name = box.Names.Count > 0;
         output.WriteLine($"{"TIME",-8}  {"CPU",4} {"MAX",4}  {"RAM",4} {"COMMIT",6}  {"GPU",4}  {"I/O",8}  {(name ? $"{Format.Clip(string.Join(",", box.Names), 30),-30}  " : "")}BUSY");
@@ -489,7 +495,7 @@ internal static class BlackboxTools
         lines.AddRange(listed.Select(e => (e.At, 1, $"{e.At.ToLocalTime():HH:mm:ss}    {e.Text}")));
         if (incident is { } moment) lines.Add((moment, 2, $"{moment.ToLocalTime():HH:mm:ss}  ^^^ noticed here"));
         foreach (var l in lines.OrderBy(l => l.at).ThenBy(l => l.order)) output.WriteLine(l.text);
-        if (dropped > 0) output.WriteLine($"{dropped} {(near == null ? "earlier" : "other")} events are not listed (the {MostEvents} {(near is { } c ? $"nearest to {c.ToLocalTime():HH:mm:ss}" : "newest")} are): --at \"HH:mm:ss\" shows those around another time");
+        if (dropped > 0) output.WriteLine($"{dropped} {(near == null ? "earlier" : "other")} events are not listed (the {MostEvents} {(near is { Count: > 0 } ? $"nearest to {string.Join(", ", near.Distinct().Take(5).Select(n => n.ToLocalTime().ToString("HH:mm:ss")))}{(near.Distinct().Count() > 5 ? " ..." : "")}" : "newest")} are): --at \"HH:mm:ss\" shows those around another time");
         if (lost.own >= from) output.WriteLine($"! INCOMPLETE: more than {Blackbox.MostEvents:N0} events came, so those before {lost.own.ToLocalTime():HH:mm:ss} are gone");
         if (unlisted > 0) output.WriteLine($"{unlisted} starts and exits of other programs are not listed (--all-events){(lost.others >= from ? $"; those before {lost.others.ToLocalTime():HH:mm:ss} are gone and not counted: more than {Blackbox.MostEvents:N0} came" : "")}");
         else if (lost.others >= from) output.WriteLine($"! starts and exits of other programs before {lost.others.ToLocalTime():HH:mm:ss} are gone: more than {Blackbox.MostEvents:N0} came");
