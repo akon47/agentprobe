@@ -238,7 +238,7 @@ If agentprobe itself is killed, `freeze` and `limit` have no chance to be put ba
 - **`fps`**: how many pictures a second a window really shows, and each time it stood still; it says when the window moved away meanwhile
 - **`audio`**: which program plays a sound, how loud, and every break in it
 - **`display`**: `display set` changes resolution or scale for a test and puts it back; each display's monitor by its EDID name and connection, refresh rate, HDR; a PC without a monitor; whether screen capture gets frames; what the full-screen window in front does
-- **`screenshot`**: screen, display, or one window drawn by itself so that nothing in front hides it, scaled; one control or a region; only what changed; or numbers instead of a picture
+- **`screenshot`**: screen, display, or one window drawn by itself so that nothing in front hides it, scaled; one control or a region; only what changed; or numbers instead of a picture. Two agents on one developer PC each keep their own latest one for `click` and `--diff`
 - **`click`**: names the window that got the click, and refuses when another window is in front of the one you name
 - **`touch`**: tap, double tap, press and hold, drag as a finger does, also with a rest before it moves, as touch apps want for picking an item up; also on a PC without a touch screen
 - **`drag`**: drag with the mouse
@@ -258,7 +258,7 @@ If agentprobe itself is killed, `freeze` and `limit` have no chance to be put ba
 - **`dashboard`**: every connected PC in the browser
 - **`name`**: a short name for a PC; `name ""` gives it its own name back
 - **`history`**: with how much each command wrote; `--as-steps` turns what was done into a file `run` repeats
-- **`learn`**: a person does it once at the PC, and their clicks and entries come back as steps for `run`; no passwords, only that program
+- **`learn`**: a person does it once at the PC, and their clicks and entries come back as steps for `run`; no passwords, only that program. What could not be noted for certain is said in a `#` line
 - **`elevate`**: asks the person at the tested PC to let the session go on with administrator rights
 - **`bundle`**: specs, crashes, errors, logs, dumps, stacks and screens in one zip
 - **`report`**: the session as one HTML page for a person: what was run, what passed and failed
