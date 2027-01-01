@@ -851,6 +851,10 @@ internal static partial class UiTools
                 if (ok)
                 {
                     var old = Win32.SelectObject(dc, bitmap);
+                    // A window that lies outside every screen paints only when it is asked for a picture, and the answer
+                    // can come before all of it is painted: the first one only makes it paint.
+                    var place = w.Rect;
+                    if (MonitorFromRect(&place, 0) == 0 && PrintWindow(w.Hwnd, dc, 2) != 0) Thread.Sleep(60);
                     ok = PrintWindow(w.Hwnd, dc, 2) != 0; // PW_RENDERFULLCONTENT: also what the window draws with the GPU
 
                     // A window that answers without drawing leaves its picture black. For the window asked for
@@ -2102,6 +2106,9 @@ internal static partial class UiTools
 
     [LibraryImport("user32.dll")]
     private static partial int PrintWindow(nint hwnd, nint hdc, uint flags);
+
+    [LibraryImport("user32.dll")]
+    private static unsafe partial nint MonitorFromRect(RECT* rect, uint flags);
 
     [LibraryImport("user32.dll")]
     private static partial nint MonitorFromWindow(nint hwnd, uint flags);
