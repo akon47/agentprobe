@@ -1384,6 +1384,7 @@ internal static partial class Cli
         await using var _ = pipe;
         var cancelled = CallCancelled.Value;
         cancelled.ThrowIfCancellationRequested();
+        if (req is { Op: "run", By: null, Tool: "screenshot" or "click" or "drag" or "touch" or "scroll" }) req.By = Caller.Programs();
         if (Util.Lang.Korean && Util.Lang.Person) req.Lang = "ko";
         if (req.Op == "run" && (req.Target ?? "").Split(',').Any(part => Target.LocalSession.IsName(part.Trim())))
         {

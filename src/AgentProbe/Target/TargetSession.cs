@@ -226,6 +226,7 @@ internal sealed class TargetSession(SecureChannel channel, TargetRuntime runtime
             Ct = cts.Token,
             Runtime = runtime,
             SendFile = async (name, path, zip, delete) => undelivered |= !await SendFileAsync(m, name, path, zip, delete, sink, cts.Token),
+            By = m.By ?? [],
         };
 
         var code = 1;

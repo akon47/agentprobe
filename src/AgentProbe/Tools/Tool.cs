@@ -53,6 +53,14 @@ internal sealed class ToolContext
     /// <summary>Sends a file back to the developer PC (name hint, local path, is-zip, delete-after).</summary>
     public required Func<string, string, bool, bool, Task> SendFile { get; init; }
 
+    /// <summary>The programs on the developer PC the command came from (<see cref="Transport.Msg.By"/>); empty when that is not known.</summary>
+    public string[] By { get; init; } = [];
+
+    /// <summary>In place of <see cref="By"/>: a screenshot that nobody gets to see as theirs (`expect --looks-like`, `bundle`), so it is not the one that click coordinates and --diff refer to.</summary>
+    public static readonly string[] ForComparisonOnly = ["comparison"];
+
+    public bool ForComparison => By.SequenceEqual(ForComparisonOnly);
+
     public int Fail(string message)
     {
         Err.WriteLine(message);
