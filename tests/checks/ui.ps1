@@ -11,8 +11,8 @@ param([string]$tag, [string]$kind)
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
 Add-Type -Namespace H -Name W -MemberDefinition '[DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow(); [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr h, int i); [DllImport("user32.dll")] public static extern int SetWindowLong(IntPtr h, int i, int v); [DllImport("user32.dll")] public static extern uint SetWindowDisplayAffinity(IntPtr h, uint a);'
 $script:mine = @()
-function Show([string]$title, [string]$body, [int]$width = 300, [int]$height = 300) {
-    $w = [Windows.Markup.XamlReader]::Parse("<Window xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml' Title='$title $tag' Width='$width' Height='$height' Left='-20000' Top='-20000' WindowStartupLocation='Manual' ShowActivated='False' ShowInTaskbar='False'>$body</Window>")
+function Show([string]$title, [string]$body, [int]$width = 300, [int]$height = 300, [int]$left = -20000, [int]$top = -20000, [bool]$front = $false) {
+    $w = [Windows.Markup.XamlReader]::Parse("<Window xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml' Title='$title $tag' Width='$width' Height='$height' Left='$left' Top='$top' Topmost='$front' WindowStartupLocation='Manual' ShowActivated='False' ShowInTaskbar='False'>$body</Window>")
     $w.Add_SourceInitialized({ param($s, $e) $h = (New-Object Windows.Interop.WindowInteropHelper $s).Handle; [void][H.W]::SetWindowLong($h, -20, [H.W]::GetWindowLong($h, -20) -bor 0x08000000); $script:mine += $h })
     $w.Show(); $w
 }
@@ -20,13 +20,18 @@ function Show([string]$title, [string]$body, [int]$width = 300, [int]$height = 3
 $end = [DateTime]::UtcNow.AddMinutes(3)
 $t = New-Object Windows.Threading.DispatcherTimer; $t.Interval = [TimeSpan]::FromMilliseconds(100)
 $t.Add_Tick({ if ($script:mine -contains [H.W]::GetForegroundWindow() -or [DateTime]::UtcNow -gt $end) { [Environment]::Exit(7) } }); $t.Start()
-if ($kind -eq 'main') {
-    $rows = Show 'Rows' "<DockPanel><TextBlock x:Name='state' DockPanel.Dock='Top' Text='none'/><ListBox x:Name='list' VirtualizingPanel.IsVirtualizing='False'><ListBox.ItemTemplate><DataTemplate><DockPanel Height='24'><Button Content='Remove' AutomationProperties.AutomationId='Rm' DockPanel.Dock='Right'/><TextBlock Text='{Binding}'/></DockPanel></DataTemplate></ListBox.ItemTemplate></ListBox></DockPanel>"
+if ($kind -eq 'screen') {   # only without -SkipInput: windows that can be seen, for the real mouse
+    $hidden = Show 'Hidden' '<Grid/>' 200 200 640 500 $true; [void][H.W]::SetWindowDisplayAffinity($script:mine[-1], 0x11)
+    [void](Show 'Over' "<Grid Background='White'/>" 300 300 590 450 $true)
+}
+if ($kind -in 'main', 'screen') {
+    $rows = Show $(if ($kind -eq 'main') { 'Rows' } else { 'Seen' }) "<DockPanel><TextBlock x:Name='state' DockPanel.Dock='Top' Text='none'/><ListBox x:Name='list' VirtualizingPanel.IsVirtualizing='False'><ListBox.ItemTemplate><DataTemplate><DockPanel Height='24'><Button Content='Remove' AutomationProperties.AutomationId='Rm' DockPanel.Dock='Right'/><TextBlock Text='{Binding}'/></DockPanel></DataTemplate></ListBox.ItemTemplate></ListBox></DockPanel>" 300 300 $(if ($kind -eq 'main') { -20000 } else { 60 }) $(if ($kind -eq 'main') { -20000 } else { 60 }) ($kind -ne 'main')
     $list = $rows.FindName('list'); $state = $rows.FindName('state'); $items = New-Object 'Collections.ObjectModel.ObservableCollection[string]'
     1..20 | ForEach-Object { $items.Add("item $_") }; $list.ItemsSource = $items
     $list.AddHandler([Windows.Controls.Primitives.ButtonBase]::ClickEvent, [Windows.RoutedEventHandler] { param($s, $e) $state.Text = 'removed ' + $e.OriginalSource.DataContext })
     $list.UpdateLayout(); $list.ScrollIntoView($items[11])
-
+}
+if ($kind -eq 'main') {
     $fields = Show 'Fields' "<StackPanel><Button x:Name='fail' Content='Fail'/><Button x:Name='retitle' Content='Retitle'/><TextBlock Text='PlainText'/><TextBox x:Name='one'/><TextBox x:Name='two'/><TextBlock x:Name='err' TextWrapping='Wrap'/></StackPanel>"
     $one = $fields.FindName('one'); $two = $fields.FindName('two'); $err = $fields.FindName('err')
     $one.ClearValue([Windows.FrameworkElement]::NameProperty); $two.ClearValue([Windows.FrameworkElement]::NameProperty) # without an id, as in many apps
@@ -104,7 +109,8 @@ try {
     # Two agents, as two programs that each run agentprobe: what one of them takes does not stand between two pictures of the other.
     $agent = Join-Path $u 'agent.exe'
     Add-Type -OutputType ConsoleApplication -OutputAssembly $agent -TypeDefinition 'using System; using System.Diagnostics; public static class P { public static void Main(string[] a) { string l; while ((l = Console.ReadLine()) != null) { var s = new ProcessStartInfo(a[0], l) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true }; using (var p = Process.Start(s)) { p.StandardInput.Close(); Console.WriteLine(p.StandardOutput.ReadToEnd().Replace("\r", " ").Replace("\n", " ")); } } } }'
-    $agents = @(1, 2 | ForEach-Object { $s = New-Object Diagnostics.ProcessStartInfo $agent, "`"$Exe`""; $s.UseShellExecute = $false; $s.CreateNoWindow = $true; $s.RedirectStandardInput = $true; $s.RedirectStandardOutput = $true; $p = [Diagnostics.Process]::Start($s); $script:extra += $p; $p })
+    function New-Agents { 1, 2 | ForEach-Object { $s = New-Object Diagnostics.ProcessStartInfo $agent, "`"$Exe`""; $s.UseShellExecute = $false; $s.CreateNoWindow = $true; $s.RedirectStandardInput = $true; $s.RedirectStandardOutput = $true; $p = [Diagnostics.Process]::Start($s); $script:extra += $p; $p } }
+    $agents = New-Agents
     function As-Agent([int]$n, [string]$line) { $agents[$n].StandardInput.WriteLine($line); $agents[$n].StandardOutput.ReadLine() }
     [void](As-Agent 0 "-t local screenshot --window $hwnd --stats"); [void](As-Agent 1 "-t local screenshot --stats --window $(Handle-Of "Paint $uiTag")")
     $o = As-Agent 0 "-t local screenshot --window $hwnd --diff --stats"; $agents | ForEach-Object { $_.StandardInput.Close() }
@@ -130,8 +136,32 @@ try {
         Check 'screenshot: a window of a stopped program is not waited for, and --stats says the picture is of the screen' ($clock.Elapsed.TotalSeconds -lt 15 -and $r.Out -match 'part of the SCREEN' -and $r.Out -match 'not responding') "$($clock.Elapsed.TotalSeconds) s`n$($r.Out)"
     }
     [void][ApVerify.Halt]::NtResumeProcess($slow.Handle)
+
+    # ------------------------------------------------------------------ with the real mouse, on windows that can be seen
+    if (-not $SkipInput) {
+        $screen = Open-Windows 'screen'; $seenTitle = "Seen $uiTag"
+        $on = AP -t local learn on $screen.Id; $picked = @()
+        foreach ($nth in 1, 2) {
+            $at = (AP -t local ui get '#Rm' --nth $nth --window $seenTitle).Out
+            if ($at -match '@(\d+),(\d+)') { [void](AP -t local click $Matches[1] $Matches[2] --screen --no-watch) }
+            Start-Sleep -Seconds 1; $picked += [regex]::Match((AP -t local ui get '#state' --window $seenTitle).Out, 'removed item \d+').Value
+        }
+        $learned = AP -t local learn off
+        $steps = @($learned.Out -split "`r?`n" | Where-Object { $_ -match '^ui click "#Rm"' })
+        $again = @($steps | ForEach-Object { [void](AP -t local ui click '#Rm' --window $seenTitle --nth $(if ($_ -match '--nth (\d+)') { $Matches[1] } else { 1 })); [regex]::Match((AP -t local ui get '#state' --window $seenTitle).Out, 'removed item \d+').Value })
+        Check 'learn: in a scrolled list the steps press the same rows again, and a # line says that scrolling is not noted' ($on.Code -eq 0 -and $steps.Count -eq 2 -and $picked[0] -ne $picked[1] -and ($again -join ',') -eq ($picked -join ',') -and $learned.Out -match '(?m)^# .*scrolled to \d+%') "$($picked -join ',') / $($again -join ',')`n$($learned.Out)"
+        $r = AP -t local screenshot --region '590,450,300,300' --stats
+        Check 'screenshot: a no-capture window that lies wholly behind another is not said to be missing in it' ($r.Code -eq 0 -and $r.Out -notmatch 'NOT in this image') $r.Out
+
+        # Plain click coordinates are pixels of the picture the same agent took.
+        $agents = New-Agents
+        [void](As-Agent 0 "-t local screenshot --window `"$seenTitle`""); [void](As-Agent 1 "-t local screenshot --window `"Over $uiTag`"")
+        $o = As-Agent 0 '-t local click 20 15 --hover --no-watch'; $o2 = As-Agent 1 '-t local click 20 15 --hover --no-watch'; $agents | ForEach-Object { $_.StandardInput.Close() }
+        $left = @($o, $o2 | ForEach-Object { if ($_ -match 'pointer at screen (\d+),') { [int]$Matches[1] } else { -1 } })   # the one window is more than 500 pixels to the right of the other
+        Check 'click: the coordinates of two agents each refer to their own latest screenshot' ($left[0] -ge 20 -and $left[1] -ge $left[0] + 400) "$o`n$o2"
+    }
 } finally {
-    foreach ($p in @($helper, $slow)) { if ($p -and -not $p.HasExited) { try { $p.Kill() } catch { } } }
+    foreach ($p in @($helper, $slow, $screen)) { if ($p -and -not $p.HasExited) { try { $p.Kill() } catch { } } }
     [void](AP -t local end); [void](AP stop)
     Remove-Item (Join-Path $env:LOCALAPPDATA 'agentprobe-fix-ui-checks') -Recurse -Force -ErrorAction SilentlyContinue
     $env:AGENTPROBE_INSTANCE = $uiInstance; $env:AGENTPROBE_PORT = $uiPort

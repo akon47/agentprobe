@@ -91,7 +91,8 @@ internal static partial class UiTools
             screenshot [-o file.png] [--display N | --window TITLE|HWND [--raise]] [--scale 0.5]
                        [--control NAME|#ID [--nth N]] [--region X,Y,W,H] [--diff] [--stats] [--text [--lang TAG]]
               Saved on the developer PC, in its temp folder unless -o says where (the path is printed); open the
-              file to look at it. click/drag coordinates refer to the latest screenshot.
+              file to look at it. click/drag coordinates refer to your latest screenshot (two agents on one developer
+              PC are told apart by the program they run in, so not two subagents of one).
               What an image costs to read depends on how many pixels it has, not on its file size: ask for the
               part you need. --window gives one window, --scale (0.1 to 1) shrinks it, and:
               --control NAME  only that control (found by name or #id as `ui click` finds it, in --window or
