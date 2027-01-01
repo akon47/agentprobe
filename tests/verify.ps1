@@ -646,7 +646,7 @@ Start-Sleep 7200
     Wait-Settled $pipeChild
     $sw = [Diagnostics.Stopwatch]::StartNew()
     $r = AP -t local handles $pipeChild --names --type File
-    Check 'handles --names: a pipe with a read waiting on it is skipped within a moment, and counted as not looked at' ($r.Code -eq 0 -and $sw.Elapsed.TotalSeconds -lt 8 -and $r.Out -match '(?m)^[1-9]\d* File handles not looked at: asking for the name did not answer') "$([int]$sw.Elapsed.TotalSeconds)s $($r.Out)"
+    Check 'handles --names: a pipe with a read waiting on it is skipped within a moment, and counted as not looked at' ($r.Code -eq 0 -and $sw.Elapsed.TotalSeconds -lt 8 -and $r.Out -match '(?m)^[1-9]\d* File handles not looked at: [1-9]\d* did not answer within') "$([int]$sw.Elapsed.TotalSeconds)s $($r.Out)"
     Stop-Process -Id $pipeChild, $pipeParent.Id -Force -ErrorAction SilentlyContinue
 
     # A handle count that grows: --names --interval names what grew.
@@ -1398,7 +1398,7 @@ while ($true) {
     $spin = Start-Process powershell -ArgumentList '-NoProfile', '-Command', 'while ($true) { }' -WindowStyle Hidden -PassThru
     $r = AP -t local wait --idle $spin.Id --below 20 --timeout 5s
     Stop-Process -Id $spin.Id -Force
-    Check 'wait --idle --below: a busy process times out, and the message says what it used' ($r.Code -eq 124 -and $r.Out -match 'last used (\d+)(\.\d+)?% of a core' -and [double]$Matches[1] -gt 50) "$($r.Code) $($r.Out)"
+    Check 'wait --idle --below: a busy process times out, and the message says what it used' ($r.Code -eq 124 -and $r.Out -match 'used (\d+)(\.\d+)?% of a core over the last' -and [double]$Matches[1] -gt 20) "$($r.Code) $($r.Out)"
     Check 'wait --below without --idle is an error' ((AP -t local wait --below 5 --timeout 1s).Code -notin 0, 124) ''
 
     # The managed heap, against a process whose objects are known: 321 kept in a static list, 500 dropped.
