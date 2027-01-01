@@ -47,7 +47,9 @@ internal static partial class Steps
           it ended, how long it took and the step that failed, then what the failed ones said, and the `show` steps
           that answered differently. The exit code is 0 when all passed. --watch MyApp adds `watch`'s report of that program over all rounds: its memory and handles per
           minute, and whether it leaks. --on takes 2 to 16 PCs, and no step may name a target itself. --keep-going
-          still stops when the PC is gone (exit 3, 75) or paused (5).
+          still stops when the PC is gone (exit 3, 75) or paused (5), and says so. Ctrl+C ends --repeat and --for after the
+          round that is running, with the report; a second one ends it at once.
+          Quotes: 'text' or "text"; inside them a doubled quote is one ('it''s'), and \" is refused: '{"a": 1}'.
         """;
 
     // One at a time in a process: a run borrows the console's writers to collect what each step prints.
@@ -98,7 +100,16 @@ internal static partial class Steps
         string text;
         if (files[0] == "-")
         {
-            text = await Console.In.ReadToEndAsync();
+            // By its bytes, like a script: what is piped in is UTF-8 more often than it is in the console's code page.
+            if (Console.IsInputRedirected || Cli.StdinTaken)
+            {
+                if (Cli.ReadStdin("run") is not { } piped) return 2;
+                text = piped;
+            }
+            else
+            {
+                text = await Console.In.ReadToEndAsync(); // typed
+            }
         }
         else if (!File.Exists(files[0]))
         {
@@ -107,7 +118,7 @@ internal static partial class Steps
         }
         else
         {
-            text = await File.ReadAllTextAsync(files[0]);
+            text = Cli.DecodeScript(await File.ReadAllBytesAsync(files[0]), Cli.AnsiEncoding());
         }
 
         if (a.Has("on")) return await OnSeveralAsync(text, a.Get("on") ?? "", args, output);
@@ -125,23 +136,38 @@ internal static partial class Steps
         if (targets.Count > 16) throw new UsageException("--on: at most 16 PCs at a time. Nothing was run.");
 
         // A line that is no command, or one with a target of its own, is found before any PC does anything.
-        var no = 0;
+        var steps = new List<Step>();
         var lineNo = 0;
         foreach (var raw in text.Replace("\r\n", "\n").Split('\n'))
         {
             lineNo++;
             var line = raw.Trim();
             if (line.Length == 0 || line[0] == '#') continue;
-            var (step, error) = Parse(line, ++no);
+            var (step, error) = Parse(line, steps.Count + 1);
             if (step == null || TargetOf(step.Argv) != null)
             {
                 output.WriteLine($"run: line {lineNo}: {(step == null ? error : "names a target of its own (-t), which does not go with --on.")} Nothing was run.");
                 return 2;
             }
+
+            steps.Add(step);
         }
 
-        var file = Path.Combine(Path.GetTempPath(), $"{AppInfo.Name}-steps-{Guid.NewGuid():N}.txt");
-        await File.WriteAllTextAsync(file, text);
+        // The runs end with this process, however it ends: nobody would get what they say. Ctrl+C does not reach them
+        // (each has a console of its own): with --repeat and --for the first one is passed on, and ends them after their
+        // round, with their reports.
+        using var together = new ChildGroup();
+        var stopName = $"Local\\{AppInfo.Name}-run-{Guid.NewGuid():N}";
+        using var stopAfterRound = new EventWaitHandle(false, EventResetMode.ManualReset, stopName);
+        var again = args.Any(x => x.Split('=')[0] is "--repeat" or "--for");
+        var pressed = false;
+        ConsoleCancelEventHandler onStop = (_, e) =>
+        {
+            if (pressed || !again) return;
+            (e.Cancel, pressed) = (true, true);
+            stopAfterRound.Set();
+        };
+        Console.CancelKeyPress += onStop;
         try
         {
             var rest = new List<string>();
@@ -155,7 +181,7 @@ internal static partial class Steps
                 }
             }
 
-            var runs = await Task.WhenAll(targets.Select(t => OnOneAsync(t, file, rest)));
+            var runs = await Task.WhenAll(targets.Select(t => OnOneAsync(t, text, rest, together, stopName)));
             var table = new Table("PC", "RESULT", ">TOOK", "SUMMARY");
             foreach (var r in runs) table.Add(r.target, r.code == 0 ? "ok" : $"FAILED ({r.code})", Format.Duration(r.took), Format.Clip(Summary(r.text, r.code), 130));
             output.Write(table.ToString());
@@ -169,12 +195,14 @@ internal static partial class Steps
             foreach (var r in failed) output.WriteLine($"=== {r.target}\n{r.text.TrimEnd()}");
 
             // What the steps marked `show` said, where the PCs that passed do not agree.
-            var shown = runs.Where(r => r.code == 0).Select(r => (r.target, steps: Shown(r.text))).ToList();
+            var asked = steps.Where(s => s.Show).ToList();
+            var shown = runs.Where(r => r.code == 0).Select(r => (r.target, steps: Shown(r.text, asked))).ToList();
             if (shown.Count > 0)
             {
-                foreach (var step in shown[0].steps.Keys)
+                for (var n = 0; n < asked.Count; n++)
                 {
-                    var answers = shown.Select(s => (s.target, text: s.steps.GetValueOrDefault(step, "(nothing)"))).GroupBy(x => x.text).ToList();
+                    if (shown.Select(s => s.steps[n].step).FirstOrDefault(x => x != null) is not { } step) continue; // it failed everywhere, and was allowed to (try)
+                    var answers = shown.Select(s => (s.target, text: s.steps[n].answer ?? "(nothing: it failed)")).GroupBy(x => x.text).ToList();
                     if (answers.Count == 1) output.WriteLine($"> {step}\n{(shown.Count > 1 ? $"[the same on {shown.Count} PCs]\n" : "")}{answers[0].Key}");
                     else
                     {
@@ -189,19 +217,68 @@ internal static partial class Steps
         }
         finally
         {
-            File.Delete(file);
+            Console.CancelKeyPress -= onStop;
         }
     }
 
-    private static async Task<(string target, int code, TimeSpan took, string text)> OnOneAsync(string target, string file, List<string> options)
+    private const string StopVariable = "AGENTPROBE_RUN_STOP"; // names the event that tells a run of --on to end after its round
+
+    private static async Task<(string target, int code, TimeSpan took, string text)> OnOneAsync(string target, string steps, List<string> options, ChildGroup together, string stopName)
     {
-        var start = new ProcessStartInfo(AppInfo.ExePath) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true, StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8 };
-        foreach (var word in new[] { "-t", target, "run", file }.Concat(options)) start.ArgumentList.Add(word);
+        var start = new ProcessStartInfo(AppInfo.ExePath)
+        {
+            UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,
+            StandardInputEncoding = new UTF8Encoding(false), StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8,
+        };
+        foreach (var word in new[] { "-t", target, "run", "-" }.Concat(options)) start.ArgumentList.Add(word);
+        start.Environment[StopVariable] = stopName;
         var sw = Stopwatch.StartNew();
         using var p = Process.Start(start) ?? throw new InvalidOperationException("the run could not be started");
-        var texts = await Task.WhenAll(p.StandardOutput.ReadToEndAsync(), p.StandardError.ReadToEndAsync());
+        together.Add(p); // before it has its steps: it does nothing until they have all come
+        var reading = Task.WhenAll(p.StandardOutput.ReadToEndAsync(), p.StandardError.ReadToEndAsync());
+        try
+        {
+            await p.StandardInput.WriteAsync(steps);
+            p.StandardInput.Close();
+        }
+        catch (IOException)
+        {
+            // it has ended already: what it said tells why
+        }
+
+        var texts = await reading;
         await p.WaitForExitAsync();
         return (target, p.ExitCode, sw.Elapsed, (texts[0] + texts[1]).Replace("\r\n", "\n"));
+    }
+
+    /// <summary>Processes that end when this object, or this process, does. What they start themselves (agentprobe's background process) is not in it and stays.</summary>
+    private sealed partial class ChildGroup : IDisposable
+    {
+        private readonly nint _job = CreateJobObjectW(0, 0);
+
+        public unsafe ChildGroup()
+        {
+            var info = stackalloc byte[144]; // JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+            new Span<byte>(info, 144).Clear();
+            *(uint*)(info + 16) = 0x2000 | 0x1000; // LimitFlags: KILL_ON_JOB_CLOSE, SILENT_BREAKAWAY_OK
+            SetInformationJobObject(_job, 9, info, 144); // JobObjectExtendedLimitInformation
+        }
+
+        public void Add(Process p) => AssignProcessToJobObject(_job, p.Handle);
+
+        public void Dispose() => CloseHandle(_job);
+
+        [System.Runtime.InteropServices.LibraryImport("kernel32.dll")]
+        private static partial nint CreateJobObjectW(nint attributes, nint name);
+
+        [System.Runtime.InteropServices.LibraryImport("kernel32.dll")]
+        private static unsafe partial int SetInformationJobObject(nint job, int infoClass, void* info, uint length);
+
+        [System.Runtime.InteropServices.LibraryImport("kernel32.dll")]
+        private static partial int AssignProcessToJobObject(nint job, nint process);
+
+        [System.Runtime.InteropServices.LibraryImport("kernel32.dll")]
+        private static partial int CloseHandle(nint handle);
     }
 
     /// <summary>The one line that says how a run ended.</summary>
@@ -211,20 +288,32 @@ internal static partial class Steps
         return (code == 0 ? lines.LastOrDefault(l => l.StartsWith("ok: ", StringComparison.Ordinal)) : lines.FirstOrDefault(l => l.Contains(" FAILED ", StringComparison.Ordinal))) ?? lines.FirstOrDefault() ?? "no answer";
     }
 
-    /// <summary>The answers of the `show` steps in a run's output, by step.</summary>
-    private static Dictionary<string, string> Shown(string text)
+    /// <summary>
+    /// The answers of the `show` steps in a run's output, in the order of the steps: the step as it was run ({n} filled
+    /// in) and what it said, or nulls for one that is not there. A step's output can look like anything, so a line ends
+    /// an answer only when it is the next step's own line or the run's last "ok".
+    /// </summary>
+    private static (string? step, string? answer)[] Shown(string text, List<Step> asked)
     {
-        var result = new Dictionary<string, string>();
-        string? step = null;
-        foreach (var l in text.TrimEnd('\n').Split('\n'))
+        var result = new (string? step, string? answer)[asked.Count];
+        var headers = asked.Select(s => new System.Text.RegularExpressions.Regex("^" + System.Text.RegularExpressions.Regex.Escape(s.Text).Replace("\\{n}", "[0-9]+", StringComparison.Ordinal) + "$")).ToList();
+        var lines = text.TrimEnd('\n').Split('\n').ToList();
+        var end = lines.FindLastIndex(l => OkLine().IsMatch(l));
+        var at = -1;
+        foreach (var l in lines.Take(end < 0 ? lines.Count : end))
         {
-            if (l.StartsWith("ok: ", StringComparison.Ordinal)) step = null;
-            else if (l.StartsWith("> ", StringComparison.Ordinal)) result[step = l[2..]] = "";
-            else if (step != null) result[step] += (result[step].Length > 0 ? "\n" : "") + l;
+            var next = l.StartsWith("> ", StringComparison.Ordinal) ? headers.FindIndex(at + 1, h => h.IsMatch(l[2..])) : -1;
+            if (next >= 0) result[at = next] = (l[2..], null);
+            else if (at >= 0 && !NoteLine().IsMatch(l)) result[at].answer = result[at].answer is { } before ? before + "\n" + l : l;
         }
 
+        for (var i = 0; i < result.Length; i++)
+            if (result[i].step != null) result[i].answer ??= "";
         return result;
     }
+
+    [System.Text.RegularExpressions.GeneratedRegex(@"^ok: \d+ (step|round)s? ")]
+    private static partial System.Text.RegularExpressions.Regex OkLine();
 
     public static async Task<int> RunTextAsync(string text, string? target, TextWriter output, bool evidence = true, Rounds? rounds = null)
     {
@@ -285,7 +374,9 @@ internal static partial class Steps
         var lastGood = 0;
         var (done, firstFailure, last) = (0, "", "");
         var result = 0;
+        var gone = false;
         var stop = false;
+        using var told = Environment.GetEnvironmentVariable(StopVariable) is { Length: > 0 } stopName && EventWaitHandle.TryOpenExisting(stopName, out var there) ? there : null; // a run of --on
         ConsoleCancelEventHandler onStop = (_, e) => (e.Cancel, stop) = (!stop, true); // the first Ctrl+C ends after this round, with the report
         Console.CancelKeyPress += onStop;
         try
@@ -299,6 +390,7 @@ internal static partial class Steps
                 var at = 0;
                 var code = await RunStepsAsync(round, target, text, evidence && failed.Count == 0, (step, seconds) => (took[step - 1], at) = (seconds, step), (step, note) => noted.Add((n, step, note)));
                 done = n;
+                if (told?.WaitOne(0) == true) stop = true;
                 if (code == 0)
                 {
                     times.Add(took);
@@ -308,7 +400,8 @@ internal static partial class Steps
 
                 failed.Add((n, at, code, round[at - 1].Text));
                 if (failed.Count == 1) (firstFailure, result, failedAfter) = (text.ToString(), code, total.Elapsed);
-                if (!rounds.KeepGoing || code is 3 or 5 or 75) break; // the PC is gone, or its person said stop: not a failure of the test
+                if (!rounds.KeepGoing) break;
+                if (gone = await GoneAsync(round[at - 1].Argv, target, code)) break; // not a failure of the test
             }
         }
         finally
@@ -329,7 +422,7 @@ internal static partial class Steps
 
         output.WriteLine(failed.Count == 0
             ? $"ok: {done} round{(done == 1 ? "" : "s")} of {steps.Count} steps in {Format.Duration(total.Elapsed)}{(stop ? " (stopped with Ctrl+C)" : "")}"
-            : $"{done - failed.Count} of {done} rounds passed, {failed.Count} failed{(rounds.KeepGoing ? "" : $" (stopped there; --keep-going counts how often)")}");
+            : $"{done - failed.Count} of {done} rounds passed, {failed.Count} failed{(gone ? $" (stopped there: the PC cannot be reached or is paused, exit {failed[^1].code})" : rounds.KeepGoing ? stop ? " (stopped with Ctrl+C)" : "" : " (stopped there; --keep-going counts how often)")}");
         if (failed.Count > 1)
             foreach (var g in failed.GroupBy(f => (f.step, f.code)).OrderByDescending(g => g.Count()).Take(6))
                 output.WriteLine($"  step {g.Key.step} (exit {g.Key.code}) x{g.Count()}, rounds {string.Join(", ", g.Take(8).Select(f => f.round))}{(g.Count() > 8 ? ", ..." : "")}: {Format.Clip(g.First().text, 80)}");
@@ -417,7 +510,7 @@ internal static partial class Steps
 
             // What the target shows at this moment, while it still shows it. Not when the target could not be
             // reached or its person said "not now": there is nothing to look at, or nothing may be run.
-            if (evidence && code is not (3 or 5 or 75))
+            if (evidence && !await GoneAsync(step.Argv, target, code))
             {
                 var (wCode, windows, _) = await RunOneAsync(["windows"], TargetOf(step.Argv) ?? target);
                 if (wCode == 0) output.WriteLine("--- windows on the target now\n" + windows.TrimEnd('\n'));
@@ -434,6 +527,16 @@ internal static partial class Steps
         output.WriteLine($"ok: {steps.Count} step{(steps.Count == 1 ? "" : "s")} in {Format.Duration(total.Elapsed)}" +
                          (allowed.Count > 0 ? $"; failed but allowed to (try): {string.Join(", ", allowed)}" : ""));
         return 0;
+    }
+
+    /// <summary>
+    /// Did the step end because the PC is gone (3, 75) or paused (5)? A program that was run there can end with the same
+    /// numbers: then the PC is asked.
+    /// </summary>
+    private static async Task<bool> GoneAsync(string[] argv, string? target, int code)
+    {
+        if (code is not (3 or 5 or 75)) return false;
+        return CommandOf(argv) is not ("exec" or "result") || (await RunOneAsync(["windows"], TargetOf(argv) ?? target)).code is 3 or 5 or 75;
     }
 
     /// <summary>
@@ -457,10 +560,14 @@ internal static partial class Steps
                 if (w is "-o" or "--out") i++;
                 else if (w != "--full") command = i;
             }
-            else if (w == "--" || (argv[command].ToLowerInvariant() is "exec" or "start" && (!w.StartsWith('-') || w == "-")))
+            else if (w == "--") break;
+            else if (argv[command].ToLowerInvariant() is "exec" or "start" && w is not ("--full" or "-o" or "--out") && !w.StartsWith("-o=", StringComparison.Ordinal) && !w.StartsWith("--out=", StringComparison.Ordinal))
             {
-                break;
+                var words = CommandLine.ExecOption(argv[command].ToLowerInvariant(), w);
+                if (words == 0) break; // the command text, or -f, --exe and --lnk with what belongs to them
+                i += words - 1;
             }
+            else if (w is "-o" or "--out") i++;
         }
 
         return found;
@@ -500,7 +607,8 @@ internal static partial class Steps
             return (0, "", []);
         }
 
-        if (target != null && TargetOf(argv) == null) argv = ["-t", target, .. argv];
+        // (list and compare are about no one PC: they do not take the target of the run.)
+        if (target != null && TargetOf(argv) == null && CommandOf(argv) is not ("list" or "targets" or "compare")) argv = ["-t", target, .. argv];
         var all = new StringBuilder();
         var errors = new StringBuilder();
         var outWriter = new CallbackWriter(s =>
@@ -521,8 +629,9 @@ internal static partial class Steps
             // Only what this call prints is collected: another call in this process (MCP serves several at a time) keeps its own.
             using (ConsoleCapture.Begin(outWriter, errWriter)) code = await Cli.DispatchAsync(argv);
         }
-        catch (Exception ex) when (ex is IOException or InvalidOperationException or UnauthorizedAccessException)
+        catch (Exception ex) when (ex is not OperationCanceledException || !Cli.CallCancelled.Value.IsCancellationRequested)
         {
+            // Whatever it was, it is this step that failed: `try`, the evidence and the steps left over go by that.
             all.Append(ex.Message).Append('\n');
             code = 1;
         }
@@ -539,6 +648,8 @@ internal static partial class Steps
     /// <summary>The notes the target adds to any command's answer on stdout (see TargetSession: CrashNotes, SessionNotes, SystemPrompts).</summary>
     [System.Text.RegularExpressions.GeneratedRegex(@"^\[(blackbox kept |device ""|Windows logged this on the target|\S.* gained \d+ lines? since the last command|.* is NOT RESPONDING\.|a system dialog is waiting|disabled right now|the target shows its secure desktop)")]
     private static partial System.Text.RegularExpressions.Regex NoteStart();
+
+    internal static bool IsNote(string line) => line.StartsWith('[') && line.EndsWith(']') && NoteStart().IsMatch(line);
 
     /// <summary>A line of a run's answer that carries such a note: of a step, or of a round of --repeat.</summary>
     [System.Text.RegularExpressions.GeneratedRegex(@"^(step \d+ \(.*\)|round [\d, .]+ step \d+): \[.*\]\s*$")]
@@ -557,6 +668,7 @@ internal static partial class Steps
         var tokens = CommandLine.Tokenize(line);
         if (tokens.Count > 1 && tokens[0].text.Equals(AppInfo.Name, StringComparison.OrdinalIgnoreCase)) tokens.RemoveAt(0);
         if (tokens.Count == 0) return (null, "no command after show/try.");
+        static (Step?, string) Wrong(string name, string why) => (null, $"{name}: {why}");
 
         // The command word, after any -t/--full/-o in front of it.
         var at = 0;
@@ -565,7 +677,8 @@ internal static partial class Steps
         var name = tokens[at].text.ToLowerInvariant();
         if (name == "sleep")
         {
-            if (tokens.Count != at + 2 || ArgParser.ParseDuration(tokens[at + 1].text) == null) return (null, "sleep wants a time: sleep 500ms.");
+            if (tokens.Count != at + 2 || ArgParser.ParseDuration(tokens[at + 1].text) is not { } pause) return (null, "sleep wants a time: sleep 500ms.");
+            if (pause > TimeSpan.FromDays(24)) return (null, "sleep: at most 24d.");
             return (new Step(no, line, ["sleep", tokens[at + 1].text], show, attempt), "");
         }
 
@@ -589,20 +702,22 @@ internal static partial class Steps
                     break;
                 }
 
-                if (w is "--quiet-ok" or "--no-fold" or "--dismiss-firewall" or "--measure" or "--unelevated" or "--full") i++;
-                else if (w is "--shell" or "--cwd" or "--timeout" or "--name" or "--env" or "--replace" or "--replace-wait" or "--reattach" or "-t" or "--target" or "-o" or "--out") i += 2;
+                if (CommandLine.ExecOption(name, line, tokens[i]) is > 0 and var taken) i += taken;
+                else if (w == "--full" || w.StartsWith("--target=", StringComparison.Ordinal) || w.StartsWith("--out=", StringComparison.Ordinal) || w.StartsWith("-o=", StringComparison.Ordinal)) i++;
+                else if (w is "-t" or "--target" or "-o" or "--out") i += 2;
                 else break;
             }
 
             if (!whole)
             {
                 if (i >= tokens.Count) return (null, $"{name}: no command given.");
-                var start = tokens[i].start;
-                var rest = line[start..].Trim();
-                var oneQuoted = i == tokens.Count - 1 && rest.Length >= 2 && rest[0] is '\'' or '"' && rest[^1] == rest[0];
-                words = [.. words.Take(i), oneQuoted ? tokens[i].text : rest];
+                if (CommandLine.Unreadable(tokens.Take(i)) is { } option) return Wrong(name, option);
+                if (CommandLine.CommandText(line[tokens[i].start..], out var why) is not { } text) return Wrong(name, why);
+                return (new Step(no, line, [.. words.Take(i), text], show, attempt), "");
             }
         }
+
+        if (CommandLine.Unreadable(tokens) is { } unreadable) return Wrong(name, unreadable);
 
         return (new Step(no, line, [.. words], show, attempt), "");
     }

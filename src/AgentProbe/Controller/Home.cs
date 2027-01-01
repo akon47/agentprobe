@@ -888,7 +888,14 @@ internal static partial class Home
                 return;
             }
 
-            var words = CommandLine.Tokenize(line).Select(t => t.text).ToList();
+            var tokens = CommandLine.Tokenize(line);
+            if (CommandLine.Unreadable(tokens) != null)
+            {
+                Say(Lang.T("The quotes in that line do not match up (text in quotes: 'text'). Nothing was run.", "그 줄의 따옴표가 짝이 맞지 않습니다 (따옴표로 묶을 때는 'text'). 아무것도 실행하지 않았습니다."));
+                return;
+            }
+
+            var words = tokens.Select(t => t.text).ToList();
             if (words.Count > 0 && (words[0].Equals(AppInfo.Name, StringComparison.OrdinalIgnoreCase) || words[0].Equals(AppInfo.Name + ".exe", StringComparison.OrdinalIgnoreCase))) words.RemoveAt(0);
             RunWords(words, line);
         }

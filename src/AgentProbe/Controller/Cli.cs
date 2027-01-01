@@ -24,6 +24,16 @@ internal static partial class Cli
         Console.Out.NewLine = "\n"; // one byte per line break is enough for an agent
         Console.Error.NewLine = "\n";
         _rawWords = RawWords(argv);
+
+        // Double quotes that Windows took as quoting are gone from a word, and the command would answer about another
+        // text than was written: `--grep '"level":"error"'` finds nothing. (exec and start say so themselves, for a
+        // command text.) Before anything else: a word can have come apart into two.
+        if (_rawWords?.FirstOrDefault(w => w.LostQuotes) is { Value: not null } lost && !ExecLikeTools.Contains(Steps.CommandOf(argv)))
+        {
+            return Fail($"{Steps.CommandOf(argv)}: a word reached agentprobe as `{Util.Format.Clip(lost.Value, 200)}`, with double quotes taken out of it that Windows read as quoting of the command line. Nothing was run. " +
+                        "Windows PowerShell 5.1 passes a single-quoted text with double quotes inside like this: write each of those as \\\" ('\\\"level\\\":\\\"error\\\"'), or put the command in a file, where no quoting is lost (`agentprobe run <file>`).");
+        }
+
         return await DispatchAsync(argv);
     }
 
@@ -97,13 +107,27 @@ internal static partial class Cli
             if (a == "--" && !afterOption) break;
 
             // -x too: the parser reads every word that begins with a dash and is not a number as an option, so a
-            // word like that which the tool does not know would be dropped, and the word after it with it.
-            var isOption = (a.Length >= 3 && a.StartsWith("--", StringComparison.Ordinal) && char.IsAsciiLetter(a[2])) || (a.Length >= 2 && a[0] == '-' && char.IsAsciiLetter(a[1]));
-            afterOption = isOption && !a.Contains('=');
-            if (isOption && !known.Contains(a.Split('=', 2)[0])) return a;
+            // word like that which the tool does not know would be dropped, and the word after it with it. (One that
+            // is no option anywhere, -5% or a Korean word, is a value where a value is wanted.)
+            var name = a.Split('=', 2)[0];
+            var isOption = Util.ArgParser.IsOption(a) && (!afterOption || char.IsAsciiLetter(a.TrimStart('-').FirstOrDefault()));
+            if (isOption && !known.Contains(name)) return a;
+            afterOption = isOption && !a.Contains('=') && !TakesNoValue(tool, name);
         }
 
         return null;
+    }
+
+    /// <summary>Is the option one without a value? As far as the tool says so, in its list or in its usage ([--tree], [--running | ...).</summary>
+    private static bool TakesNoValue(Tool tool, string option) =>
+        tool.Flags.Contains(option.TrimStart('-'), StringComparer.OrdinalIgnoreCase) || tool.Usage.Contains($"[{option}]", StringComparison.OrdinalIgnoreCase) || tool.Usage.Contains($"[{option} |", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>The options' names in lower case, as everything that looks for one writes it: `stop --If-Idle` passed the check, and then stopped without the condition.</summary>
+    private static string[] InLowerCase(string[] args)
+    {
+        var end = Array.IndexOf(args, "--");
+        return [.. args.Select((a, i) => (end < 0 || i < end) && a.Length > 2 && a.StartsWith("--", StringComparison.Ordinal) && char.IsAsciiLetter(a[2])
+            ? a.IndexOf('=') is > 0 and var eq ? a[..eq].ToLowerInvariant() + a[eq..] : a.ToLowerInvariant() : a)];
     }
 
     /// <summary>What is said when a tool is given an option it does not take: with the ones it does take, which saves the look into its help.</summary>
@@ -398,6 +422,7 @@ internal static partial class Cli
         }
 
         var args = ExtractGlobals(command, rest, ref target, ref full, ref outPath);
+        var askedOut = outPath;
 
         // AGENTPROBE_TARGET names the PC for commands that run on one, when -t is not given: a piece of work then
         // keeps its target whatever else connects. (Not for `update`, where -t changes what is updated.)
@@ -430,12 +455,34 @@ internal static partial class Cli
                         $"{command}: 알 수 없는 옵션 '{notTaken}'. 아무것도 하지 않았습니다. " + (takes.Count == 0 ? "이 명령은 옵션을 받지 않습니다." : $"받는 옵션: {string.Join(' ', takes)}.") + $" (`agentprobe help {command}`; -로 시작하는 값은 --옵션=값 으로 적습니다)"));
                 }
 
+                args = InLowerCase(args);
+                if (command != "compare" && args.FirstOrDefault(x => x.StartsWith("--", StringComparison.Ordinal) && x.Contains('=')) is { } valued)
+                {
+                    return Fail(Util.Lang.P(
+                        $"{command}: {valued.Split('=')[0]} takes no value: give it as it is, or leave it out. Nothing was done.",
+                        $"{command}: {valued.Split('=')[0]}에는 값을 주지 않습니다. 그대로 적거나 빼세요. 아무것도 하지 않았습니다."));
+                }
+
                 if (!session.Words && args.FirstOrDefault(x => x.Length == 0 || x[0] != '-') is { } extra)
                 {
                     return Fail(Util.Lang.P(
                         $"{command}: '{extra}' is a word too many: it takes no arguments. Nothing was done. (`agentprobe help {command}`)",
                         $"{command}: '{extra}'은(는) 남는 단어입니다. 이 명령은 인수를 받지 않습니다. 아무것도 하지 않았습니다. (`agentprobe help {command}`)"));
                 }
+            }
+
+            // The name of a PC goes with the ones that are about a PC. `-t LAB-PC01 stop` reads as the end of that
+            // session, and would end the background process with all of them.
+            if (target != null && (command is not ("name" or "push" or "run" or "update") || (command == "run" && !targetFromEnvironment && args.Any(x => x == "--on" || x.StartsWith("--on=", StringComparison.Ordinal)))))
+            {
+                var (en, ko) = command switch
+                {
+                    "stop" => ($"it ends agentprobe's background process on THIS PC, with every connection. To end the session with that PC: agentprobe -t {target} end.", $"이 PC의 agentprobe 백그라운드 프로세스와 모든 연결을 끝내는 명령입니다. 그 PC의 세션만 끝내려면: agentprobe -t {target} end"),
+                    "compare" => ("name both PCs after it: agentprobe compare <target-a> <target-b>.", "두 PC의 이름을 뒤에 적습니다: agentprobe compare <대상-a> <대상-b>"),
+                    "run" => ("--on names the PCs.", "PC는 --on으로 지정합니다."),
+                    _ => ("it is about this PC, or about all of them.", "이 PC나 연결된 모든 PC에 관한 명령입니다."),
+                };
+                return Fail(Util.Lang.P($"{command}: -t does not go with it: {en} Nothing was done.", $"{command}: -t와 함께 쓰지 않습니다. {ko} 아무것도 하지 않았습니다."));
             }
 
             // -o is where a file that a command sends back is saved, --full prints a long answer whole: neither means
@@ -548,7 +595,7 @@ internal static partial class Cli
 
         if (ToolRegistry.Find(command) is not { } tool) return Fail(UnknownCommandText(command));
 
-        if (args.Contains("--help") || args.Contains("-h"))
+        if (AsksForHelp(tool, args))
         {
             Console.WriteLine(tool.Usage.TrimEnd());
             return 0;
@@ -557,6 +604,7 @@ internal static partial class Cli
         // An option the tool does not take would be ignored without a word, and the answer would look like one to
         // the question asked (`read --since 07:40` read the whole file). It is refused here instead.
         if (UnknownOption(tool, args) is { } unknownOption) return Fail(UnknownOptionText(tool, unknownOption));
+        if (!ExecLikeTools.Contains(tool.Name) && tool.Name != "type") args = InLowerCase(args);
 
         // Git Bash rewrites an argument that begins with / into a Windows path before this program sees it: /c arrives
         // as C:/, /quiet as C:/Program Files/Git/quiet. Said, not refused: such a path can be meant.
@@ -568,23 +616,24 @@ internal static partial class Cli
         if (await ClientSide.TryRunAsync(target, tool, args, outPath) is { } here)
         {
             (here.code is 0 or 1 ? Console.Out : Console.Error).Write(here.text);
-            return here.code;
+            return NothingSaved(here.code, tool.Name == "report" ? null : askedOut);
         }
 
         var quietOk = false;
         TimeSpan? reattach = null;
         var toolArgs = ExecLikeTools.Contains(tool.Name) ? BuildExecArgs(tool.Name, args, out quietOk, out reattach) : args;
         if (toolArgs == null) return 2;
-        if (tool.Name == "http" && Array.FindIndex(toolArgs, x => x is "--json" or "--body") is >= 0 and var given && given + 1 < toolArgs.Length && toolArgs[given + 1] == "-")
+        if (tool.Name == "http" && Array.FindIndex(toolArgs, x => x is "--json" or "--body" or "--json=-" or "--body=-") is >= 0 and var given && (toolArgs[given].EndsWith("=-", StringComparison.Ordinal) || (given + 1 < toolArgs.Length && toolArgs[given + 1] == "-")))
         {
             if (ReadStdin("http") is not { } sent) return 2;
-            toolArgs = [.. toolArgs[..given], $"{toolArgs[given]}={sent}", .. toolArgs[(given + 2)..]]; // with =: a text may begin with a dash
+            var words = toolArgs[given].EndsWith("=-", StringComparison.Ordinal) ? 1 : 2;
+            toolArgs = [.. toolArgs[..given], $"{toolArgs[given].Split('=')[0]}={sent}", .. toolArgs[(given + words)..]]; // with =: a text may begin with a dash
         }
 
         // `pull` takes the local destination as its optional second argument.
         if (tool.Name == "pull" && toolArgs.Length >= 2 && outPath == null)
         {
-            outPath = toolArgs[1];
+            askedOut = outPath = toolArgs[1];
             toolArgs = [toolArgs[0], .. toolArgs[2..]];
         }
 
@@ -611,7 +660,29 @@ internal static partial class Cli
         if (Target.LocalSession.IsName(target))
         {
             if (Target.LocalSession.Refusal(tool.Name, toolArgs) is { } notHere) return Fail(notHere);
-            if (!Target.LocalSession.Takes(tool, toolArgs)) return await LocalRunner.RunAsync(tool, toolArgs, Console.Out, Console.Error, outPath);
+            if (!Target.LocalSession.Takes(tool, toolArgs))
+            {
+                // The same limits as for an answer that comes from a session.
+                var limiter = new OutputLimiter(tool.Name, full, quietOk: quietOk);
+                var (output, errors) = (new CallbackWriter(s => Limited(s, false)), new CallbackWriter(s => Limited(s, true)));
+                void Limited(string text, bool err)
+                {
+                    lock (limiter) limiter.Write(text, err);
+                }
+
+                var sent = false;
+                var code = 1;
+                try
+                {
+                    code = await LocalRunner.RunAsync(tool, toolArgs, output, errors, outPath, () => sent = true);
+                }
+                finally
+                {
+                    lock (limiter) limiter.Finish(code);
+                }
+
+                return sent ? code : NothingSaved(code, askedOut);
+            }
         }
 
         var req = new PipeMsg
@@ -630,9 +701,34 @@ internal static partial class Cli
             req.TimeoutSec = (int)(a.GetDuration("timeout")?.TotalSeconds ?? 0);
         }
 
-        var answered = await DaemonAsync(req, tool.Name, full, quietOk: quietOk);
+        var saved = false;
+        var answered = await DaemonAsync(req, tool.Name, full, quietOk: quietOk, onSaved: () => saved = true);
+        if (!saved) NothingSaved(answered, askedOut);
         if (answered == 3 && targetFromEnvironment) Console.Error.WriteLine($"(the target name '{target}' came from the environment variable AGENTPROBE_TARGET)");
         return answered;
+    }
+
+    /// <summary>-o with a command that went well and sent no file back: its answer is on the screen and not where it was wanted.</summary>
+    private static int NothingSaved(int code, string? askedOut)
+    {
+        if (code == 0 && askedOut != null) Console.Error.WriteLine($"[-o: this command sent no file back, so nothing was saved as {askedOut}. Its output is above; `> file` keeps that]");
+        return code;
+    }
+
+    /// <summary>Is this a question about the command (--help, -h)? For exec and start only in front of the command text: after it, it is the program's own.</summary>
+    private static bool AsksForHelp(Tool tool, string[] args)
+    {
+        static bool Help(string word) => word is "--help" or "-h";
+        if (tool.Name == "type") return args.Length > 0 && Help(args[0]);
+        if (!ExecLikeTools.Contains(tool.Name)) return args.TakeWhile(x => x != "--").Any(Help);
+        for (var i = 0; i < args.Length; i++)
+        {
+            if (Help(args[i])) return true;
+            if (CommandLine.ExecOption(tool.Name, args[i]) is var words && words == 0) return false;
+            i += words - 1;
+        }
+
+        return false;
     }
 
     /// <summary>AGENTPROBE_TARGET: the target for commands that name none, or null.</summary>
@@ -646,7 +742,14 @@ internal static partial class Cli
         for (var i = 0; i < args.Length; i++)
         {
             var a = args[i];
-            if (execLike && (!a.StartsWith('-') || a is "-" or "--"))
+            if (execLike && CommandLine.ExecOption(command, a) is > 0 and var words)
+            {
+                result.AddRange(args[i..Math.Min(i + words, args.Length)]); // an option with its value: what comes after it can still be one of ours
+                i += words - 1;
+                continue;
+            }
+
+            if (execLike && (!a.StartsWith('-') || a is "-" or "--" or "-f" or "--file" or "--exe" or "--lnk"))
             {
                 result.AddRange(args[i..]); // the command text (or a script's own arguments) starts here: leave it untouched
                 break;
@@ -664,8 +767,13 @@ internal static partial class Cli
                 throw new Util.UsageException(a is "-t" or "--target" ? $"{a} needs the name of a PC after it (`agentprobe list` has them). Nothing was run." : $"{a} needs a path on this PC after it. Nothing was run.");
             if (a is "-t" or "--target") target = args[++i];
             else if (a.StartsWith("--target=", StringComparison.Ordinal)) target = a[9..];
-            else if (a == "--full" && command is not ("dump" or "crashdumps")) full = true; // for those two it is the tool's own option
+            else if (a == "--full")
+            {
+                full = true;
+                if (command is "dump" or "crashdumps" or "hangs" or "clip") result.Add(a); // for those it is the tool's own option too
+            }
             else if (a is "-o" or "--out") outPath = args[++i];
+            else if (a.StartsWith("-o=", StringComparison.Ordinal) || a.StartsWith("--out=", StringComparison.Ordinal)) outPath = a[(a.IndexOf('=') + 1)..];
             else result.Add(a);
         }
 
@@ -688,6 +796,12 @@ internal static partial class Cli
         for (; i < args.Length; i++)
         {
             var a = args[i];
+            if (a.Contains('=') && CommandLine.ExecOption(tool, a) == 1)
+            {
+                args = [.. args[..i], .. a.Split('=', 2), .. args[(i + 1)..]]; // --timeout=5s is --timeout 5s
+                a = args[i];
+            }
+
             if (a == "-")
             {
                 script = ReadStdin(tool);
@@ -750,6 +864,7 @@ internal static partial class Cli
                     return null;
                 }
 
+                if (RefuseLostQuotes(tool, args[i..])) return null;
                 return [.. options, "--exe", args[i], "--", .. args[(i + 1)..]];
             }
 
@@ -762,6 +877,7 @@ internal static partial class Cli
                     return null;
                 }
 
+                if (RefuseLostQuotes(tool, args[i..])) return null;
                 return [.. options, "--lnk", args[i], "--", .. args[(i + 1)..]];
             }
 
@@ -812,6 +928,7 @@ internal static partial class Cli
 
             // What follows the file name goes to the script as its arguments (a leading -- only separates).
             var rest = args[i..];
+            if (RefuseLostQuotes(tool, rest)) return null;
             if (rest.Length > 0 && rest[0] == "--") rest = rest[1..];
             return [.. options, "--as-file", "--script", script!, "--", .. rest];
         }
@@ -865,8 +982,24 @@ internal static partial class Cli
         return [.. options];
     }
 
-    /// <summary>One word of the command line as Windows split it, and whether double quotes in it did more than enclose the whole word.</summary>
-    private readonly record struct RawWord(string Value, bool InnerQuotes);
+    /// <summary>The same for the arguments of a program or a script, which go to it word by word: a path with its own quotes ("C:\My App"\x) is right there.</summary>
+    private static bool RefuseLostQuotes(string tool, string[] words)
+    {
+        var raw = _rawWords;
+        if (raw == null || words.Length == 0 || raw.Count < words.Length) return false;
+        var tail = raw.Skip(raw.Count - words.Length).ToList();
+        if (!tail.Select(w => w.Value).SequenceEqual(words) || tail.FirstOrDefault(w => w.LostQuotes) is not { Value: not null } lost) return false;
+        Console.Error.WriteLine($"{tool}: an argument reached agentprobe as `{Util.Format.Clip(lost.Value, 200)}`, with double quotes taken out of it that Windows read as quoting of the command line. Nothing was run. " +
+                                "Windows PowerShell 5.1 passes a single-quoted text with double quotes inside like this: write each of those as \\\" ('{\\\"a\\\":1}'), or put the command in a file, where no quoting is lost (`agentprobe run <file>`).");
+        return true;
+    }
+
+    /// <summary>
+    /// One word of the command line as Windows split it; whether double quotes in it did more than enclose the whole
+    /// word; and whether those look like quotes of the text, and not like ones that were there to hold a word with a
+    /// space together (--grep="disk full", "C:\My App"\log.txt).
+    /// </summary>
+    private readonly record struct RawWord(string Value, bool InnerQuotes, bool LostQuotes);
 
     [System.Runtime.InteropServices.LibraryImport("kernel32.dll")]
     private static partial nint GetCommandLineW();
@@ -960,7 +1093,10 @@ internal static partial class Cli
 
             var value = sb.ToString();
             var wrapsWhole = quotes.Count == 2 && quotes[0].raw == start && quotes[0].at == 0 && quotes[1].raw == i - 1 && quotes[1].at == value.Length;
-            words.Add(new RawWord(value, quotes.Count > 0 && !wrapsWhole));
+            var inner = quotes.Count > 0 && !wrapsWhole;
+            var holdsTogether = quotes.Count == 2 && ((quotes[0].at > 0 && value[quotes[0].at - 1] is '=' && value[0] == '-' && quotes[1].at == value.Length) // --option="..."
+                                                      || ((quotes[0].at == 0 || value[quotes[0].at - 1] is '\\' or '/') && (quotes[1].at == value.Length || value[quotes[1].at] is '\\' or '/'))); // a part of a path
+            words.Add(new RawWord(value, inner, inner && !holdsTogether));
         }
 
         return words.Count == argv.Length && words.Select(w => w.Value).SequenceEqual(argv) ? words : null;
@@ -983,11 +1119,11 @@ internal static partial class Cli
     /// A script piped into agentprobe (exec - / exec -f -). Read as bytes and decoded by what they are: UTF-8 (with or
     /// without a byte-order mark), UTF-16 with its mark, else the console's code page.
     /// </summary>
-    private static string? ReadStdin(string tool)
+    internal static string? ReadStdin(string tool)
     {
         if (StdinTaken)
         {
-            Console.Error.WriteLine($"{tool}: '-' reads from stdin, which is not there for a command that comes through MCP. Nothing was run. Give the text in the command itself, or save it in a file ({tool} -f <file>).");
+            Console.Error.WriteLine($"{tool}: '-' reads from stdin, which is not there for a command that comes through MCP. Nothing was run. Give the text in the command itself, or save it in a file ({tool} {(tool == "run" ? "" : "-f ")}<file>).");
             return null;
         }
 
@@ -1056,7 +1192,7 @@ internal static partial class Cli
     }
 
     /// <summary>The PC's ANSI code page: what Windows PowerShell 5.1 and Notepad of old save a file in without a byte-order mark.</summary>
-    private static Encoding AnsiEncoding()
+    internal static Encoding AnsiEncoding()
     {
         try
         {
@@ -1179,7 +1315,9 @@ internal static partial class Cli
     public static bool StdinTaken { get; set; }
 
     /// <exception cref="OperationCanceledException"><see cref="CallCancelled"/>: the connection is closed, which makes the background process cancel the command on the target.</exception>
-    public static async Task<int> DaemonAsync(PipeMsg req, string tool, bool full, TextWriter? capture = null, bool quietOk = false)
+    /// <param name="captureErrors">Where errors and warnings go when the output is captured (default: to <paramref name="capture"/>, mixed with it).</param>
+    /// <param name="onSaved">Called for each file that came back and was saved.</param>
+    public static async Task<int> DaemonAsync(PipeMsg req, string tool, bool full, TextWriter? capture = null, bool quietOk = false, TextWriter? captureErrors = null, Action? onSaved = null)
     {
         var pipe = await ConnectOrStartAsync();
         if (pipe == null)
@@ -1192,10 +1330,10 @@ internal static partial class Cli
                     "Could not start the agentprobe background process. Try `agentprobe daemon` to see why.",
                     "agentprobe 백그라운드 프로세스를 시작하지 못했습니다. `agentprobe daemon`을 실행해 이유를 확인하세요."));
         }
-        return await RequestAsync(pipe, req, tool, full, capture, quietOk);
+        return await RequestAsync(pipe, req, tool, full, capture, quietOk, captureErrors, onSaved);
     }
 
-    private static async Task<int> RequestAsync(NamedPipeClientStream pipe, PipeMsg req, string tool, bool full, TextWriter? capture = null, bool quietOk = false)
+    private static async Task<int> RequestAsync(NamedPipeClientStream pipe, PipeMsg req, string tool, bool full, TextWriter? capture = null, bool quietOk = false, TextWriter? captureErrors = null, Action? onSaved = null)
     {
         await using var _ = pipe;
         var cancelled = CallCancelled.Value;
@@ -1213,7 +1351,8 @@ internal static partial class Cli
         pipe.WriteByte((byte)'\n');
         await pipe.FlushAsync();
 
-        var limiter = new OutputLimiter(tool, full || capture != null, quietOk: quietOk);
+        var several = req.Target is { } to && (to.Contains(',') || to.Contains('*') || to.Equals("all", StringComparison.OrdinalIgnoreCase));
+        var limiter = new OutputLimiter(tool, full || capture != null, quietOk: quietOk, several: several);
         var reader = new StreamReader(pipe, Encoding.UTF8);
         var code = 75;
         var gotExit = false;
@@ -1228,10 +1367,11 @@ internal static partial class Cli
                     else limiter.Write(ev.Text ?? "", false);
                     break;
                 case "err":
-                    if (capture != null) capture.Write(ev.Text);
+                    if (capture != null) (captureErrors ?? capture).Write(ev.Text);
                     else limiter.Write(ev.Text ?? "", true);
                     break;
                 case "saved":
+                    onSaved?.Invoke();
                     if (capture != null) capture.Write($"saved: {ev.Text}\n");
                     else limiter.Write($"saved: {ev.Text}\n", false);
                     break;
@@ -1481,17 +1621,20 @@ internal static partial class Cli
 /// </summary>
 internal static class LocalRunner
 {
-    private static readonly Lazy<TargetRuntime> Runtime = new(() => new TargetRuntime(null, Environment.CurrentDirectory));
+    private static readonly Lazy<TargetRuntime> Runtime = new(() => new TargetRuntime(null, Environment.CurrentDirectory) { OneCommand = true });
 
-    public static async Task<int> RunAsync(Tool tool, string[] args, TextWriter output, TextWriter error, string? outPath)
+    /// <param name="onSaved">Called for each file the tool gave back and that was saved.</param>
+    /// <exception cref="OperationCanceledException"><see cref="Cli.CallCancelled"/>: nobody waits for the answer.</exception>
+    public static async Task<int> RunAsync(Tool tool, string[] args, TextWriter output, TextWriter error, string? outPath, Action? onSaved = null)
     {
-
-        using var cts = new CancellationTokenSource();
-        Console.CancelKeyPress += (_, e) =>
+        var cancelled = Cli.CallCancelled.Value;
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancelled);
+        ConsoleCancelEventHandler onStop = (_, e) =>
         {
             e.Cancel = true;
             cts.Cancel();
         };
+        Console.CancelKeyPress += onStop;
 
         var ctx = new ToolContext
         {
@@ -1501,18 +1644,36 @@ internal static class LocalRunner
             Runtime = Runtime.Value,
             SendFile = (name, path, zip, delete) =>
             {
-                var dest = Path.GetFullPath(outPath ?? ".");
-                if (zip)
+                // Where it lands is the same as for a file that comes from another PC (Daemon's Download): in a folder
+                // that exists, or a path that ends in a slash, under its own name; else the path is the copy.
+                var wanted = string.IsNullOrEmpty(outPath) ? "." : outPath;
+                var dest = Path.GetFullPath(wanted);
+                if (Directory.Exists(dest) || wanted[^1] is '\\' or '/') dest = Path.Combine(dest, name);
+                try
                 {
-                    System.IO.Compression.ZipFile.ExtractToDirectory(path, dest, true);
+                    if (zip)
+                    {
+                        Directory.CreateDirectory(dest);
+                        System.IO.Compression.ZipFile.ExtractToDirectory(path, dest, true);
+                    }
+                    else if (!string.Equals(Path.GetFullPath(path), dest, StringComparison.OrdinalIgnoreCase))
+                    {
+                        Directory.CreateDirectory(Path.GetDirectoryName(dest) ?? dest);
+                        File.Copy(path, dest, true);
+                    }
                 }
-                else
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                 {
-                    if (Directory.Exists(dest)) dest = Path.Combine(dest, name);
-                    if (!string.Equals(Path.GetFullPath(path), dest, StringComparison.OrdinalIgnoreCase)) File.Copy(path, dest, true);
+                    // What was made for this (a dump took its time) is not thrown away, nor left behind without a word.
+                    throw new Util.UsageException($"could not write {dest}: {ex.Message}" + (delete && !zip ? $" The file is kept as {path}." : ""));
+                }
+                finally
+                {
+                    if (delete && zip) File.Delete(path);
                 }
 
-                if (delete) File.Delete(path);
+                if (delete && !zip) File.Delete(path);
+                onSaved?.Invoke();
                 output.WriteLine($"saved: {dest}");
                 return Task.CompletedTask;
             },
@@ -1520,15 +1681,21 @@ internal static class LocalRunner
 
         try
         {
-            return await tool.Run(ctx, args);
+            var code = await tool.Run(ctx, args);
+            cancelled.ThrowIfCancellationRequested();
+            return code;
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (!cancelled.IsCancellationRequested)
         {
             return 130;
         }
         catch (Util.UsageException ex)
         {
             return Write(error, $"{tool.Name}: {ex.Message}");
+        }
+        finally
+        {
+            Console.CancelKeyPress -= onStop;
         }
     }
 

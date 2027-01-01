@@ -384,8 +384,11 @@ internal sealed class Dashboard(Daemon daemon)
         // Files a command sends back (screenshot, dump, pull) land in the user's Downloads folder.
         var downloads = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads", AppInfo.Name);
         Directory.CreateDirectory(downloads);
+        var quietOk = tool.Name == "exec" && args.Length > 0 && args[0] == "--quiet-ok"; // about what is shown here: not sent to the target
+        if (quietOk) args = args[1..];
         var (code, text) = await daemon.RunCapturedAsync(id, tool.Name, args, background, downloads + Path.DirectorySeparatorChar, ct);
-        if (text.Length > 400_000) text = text[..200_000] + "\n[... output cut ...]\n" + text[^100_000..];
+        if (quietOk && code == 0) text = OutputLimiter.Cut(text, tool.Name, true);
+        if (text.Length > 400_000) text = Util.Format.Head(text, 200_000) + "\n[... output cut ...]\n" + Util.Format.Tail(text, 100_000);
         if (code != 0 && !background) text = text.TrimEnd() + $"\n[exit {code}]";
         return (code != 3, text);
     }

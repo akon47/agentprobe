@@ -19,70 +19,119 @@ internal static class CommandLine
 
         if (tool.Name is "exec" or "start")
         {
-            // Options first, then the rest of the line verbatim so quotes reach the shell untouched.
+            // Options first, then the command text.
             var options = new List<string>();
+            var quietOk = false;
             var i = 1;
-            while (i < tokens.Count)
+            while (i < tokens.Count && ExecOption(tool.Name, line, tokens[i]) is > 0 and var words)
             {
-                var word = tokens[i].text;
-                if (tool.Name == "start" && word is "--dismiss-firewall" or "--measure" or "--unelevated")
-                {
-                    options.Add(word);
-                    i++;
-                }
-                else if (tool.Name == "exec" && word == "--quiet-ok")
-                {
-                    options.Insert(0, word); // first, where the caller takes it out again: it is not sent to the target
-                    i++;
-                }
-                else if (tool.Name == "exec" && word == "--reattach" && i + 1 < tokens.Count)
-                {
-                    options.InsertRange(0, [word, tokens[i + 1].text]); // likewise
-                    i += 2;
-                }
-                else if (i + 1 < tokens.Count && (word is "--shell" or "--cwd" or "--timeout" or "--name" || (tool.Name == "start" && word is "--env" or "--replace" or "--replace-wait")))
-                {
-                    options.Add(word);
-                    options.Add(tokens[i + 1].text);
-                    i += 2;
-                }
-                else break;
+                if (i + words > tokens.Count) return (tool, [], $"{tool.Name}: {tokens[i].text} needs a value after it. Nothing was run.");
+                var option = words == 2 ? [tokens[i].text, tokens[i + 1].text] : tokens[i].text.Split('=', 2);
+                if (option[0] == "--reattach") return (tool, [], "exec: --reattach is for the command line (a terminal); it does nothing here. Nothing was run.");
+                if (option[0] == "--quiet-ok") quietOk = true;
+                else options.AddRange(option);
+                i += words;
             }
 
+            if (quietOk) options.Insert(0, "--quiet-ok"); // first, where the caller takes it out again: it is not sent to the target
             if (i >= tokens.Count) return (tool, [], $"{tool.Name}: no command given.");
             if (tool.Name == "start" && tokens[i].text is "--exe" or "--lnk")
             {
                 // start --exe <path> [args] / --lnk <shortcut> [args]: the program itself, with the words after
                 // the path as its arguments.
+                if (Unreadable(tokens) is { } notRead) return (tool, [], $"start: {notRead} Nothing was run.");
                 if (i + 1 >= tokens.Count) return (tool, [], $"start: {tokens[i].text} needs a path on the target.");
                 return (tool, [.. options, tokens[i].text, tokens[i + 1].text, "--", .. tokens.Skip(i + 2).Select(t => t.text)], null);
             }
 
-            options.Add("--script");
-            options.Add(line[tokens[i].start..].Trim());
-            return (tool, [.. options], null);
+            if ((Unreadable(tokens.Take(i)) ?? "") is { Length: > 0 } wrong) return (tool, [], $"{tool.Name}: {wrong} Nothing was run.");
+            if (CommandText(line[tokens[i].start..], out wrong) is not { } text) return (tool, [], $"{tool.Name}: {wrong} Nothing was run.");
+            return (tool, [.. options, "--script", text], null);
         }
 
-        return (tool, [.. tokens.Skip(1).Select(t => t.text)], null);
+        return Unreadable(tokens) is { } unreadable ? (tool, [], $"{tool.Name}: {unreadable} Nothing was run.") : (tool, [.. tokens.Skip(1).Select(t => t.text)], null);
     }
 
-    /// <summary>Splits into words, honoring double and single quotes; remembers where each word starts.</summary>
-    internal static List<(string text, int start)> Tokenize(string line)
+    /// <summary>
+    /// How many words an option of exec or start takes (with its value; 1 for <c>--timeout=5s</c>): 0 when the word is
+    /// none, and the command text starts there. Everything that reads such a line asks here.
+    /// </summary>
+    internal static int ExecOption(string tool, string word)
     {
-        var result = new List<(string, int)>();
+        static bool Valued(string tool, string name) => name is "--shell" or "--cwd" or "--timeout" or "--name" || (tool == "exec" ? name == "--reattach" : name is "--env" or "--replace" or "--replace-wait");
+        if (tool == "exec" ? word is "--quiet-ok" or "--no-fold" : word is "--dismiss-firewall" or "--measure" or "--unelevated") return 1;
+        if (Valued(tool, word)) return 2;
+        return word.IndexOf('=') is > 0 and var eq && Valued(tool, word[..eq]) ? 1 : 0;
+    }
+
+    /// <summary>The same for a word of a typed line: one in quotes is no option.</summary>
+    internal static int ExecOption(string tool, string line, (string text, int start, string? problem) token) => line[token.start] == '-' ? ExecOption(tool, token.text) : 0;
+
+    private const string EscapedQuote = "\\\" is not a quote inside \"...\" here, so the text would arrive without it. Put the text in single quotes: '{\"a\": 1}' ('' is a ' inside them).";
+
+    private static string Unclosed(char quote) => $"a quote ({quote}) is opened and not closed." + (quote == '\'' ? " (Text with an apostrophe goes in double quotes.)" : "");
+
+    /// <summary>Why one of these words cannot be read as it was meant, or null.</summary>
+    internal static string? Unreadable(IEnumerable<(string text, int start, string? problem)> tokens) => tokens.Select(t => t.problem).FirstOrDefault(p => p != null);
+
+    /// <summary>
+    /// The command text of exec and start, from where it begins to the end of the line: as it stands, with the quotes
+    /// the target's shell is to read. Given in one pair of quotes, as it is typed in a shell, it is what is inside
+    /// them, where a doubled quote is one. Null, with the reason, when the quotes do not say what was meant.
+    /// </summary>
+    internal static string? CommandText(string rest, out string why)
+    {
+        why = "";
+        rest = rest.Trim();
+        if (rest.Length == 0 || rest[0] is not ('"' or '\'')) return rest;
+        var quote = rest[0];
+        var inside = new StringBuilder();
+        for (var i = 1; i < rest.Length; i++)
+        {
+            if (rest[i] != quote) inside.Append(rest[i]);
+            else if (i + 1 < rest.Length && rest[i + 1] == quote) inside.Append(rest[i++]);
+            else if (IsEscaped(rest, i))
+            {
+                why = EscapedQuote;
+                return null;
+            }
+            else return i == rest.Length - 1 ? inside.ToString() : rest;
+        }
+
+        why = Unclosed(quote);
+        return null;
+    }
+
+    /// <summary>Is the double quote at <paramref name="i"/>, which would close a text, meant as \"? Not at the end of a word: "C:\My App\" is a folder.</summary>
+    private static bool IsEscaped(string line, int i) => line[i] == '"' && line[i - 1] == '\\' && i + 1 < line.Length && !char.IsWhiteSpace(line[i + 1]);
+
+    /// <summary>
+    /// Splits into words, honoring double and single quotes (inside them a doubled quote is one); remembers where each
+    /// word starts, and what is wrong with its quotes, if anything.
+    /// </summary>
+    internal static List<(string text, int start, string? problem)> Tokenize(string line)
+    {
+        var result = new List<(string, int, string?)>();
         var sb = new StringBuilder();
         var start = -1;
         var quote = '\0';
+        string? problem = null;
         for (var i = 0; i < line.Length; i++)
         {
             var ch = line[i];
             if (quote != '\0')
             {
-                if (ch == quote) quote = '\0';
-                else sb.Append(ch);
+                if (ch != quote) sb.Append(ch);
+                else if (i + 1 < line.Length && line[i + 1] == quote) sb.Append(line[i++]);
+                else
+                {
+                    if (IsEscaped(line, i)) problem ??= EscapedQuote;
+                    quote = '\0';
+                }
             }
             else if (ch is '"' or '\'')
             {
+                if (ch == '"' && start >= 0 && sb.Length > 0 && sb.ToString().All(c => c == '\\')) problem ??= EscapedQuote; // \"text\"
                 if (start < 0) start = i;
                 quote = ch;
             }
@@ -90,9 +139,10 @@ internal static class CommandLine
             {
                 if (start >= 0)
                 {
-                    result.Add((sb.ToString(), start));
+                    result.Add((sb.ToString(), start, problem));
                     sb.Clear();
                     start = -1;
+                    problem = null;
                 }
             }
             else
@@ -102,7 +152,8 @@ internal static class CommandLine
             }
         }
 
-        if (start >= 0) result.Add((sb.ToString(), start));
+        if (quote != '\0') problem ??= Unclosed(quote);
+        if (start >= 0) result.Add((sb.ToString(), start, problem));
         return result;
     }
 }
@@ -148,7 +199,7 @@ internal static class McpServer
             // Calls may take minutes (a remote command): never block the read loop on them. Which call is running is
             // noted here, in the order the messages came, so that a cancel right behind its call finds it.
             var root = doc.RootElement;
-            if (root.ValueKind == JsonValueKind.Object && root.TryGetProperty("method", out var what) && what.ValueKind == JsonValueKind.String && what.GetString() == "notifications/cancelled")
+            if (root.ValueKind == JsonValueKind.Object && root.TryGetProperty("method", out var what) && Text(what) == "notifications/cancelled")
             {
                 if (root.TryGetProperty("params", out var about) && about.ValueKind == JsonValueKind.Object && about.TryGetProperty("requestId", out var which) && Calls.TryGetValue(which.GetRawText(), out var running)) running.Cancel();
                 doc.Dispose();
@@ -186,8 +237,14 @@ internal static class McpServer
         }
 
         var hasId = msg.TryGetProperty("id", out var id);
-        var method = msg.TryGetProperty("method", out var m) ? m.GetString() : null;
-        if (method == null || !hasId) return; // a response or a notification: nothing to answer
+        var hasMethod = msg.TryGetProperty("method", out var m);
+        if (!hasMethod || !hasId) return; // a response or a notification: nothing to answer
+        if (Text(m) is not { } method)
+        {
+            await ReplyAsync(id, w => Error(w, -32600, "Invalid Request: method must be a string"));
+            return;
+        }
+
         msg.TryGetProperty("params", out var p);
         var cancelled = cts?.Token ?? CancellationToken.None;
         Cli.CallCancelled.Value = cancelled;
@@ -229,11 +286,30 @@ internal static class McpServer
         {
             // The client asked for this and expects no answer to the call.
         }
+        catch (ArgumentTypeException ex)
+        {
+            await ReplyAsync(id, w => Error(w, -32602, ex.Message));
+        }
         catch (Exception ex)
         {
             await ReplyAsync(id, w => Error(w, -32603, ex.Message));
         }
     }
+
+    /// <summary>A JSON string's text, or null for anything else (a string that is not valid text included).</summary>
+    private static string? Text(JsonElement value)
+    {
+        try
+        {
+            return value.ValueKind == JsonValueKind.String ? value.GetString() : null;
+        }
+        catch (InvalidOperationException)
+        {
+            return null; // half of a surrogate pair
+        }
+    }
+
+    private sealed class ArgumentTypeException(string message) : Exception(message);
 
     private static string Instructions()
     {
@@ -310,8 +386,24 @@ internal static class McpServer
         w.WriteEndObject();
     }
 
+    /// <summary>A text argument, or null when it is not given. One of another type is refused: a target given as a list would be dropped, and the command would run on another PC.</summary>
     private static string? Arg(JsonElement args, string name)
-        => args.ValueKind == JsonValueKind.Object && args.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+    {
+        if (args.ValueKind != JsonValueKind.Object || !args.TryGetProperty(name, out var v) || v.ValueKind == JsonValueKind.Null) return null;
+        return Text(v) ?? throw new ArgumentTypeException($"{name} must be a string, for example \"{name}\": \"{(name == "target" ? "LAB-PC01" : "text")}\". Nothing was run.");
+    }
+
+    private static bool Flag(JsonElement args, string name)
+    {
+        if (args.ValueKind != JsonValueKind.Object || !args.TryGetProperty(name, out var v) || v.ValueKind == JsonValueKind.Null) return false;
+        return v.ValueKind is JsonValueKind.True or JsonValueKind.False ? v.ValueKind == JsonValueKind.True : throw new ArgumentTypeException($"{name} must be true or false. Nothing was run.");
+    }
+
+    private static double Number(JsonElement args, string name, double fallback)
+    {
+        if (args.ValueKind != JsonValueKind.Object || !args.TryGetProperty(name, out var v) || v.ValueKind == JsonValueKind.Null) return fallback;
+        return v.ValueKind == JsonValueKind.Number && v.TryGetDouble(out var number) ? number : throw new ArgumentTypeException($"{name} must be a number. Nothing was run.");
+    }
 
     private static async Task CallAsync(JsonElement id, JsonElement p)
     {
@@ -328,9 +420,8 @@ internal static class McpServer
 
             case "list_targets":
             {
-                var all = args.ValueKind == JsonValueKind.Object && args.TryGetProperty("all", out var v) && v.ValueKind == JsonValueKind.True;
-                var (_, text) = await DaemonAsync(new PipeMsg { Op = "list", Args = all ? ["--all"] : [] });
-                await TextAsync(id, text, false);
+                var (code, text) = await CapturedAsync(into => Cli.DaemonAsync(new PipeMsg { Op = "list", Args = Flag(args, "all") ? ["--all"] : [] }, "list", true, into));
+                await TextAsync(id, text, code != 0);
                 return;
             }
 
@@ -367,20 +458,28 @@ internal static class McpServer
                 // compare, name, an option that is not known, a long answer that is saved to a file.
                 var (code, text, ran) = await Steps.RunLineAsync(command, Arg(args, "target"));
                 if (code != 0) text = text.TrimEnd() + $"\n[exit {code}]";
-                // For exec/start a non-zero code is the remote program's own result, not a failure of this tool.
-                await TextAsync(id, text, code == 75 || (ran is not ("exec" or "start") && code is 2 or 3));
+                // For exec/start (and result, which gives theirs again) a non-zero code is the remote program's own result,
+                // not a failure of this tool; 75 is one when the answer says that the connection was lost.
+                var programs = ran is "exec" or "start" or "result";
+                await TextAsync(id, text, programs ? code == 75 && (text.Contains("[connection to ", StringComparison.Ordinal) || text.Contains("[agentprobe", StringComparison.Ordinal)) : code is 2 or 3 or 75);
                 return;
             }
 
             case "screenshot":
             {
                 var file = Path.Combine(Path.GetTempPath(), $"{AppInfo.Name}-mcp-{Guid.NewGuid():N}.png");
-                var shotArgs = new List<string> { "--scale", (args.ValueKind == JsonValueKind.Object && args.TryGetProperty("scale", out var sc) && sc.TryGetDouble(out var scale) ? Math.Clamp(scale, 0.1, 1) : 0.5).ToString(System.Globalization.CultureInfo.InvariantCulture) };
-                if (Arg(args, "window") is { } window) shotArgs.AddRange(["--window", window]);
-                if (args.ValueKind == JsonValueKind.Object && args.TryGetProperty("diff", out var df) && df.ValueKind == JsonValueKind.True) shotArgs.Add("--diff");
+                var shotArgs = new List<string> { "--scale", Math.Clamp(Number(args, "scale", 0.5), 0.1, 1).ToString(System.Globalization.CultureInfo.InvariantCulture) };
+                if (Arg(args, "window") is { } window) shotArgs.Add("--window=" + window);
+                if (Flag(args, "diff")) shotArgs.Add("--diff");
+                var target = Arg(args, "target") ?? Cli.DefaultTarget();
                 try
                 {
-                    var (code, text) = await ClientSide.RemoteAsync(Arg(args, "target") ?? Cli.DefaultTarget(), "screenshot", [.. shotArgs], file);
+                    var (code, text) = await CapturedAsync(async into =>
+                    {
+                        var (exit, said) = await ClientSide.RemoteAsync(target, "screenshot", [.. shotArgs], file);
+                        into.Write(said);
+                        return exit;
+                    });
                     if (code != 0 || !File.Exists(file))
                     {
                         await TextAsync(id, text, code != 0); // no file and no error: nothing changed since the last one (--diff)
@@ -418,11 +517,11 @@ internal static class McpServer
         }
     }
 
-    private static async Task<(int code, string text)> DaemonAsync(PipeMsg request)
+    /// <summary>Runs a command with everything it says in the answer, also what goes to the console (that the background process could not be reached).</summary>
+    private static async Task<(int code, string text)> CapturedAsync(Func<TextWriter, Task<int>> run)
     {
-        var sw = new StringWriter();
-        var code = await Cli.DaemonAsync(request, request.Tool ?? request.Op ?? "", true, sw);
-        return (code, sw.ToString());
+        var text = new StringWriter { NewLine = "\n" };
+        using (ConsoleCapture.Begin(text, text)) return (await run(text), text.ToString());
     }
 
     private static Task TextAsync(JsonElement id, string text, bool isError) => ReplyAsync(id, w => Result(w, r =>

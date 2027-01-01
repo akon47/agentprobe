@@ -60,13 +60,17 @@ internal static class ClientSide
         if (code != 0) return (code, text);
         string[]? head = null;
         var runs = new List<string[]>();
+        var pcs = 0;
+        var others = new StringBuilder(); // what was added to the answer about something else (a crash): it is said once only
         foreach (var line in text.Split('\n'))
         {
             var p = line.TrimEnd('\r').Split('\t');
-            if (p[0] == "#target" && p.Length >= 9) head = p;
+            if (p[0] == "#target" && p.Length >= 9) (head, pcs) = (p, pcs + 1);
             else if (p[0] == "#run" && p.Length >= 10) runs.Add(p);
+            else if (line.Trim().Length > 0) others.Append(line.TrimEnd()).Append('\n');
         }
 
+        if (pcs > 1) return (2, $"report: '{target}' names {pcs} PCs, and a report is about one: run it once for each (-t <name> report). No report was written.\n");
         if (head == null) return (1, "report: the target did not describe the session (an older agentprobe there? `agentprobe -t <name> update`).\n");
         static string H(string s) => System.Net.WebUtility.HtmlEncode(s);
         static DateTime Local(string ticks) => new DateTime(long.Parse(ticks, CultureInfo.InvariantCulture), DateTimeKind.Utc).ToLocalTime();
@@ -96,7 +100,7 @@ internal static class ClientSide
                 else failed++;
             }
 
-            rows.Append($"<tr class=\"{css}\"><td class=\"n\">{H(r[1])}</td><td>{Local(r[2]):HH:mm:ss}</td><td class=\"n\">{H(took)}</td><td class=\"s\">{H(state)}</td><td><details><summary><code>{H(command.Length > 240 ? command[..240] + "…" : command)}</code></summary>" +
+            rows.Append($"<tr class=\"{css}\"><td class=\"n\">{H(r[1])}</td><td>{Local(r[2]):HH:mm:ss}</td><td class=\"n\">{H(took)}</td><td class=\"s\">{H(state)}</td><td><details><summary><code>{H(command.Length > 240 ? Format.Head(command, 240) + "…" : command)}</code></summary>" +
                         (command.Length > 240 ? $"<pre>{H(command)}</pre>" : "") +
                         $"<pre>{(output.Length > 0 ? H(output) : H(Lang.T("(no output)", "(출력 없음)")))}</pre>" +
                         (r[9] == "1" ? $"<p class=\"note\">{H(Lang.T($"The output was {r[8]} characters; its beginning and end are shown.", $"출력은 {r[8]}자였고, 앞부분과 끝부분만 실었습니다."))}</p>" : "") +
@@ -107,15 +111,22 @@ internal static class ClientSide
         var first = runs.Count > 0 ? Local(runs[0][2]) : Local(head[8]);
         var last = runs.Count > 0 ? Local(runs[^1][3].Length > 0 ? runs[^1][3] : runs[^1][2]) : first;
         var title = Lang.T($"agentprobe session report: {name}", $"agentprobe 세션 보고서: {name}");
+
+        // The target keeps the last 300 runs, and 60 over a restart. (An older one does not say how many are gone: then
+        // the first number does, as far as it can.)
+        var gone = head.Length > 9 && int.TryParse(head[9], out var upTo) ? upTo : runs.Count > 0 && int.TryParse(runs[0][1], out var firstNo) ? firstNo - 1 : 0;
         var summary = Lang.T(
             $"{runs.Count} commands from {first:yyyy-MM-dd HH:mm:ss} to {last:HH:mm:ss}. Checks (expect, wait): {passed} passed, {failed} failed.",
-            $"명령 {runs.Count}개, {first:yyyy-MM-dd HH:mm:ss}부터 {last:HH:mm:ss}까지. 검사(expect, wait): 통과 {passed}개, 실패 {failed}개.");
+            $"명령 {runs.Count}개, {first:yyyy-MM-dd HH:mm:ss}부터 {last:HH:mm:ss}까지. 검사(expect, wait): 통과 {passed}개, 실패 {failed}개.") +
+            (gone > 0 ? Lang.T(
+                $" NOT the whole session: #1 to #{gone} are not in this report and not counted (the target does not keep them any more).",
+                $" 세션 전체가 아닙니다: #1~#{gone}은(는) 이 보고서에 없고 세지도 않았습니다 (대상 PC에 더 남아 있지 않습니다).") : "");
         var facts = Lang.T(
             $"Tested PC: {name}, {Text64(head[4])}, user {Text64(head[3])} ({(head[7] == "1" ? "administrator" : "standard user rights")}{(head[6] == "1" ? ", shared read-only" : "")}), agentprobe {head[5]}. Developer PC: {Environment.MachineName}.",
             $"테스트한 PC: {name}, {Text64(head[4])}, 사용자 {Text64(head[3])} ({(head[7] == "1" ? "관리자 권한" : "일반 사용자 권한")}{(head[6] == "1" ? ", 읽기 전용 공유" : "")}), agentprobe {head[5]}. 개발 PC: {Environment.MachineName}.");
         var legend = Lang.T(
-            "Each line is one command in the order it was run; click it for its output. For exec and start the exit code is the program's own. The target's activity log has the same commands, kept on that PC.",
-            "한 줄이 명령 하나이고 실행한 순서대로입니다. 줄을 누르면 출력이 펼쳐집니다. exec와 start의 종료 코드는 실행한 프로그램의 것입니다. 같은 명령이 테스트한 PC의 활동 로그에도 남아 있습니다.");
+            "Each line is one command in the order it was run; click it for its output. For exec and start the exit code is the program's own. The activity log on the target PC has these commands too, except the ones that only looked (ps, windows ...).",
+            "한 줄이 명령 하나이고 실행한 순서대로입니다. 줄을 누르면 출력이 펼쳐집니다. exec와 start의 종료 코드는 실행한 프로그램의 것입니다. 보기만 한 명령(ps, windows 등)을 뺀 나머지는 테스트한 PC의 활동 로그에도 남아 있습니다.");
         var html = $$"""
             <!doctype html>
             <html lang="{{(Lang.Korean ? "ko" : "en")}}"><head><meta charset="utf-8"><title>{{H(title)}}</title>
@@ -162,7 +173,9 @@ internal static class ClientSide
             return (1, $"report: could not write {path}: {ex.Message}\n");
         }
 
-        return (0, $"saved: {path}\n{runs.Count} commands of the session on {name}; checks (expect, wait): {passed} passed, {failed} failed. Open the file in a browser; -o names another place.\n");
+        return (0, $"saved: {path}\n{runs.Count} commands of the session on {name}; checks (expect, wait): {passed} passed, {failed} failed." +
+                   (gone > 0 ? $" NOT the whole session: #1 to #{gone} are not in it and not counted (the target does not keep them any more)." : "") +
+                   $" Open the file in a browser; -o names another place.\n{others}");
     }
 
     // ------------------------------------------------------------------ stacks with this PC's PDBs
@@ -245,16 +258,18 @@ internal static class ClientSide
         {
             var (name, file) = (m[1], m[2]);
             if (!uint.TryParse(m[3], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var stamp) || !uint.TryParse(m[4], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var size)) continue;
-            var candidates = folders.SelectMany(f => Directory.EnumerateFiles(f, file, new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true, MaxRecursionDepth = 8 })).Take(40).ToList();
+            if (file.Length == 0 || file.IndexOfAny(['\\', '/', ':', '*', '?']) >= 0) continue; // the other PC's word for it becomes a search here: a file name, nothing else
+            const int levels = 8, most = 40;
+            var candidates = folders.SelectMany(f => Directory.EnumerateFiles(f, file, new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true, MaxRecursionDepth = levels })).Take(most + 1).ToList();
             if (candidates.Count == 0)
             {
-                notes.Add($"{file}: not found under the symbol folder{(folders.Count == 1 ? "" : "s")}");
+                notes.Add($"{file}: not found under the symbol folder{(folders.Count == 1 ? "" : "s")} (searched {levels} levels down)");
                 continue;
             }
 
             string? problem = null;
-            var loaded = candidates.Any(c => (problem = symbols.Load(name, c, stamp, size)) == null);
-            notes.Add(loaded ? $"{file}: named from this PC's PDB" : $"{file}: {problem} ({candidates[0]})");
+            var loaded = candidates.Take(most).Any(c => (problem = symbols.Load(name, c, stamp, size)) == null);
+            notes.Add(loaded ? $"{file}: named from this PC's PDB" : $"{file}: {problem} ({(candidates.Count > most ? $"only the first {most} files of that name were looked at, the last: {candidates[most - 1]}" : candidates[^1])})");
         }
 
         // "   module+0x1A2B" at the start of a frame line: the form the target used for the app's own modules.
@@ -268,7 +283,11 @@ internal static class ClientSide
 
         var result = string.Join('\n', lines).TrimEnd() + "\n" + windows;
         if (folders.Count == 0) return (0, result);
-        result += modules.Count == 0
+
+        // .NET methods come from the runtime, by name only: that they have no line is not the fault of the folder.
+        var net = lines.Count > 0 && lines[0].Contains("frames without '!' are .NET methods", StringComparison.Ordinal);
+        if (net) notes.Insert(0, "the .NET methods have their names from the runtime, and no source lines: --symbols reads the PDBs of native modules only");
+        result += notes.Count == 0
             ? "symbols: no thread was in a module of the app itself (outside the Windows folder), so there was nothing to name from this PC's PDBs\n"
             : "symbols: " + string.Join("; ", notes) + "\n";
         return (0, result);
@@ -287,9 +306,23 @@ internal static class ClientSide
                           font smoothing is not a difference; 0 = exactly equal)
           --allow P       up to P percent of the pixels may differ (default 0), for a clock or a cursor in the picture
           --update        (re)write the baseline from what is on the screen now, instead of comparing
+          Other conditions (--ui, --file ...) do not go with it: give them an `expect` of their own. One PC at a time.
           The picture has to be the same size as the baseline: a window that was resized, or a PC with another
           display scale, is reported as a different size, not compared.
         """;
+
+    /// <summary>Deletes a picture that is not needed any more. One that another program has open (a virus scanner looks at new files) stays: that says nothing about the comparison.</summary>
+    private static void Forget(string file)
+    {
+        try
+        {
+            File.Delete(file);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // it stays in the temp folder
+        }
+    }
 
     private static async Task<(int code, string text)> LooksLikeAsync(string? target, string[] args)
     {
@@ -308,6 +341,10 @@ internal static class ClientSide
             else if (args[i] != "--update" && !args[i].StartsWith("--looks-like=", StringComparison.Ordinal) && !args[i].StartsWith("--tolerance=", StringComparison.Ordinal) && !args[i].StartsWith("--allow=", StringComparison.Ordinal)) shotArgs.Add(args[i]);
         }
 
+        // A condition that `screenshot` does not know would be dropped there, and the picture alone would say "ok".
+        var takes = Cli.OptionsOf(ToolRegistry.Find("screenshot")!, unlisted: false);
+        if (shotArgs.TakeWhile(x => x != "--").FirstOrDefault(x => ArgParser.IsOption(x) && !takes.Contains(x.Split('=', 2)[0])) is { } other && other != "--thumb")
+            return (2, $"expect --looks-like: {other.Split('=', 2)[0]} does not go with it: it compares a picture and looks at nothing else. Give that an `expect` of its own. Nothing was checked.\n");
         if (shotArgs.Any(x => x is "--diff" or "--stats" or "--thumb")) return (2, "expect --looks-like: --diff, --stats and --thumb do not go with it (it compares the whole picture with the baseline).\n");
         if (!a.Flag("update") && !File.Exists(baseline))
             return (2, $"expect --looks-like: {baseline} does not exist on this PC. Make it when the screen looks right: the same command with --update (or `screenshot ... -o \"{baseline}\"`).\n");
@@ -317,6 +354,13 @@ internal static class ClientSide
         var stamp = $"{DateTime.Now:yyyyMMdd-HHmmss-fff}-{Environment.ProcessId}";
         var shot = Path.Combine(folder, $"looks-{stamp}.png");
         var (code, text) = await RemoteAsync(target, "screenshot", [.. shotArgs], shot);
+        if (code == 0 && !File.Exists(shot) && Directory.GetFiles(folder, $"*-looks-{stamp}.png") is { Length: > 0 } several)
+        {
+            // Several PCs: each sent its picture, under its own name.
+            foreach (var one in several) Forget(one);
+            return (2, $"expect --looks-like: '{target}' names several PCs, and a baseline is compared with one: run it once for each. Nothing was compared.\n");
+        }
+
         if (code != 0 || !File.Exists(shot)) return (code != 0 ? code : 1, text.Length > 0 ? text : "expect --looks-like: no screenshot came back.\n");
         var notes = string.Concat(text.Split('\n').Where(l => l.StartsWith('[') || l.Contains("no-capture", StringComparison.Ordinal) || l.Contains("is covered", StringComparison.Ordinal)).Select(l => l.TrimEnd() + "\n"));
 
@@ -324,7 +368,7 @@ internal static class ClientSide
         {
             Directory.CreateDirectory(Path.GetDirectoryName(baseline)!);
             File.Copy(shot, baseline, true);
-            File.Delete(shot);
+            Forget(shot);
             var size = PngReader.Read(baseline, out _);
             return (0, $"baseline written: {baseline}{(size is { } s ? $" ({s.width}x{s.height})" : "")}\n{notes}");
         }
@@ -360,7 +404,7 @@ internal static class ClientSide
         var rule = $"a color channel may be off by {tolerance} of 255" + (allow > 0 ? $", {Pct(allow)}% of the pixels may differ" : "");
         if (share <= allow)
         {
-            File.Delete(shot);
+            Forget(shot);
             return (0, $"looks like {Path.GetFileName(baseline)}: {now.width}x{now.height} pixels, {(differ == 0 ? "none differ" : $"{Pct(share)}% differ")} ({rule})\n{notes}");
         }
 
