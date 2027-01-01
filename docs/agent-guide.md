@@ -630,6 +630,8 @@ second after it is asked often reads 0. `http` measures from the target, through
 the app uses them too.
 
 `keep` puts back exactly what it saw when it was given: also what the person at that PC changed in those folders since.
+What it cannot look at then (no access, a drive that is away) it refuses, and it never goes through a link (a junction): a
+link that came in since stays, is named as NOT put back (exit 1), and what it leads to is not touched.
 Settings a program holds in memory come back when it writes them: close it before `keep --restore`. `end` stops this
 session's jobs first and says what could NOT be put back; the copy then stays on that PC, and its activity log says where.
 

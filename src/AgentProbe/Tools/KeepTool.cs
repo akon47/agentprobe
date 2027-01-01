@@ -30,7 +30,10 @@ internal static partial class KeepTools
               person at that PC made in a kept folder. Hence no folder that holds other things: a drive, a user profile,
               the Windows and Program Files folders and a hive's top keys are refused, as is more than 1 GB or 20,000 files,
               and a folder that holds the session workspace (the copies are kept there).
-              File permissions, and links to other folders, are not followed or put back.
+              What cannot be looked at (a drive that is away, no access) is refused, not taken for missing. Links and files
+              that are only in the cloud are neither followed nor touched: one made since stays, and is named (exit 1), as is
+              everything else that could not be put back. File permissions are not put back, nor the date of a file that was
+              written again with the same content.
               A reboot or an update of agentprobe puts them back first; keep them again afterwards if needed. If agentprobe
               is killed, nothing is put back: the copies stay in its folder in %TEMP%\agentprobe for two weeks.
             """, (ctx, args) => Task.FromResult(Keep(ctx, args))) { Flags = KeepFlags },
@@ -48,10 +51,11 @@ internal static partial class KeepTools
         public abstract string What { get; }
 
         /// <summary>"changed settings.json", "new cache.db", "gone x": how it is now against how it was.</summary>
-        public abstract List<string> Differences();
+        /// <param name="quick">A file with the size and time it had is not read.</param>
+        public abstract List<string> Differences(bool quick = false);
 
-        /// <summary>Puts it back; returns what could not be.</summary>
-        protected abstract List<string> Write();
+        /// <summary>Puts it back; returns what could not be. <paramref name="again"/>: it may work in a moment.</summary>
+        protected abstract List<string> Write(out bool again);
 
         /// <summary>The copy on disk (a folder, or a .reg file), if there is one.</summary>
         public string? Copy { get; init; }
@@ -61,8 +65,19 @@ internal static partial class KeepTools
         {
             for (var i = 0; ; i++)
             {
-                var left = Write();
-                if (left.Count == 0 || i == 10) return left;
+                List<string> left;
+                var again = true;
+                try
+                {
+                    left = Write(out again);
+                    if (left.Count == 0) left = Differences(quick: true); // "put back" is what was seen, not what was tried: a program may write it again
+                }
+                catch (Exception ex) when (ex is not OutOfMemoryException)
+                {
+                    left = [ex.Message]; // also for one nobody thought of: the other settings, and the copy, still have their turn
+                }
+
+                if (left.Count == 0 || !again || i == 10) return left;
                 Thread.Sleep(300);
             }
         }
@@ -84,6 +99,8 @@ internal static partial class KeepTools
             }
         }
     }
+
+    private const string ExistsNow = "it exists now";
 
     private static readonly List<Item> Items = [];
 
@@ -197,7 +214,7 @@ internal static partial class KeepTools
             }
             else
             {
-                ctx.Out.WriteLine($"{item.Name}: {(changed.Count == 0 ? "nothing had changed" : $"put back ({Some(changed)})")}");
+                ctx.Out.WriteLine($"{item.Name}: {(changed.Count == 0 ? "nothing had changed" : changed is [ExistsNow] ? "put back (deleted: it did not exist)" : $"put back ({Some(changed)})")}");
             }
 
             ctx.Runtime.Audit.Write($"settings {item.Name}: {(left.Count > 0 ? "could not be put back completely" : "put back")}");
@@ -212,16 +229,31 @@ internal static partial class KeepTools
     {
         private const long MaxBytes = 1L << 30;
         private const int MaxFiles = 20_000;
+        private const FileAttributes Told = FileAttributes.ReadOnly | FileAttributes.Hidden | FileAttributes.System; // a change of these is a difference
+        private const FileAttributes Settable = Told | FileAttributes.Archive | FileAttributes.NotContentIndexed;
+
+        private sealed record Kept(long Size, DateTime Written, FileAttributes Attributes);
+
+        /// <summary>What a folder holds, by relative path. A link, or a file that is only in the cloud, is listed and not entered.</summary>
+        private sealed class Listing
+        {
+            public readonly Dictionary<string, Kept> Files = new(StringComparer.OrdinalIgnoreCase);
+            public readonly HashSet<string> Folders = new(StringComparer.OrdinalIgnoreCase);
+            public readonly HashSet<string> Links = new(StringComparer.OrdinalIgnoreCase);
+            public readonly Dictionary<string, string> Unread = new(StringComparer.OrdinalIgnoreCase); // folder ("" for the top one) and why
+        }
+
+        /// <summary>How it is now against how it was. What is Stuck is never put back: it is named instead.</summary>
+        private sealed record Comparison(Listing Now, List<(string name, string how)> Changed, List<string> Gone, List<string> Added, List<string> GoneFolders, List<string> AddedFolders, List<string> Stuck);
 
         private readonly bool _folder, _existed;
-        private readonly Dictionary<string, (long size, DateTime written, FileAttributes attributes)> _files = new(StringComparer.OrdinalIgnoreCase);
-        private readonly HashSet<string> _folders = new(StringComparer.OrdinalIgnoreCase);
+        private readonly string? _real; // where the path led when it was remembered
+        private Listing _was = new();
         private long _bytes;
-        private int _links; // links, junctions and files that are only in the cloud: neither copied nor touched
 
-        private KeptPath(string path, string copy, bool folder, bool existed) : base(path) => (Copy, _folder, _existed) = (copy, folder, existed);
+        private KeptPath(string path, string copy, bool folder, bool existed) : base(path) => (Copy, _folder, _existed, _real) = (copy, folder, existed, PathLook.Real(path));
 
-        public override string What => !_existed ? "does not exist" : _folder ? $"{_files.Count} file{(_files.Count == 1 ? "" : "s")}, {Format.Bytes(_bytes)}{(_links > 0 ? $"; NOT {_links} link{(_links == 1 ? "" : "s")} or cloud-only files in it" : "")}" : Format.Bytes(_bytes);
+        public override string What => !_existed ? "does not exist" : _folder ? $"{_was.Files.Count} file{(_was.Files.Count == 1 ? "" : "s")}, {Format.Bytes(_bytes)}{(_was.Links.Count is var links and > 0 ? $"; NOT {links} link{(links == 1 ? "" : "s")} or cloud-only files in it" : "")}" : Format.Bytes(_bytes);
 
         public static (Item? item, string error) Take(TargetRuntime runtime, string path, CancellationToken ct)
         {
@@ -233,37 +265,27 @@ internal static partial class KeepTools
             var copies = Path.Combine(runtime.WorkDir, "kept");
             if (Overlap(path, copies))
                 return (null, $"{path} is, or holds, the folder of agentprobe's session workspace where these copies are kept ({copies}): name the app's own folder, or another folder of the workspace.");
-            var folder = Directory.Exists(path);
-            var item = new KeptPath(path, Path.Combine(runtime.WorkDir, "kept", Guid.NewGuid().ToString("N")[..8]), folder, folder || File.Exists(path));
+
+            // Remembered as missing, it would be deleted at the restore: "not there" has to be seen, not concluded from
+            // not being able to look (a network folder that is away for a moment, no access).
+            var there = PathLook.At(path, out var cannot);
+            if (there == null && (cannot ?? PathLook.WhyNotSureAbsent(path)) is { } unsure) return (null, $"{path}: whether it exists cannot be seen now ({unsure}).");
+            var folder = there is { } attributes && (attributes & FileAttributes.Directory) != 0;
+            var item = new KeptPath(path, Path.Combine(runtime.WorkDir, "kept", Guid.NewGuid().ToString("N")[..8]), folder, there != null);
             try
             {
-                if (!item._existed) return (item, "");
-                if (folder)
-                {
-                    if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0) return (null, $"{path} is a link: name the folder it leads to.");
-                    var walk = new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = false, AttributesToSkip = FileAttributes.None };
-                    var entries = new System.IO.Enumeration.FileSystemEnumerable<bool>(path, (ref System.IO.Enumeration.FileSystemEntry e) => true, walk)
-                    {
-                        ShouldIncludePredicate = (ref System.IO.Enumeration.FileSystemEntry e) => (e.Attributes & FileAttributes.ReparsePoint) != 0,
-                        ShouldRecursePredicate = (ref System.IO.Enumeration.FileSystemEntry e) => (e.Attributes & FileAttributes.ReparsePoint) == 0,
-                    };
-                    item._links = entries.Take(MaxFiles).Count();
-                }
-                else if (File.GetAttributes(path).HasFlag(FileAttributes.ReparsePoint))
-                {
-                    return (null, $"{path} is a link, or a file that is only in the cloud.");
-                }
-
-                item.Scan(item._files, item._folders);
-                item._bytes = item._files.Values.Sum(f => f.size);
-                if (item._files.Count > MaxFiles) return (null, $"{path} has more than {MaxFiles} files: name the part that holds the settings.");
+                if (there == null) return (item, "");
+                if ((there & FileAttributes.ReparsePoint) != 0) return (null, folder ? $"{path} is a link: name the folder it leads to." : $"{path} is a link, or a file that is only in the cloud.");
+                item._was = folder ? Look(path, MaxFiles) : One(path);
+                item._bytes = item._was.Files.Values.Sum(f => f.Size);
+                if (item._was.Files.Count > MaxFiles) return (null, $"{path} has more than {MaxFiles} files: name the part that holds the settings.");
                 if (item._bytes > MaxBytes) return (null, $"{path} is {Format.Bytes(item._bytes)}, more than {Format.Bytes(MaxBytes)}: name the part that holds the settings.");
                 if (new DriveInfo(Path.GetPathRoot(item.Copy!)!).AvailableFreeSpace < item._bytes + (200L << 20)) return (null, $"there is not enough free space in %TEMP% for a copy of {path} ({Format.Bytes(item._bytes)}).");
                 Directory.CreateDirectory(item.Copy!);
-                foreach (var name in item._files.Keys)
+                foreach (var (name, file) in item._was.Files.ToList())
                 {
                     ct.ThrowIfCancellationRequested();
-                    CopyShared(item.Of(name), item.CopyOf(name));
+                    item._was.Files[name] = file with { Size = CopyShared(item.Of(name), item.CopyOf(name)) };
                 }
 
                 File.WriteAllText(Path.Combine(item.Copy!, "_from.txt"), path + "\r\n");
@@ -293,72 +315,156 @@ internal static partial class KeepTools
             return null;
         }
 
-        private string Of(string name) => _folder ? Path.Combine(Name, name) : Name;
+        private string Of(string name) => _folder || !_existed ? Path.Combine(Name, name) : Name;
 
         private string CopyOf(string name) => Path.Combine(Copy!, "data", name);
 
-        private void Scan(Dictionary<string, (long, DateTime, FileAttributes)> files, HashSet<string> folders)
+        /// <param name="most">At the start: stop after this many files, and fail on a folder that cannot be read. Null: everything there is, and what cannot be read is listed.</param>
+        private static Listing Look(string root, int? most = null)
         {
-            if (!_folder)
+            var list = new Listing();
+            var pending = new Stack<string>();
+            pending.Push("");
+            while (pending.Count > 0 && !(list.Files.Count > most))
             {
-                var one = new FileInfo(Name);
-                if (one.Exists) files[one.Name] = (one.Length, one.LastWriteTimeUtc, one.Attributes);
-                return;
+                var at = pending.Pop();
+                List<FileSystemInfo> entries;
+                try
+                {
+                    entries = new DirectoryInfo(Path.Combine(root, at)).EnumerateFileSystemInfos("*", new EnumerationOptions { IgnoreInaccessible = false, AttributesToSkip = 0 }).ToList();
+                }
+                catch (Exception ex) when (most == null && ex is IOException or UnauthorizedAccessException)
+                {
+                    list.Unread[at] = PathLook.Why(ex, Path.Combine(root, at));
+                    continue;
+                }
+
+                foreach (var e in entries)
+                {
+                    var name = at.Length == 0 ? e.Name : at + "\\" + e.Name;
+                    if ((e.Attributes & FileAttributes.ReparsePoint) != 0)
+                    {
+                        list.Links.Add(name);
+                    }
+                    else if (e is FileInfo f)
+                    {
+                        var (size, written) = FileTools.Fresh(f);
+                        list.Files[name] = new Kept(size, written, f.Attributes);
+                    }
+                    else
+                    {
+                        list.Folders.Add(name);
+                        pending.Push(name);
+                    }
+                }
             }
 
-            if (!Directory.Exists(Name)) return;
-            foreach (var e in new DirectoryInfo(Name).EnumerateFileSystemInfos("*", new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = false, AttributesToSkip = FileAttributes.ReparsePoint }))
-            {
-                var name = Path.GetRelativePath(Name, e.FullName);
-                if (e is FileInfo f) files[name] = (f.Length, f.LastWriteTimeUtc, f.Attributes);
-                else folders.Add(name);
-                if (files.Count > MaxFiles + 1) return;
-            }
+            return list;
         }
 
-        private static void CopyShared(string from, string to)
+        private static Listing One(string path)
+        {
+            var list = new Listing();
+            var one = new FileInfo(path);
+            if (one.Exists) list.Files[one.Name] = new Kept(one.Length, one.LastWriteTimeUtc, one.Attributes);
+            return list;
+        }
+
+        private static long CopyShared(string from, string to)
         {
             Directory.CreateDirectory(Path.GetDirectoryName(to)!);
             using var source = new FileStream(from, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             using var target = new FileStream(to, FileMode.Create, FileAccess.Write);
             source.CopyTo(target);
+            return target.Length;
         }
 
-        private bool Same(string name, (long size, DateTime written, FileAttributes attributes) now)
+        /// <summary>How a file differs from its copy ("changed", "attributes of", "cannot read"), or null.</summary>
+        /// <param name="quick">Take the same size and time for the same content.</param>
+        private string? Change(string name, Kept now, bool quick)
         {
-            var was = _files[name];
-            if (was.size != now.size) return false;
-            if (was.written == now.written) return true;
+            var was = _was.Files[name];
+            if (was.Size != now.Size) return "changed";
+            if (!quick || was.Written != now.Written)
+            {
+                // By content: a program can write a file and keep its date, and one written again with the same content is as it was.
+                try
+                {
+                    using var x = new FileStream(Of(name), FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1);
+                    using var y = File.OpenRead(CopyOf(name));
+                    var (a, b) = (new byte[1 << 16], new byte[1 << 16]);
+                    while (true)
+                    {
+                        var n = x.ReadAtLeast(a, a.Length, throwOnEndOfStream: false);
+                        if (n != y.ReadAtLeast(b, b.Length, throwOnEndOfStream: false) || !a.AsSpan(0, n).SequenceEqual(b.AsSpan(0, n))) return "changed";
+                        if (n == 0) break;
+                    }
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    return "cannot read";
+                }
+            }
 
-            // Written again: with the same content it is as it was.
+            return ((was.Attributes ^ now.Attributes) & Told) != 0 ? "attributes of" : null;
+        }
+
+        /// <summary>Why nothing may be done at the path now, or null. A link is never followed: what it leads to was not remembered.</summary>
+        private string? Elsewhere(out bool forGood)
+        {
+            forGood = false;
+            var at = PathLook.At(Name, out var cannot);
+            if (cannot != null) return $"it cannot be looked at now: {cannot}";
+            forGood = true;
+            if (at is { } x && (x & FileAttributes.ReparsePoint) != 0) return "it is a link (or a file that is only in the cloud) now: neither it nor what it leads to was touched";
+            if (at is { } y && _existed && _folder != ((y & FileAttributes.Directory) != 0)) return $"it is a {(_folder ? "file" : "folder")} now, which was left as it is";
+            var real = PathLook.Real(Name);
+            if (string.Equals(real, _real, StringComparison.OrdinalIgnoreCase)) return null;
+            forGood = real != null;
+            return real == null ? "it cannot be looked at now" : "a link above it leads to another place now: nothing there was touched";
+        }
+
+        private Comparison Compare(bool quick)
+        {
+            var now = _folder || !_existed ? PathLook.At(Name, out _) == null ? new Listing() : Look(Name) : One(Name);
+            var stuck = new List<string>();
+            foreach (var l in now.Links.Where(l => !_was.Links.Contains(l)))
+                stuck.Add($"{l} is a link (or a file that is only in the cloud) {(_was.Files.ContainsKey(l) || _was.Folders.Contains(l) ? "now" : "made since")}: left as it is");
+            foreach (var (folder, why) in now.Unread) stuck.Add($"{(folder.Length == 0 ? "the folder" : folder + "\\")} cannot be read now: {why}");
+
+            // Not to be touched, with all that is below: there is no copy of it.
+            var off = new HashSet<string>(now.Links.Concat(_was.Links).Concat(now.Unread.Keys), StringComparer.OrdinalIgnoreCase);
+            bool Free(string name)
+            {
+                if (off.Count == 0) return true;
+                if (off.Contains("")) return false;
+                for (var n = name; n.Length > 0; n = Path.GetDirectoryName(n) ?? "")
+                    if (off.Contains(n)) return false;
+                return true;
+            }
+
+            foreach (var l in _was.Links.Where(l => !now.Links.Contains(l)))
+            {
+                if (now.Files.ContainsKey(l) || now.Folders.Contains(l)) stuck.Add($"{l} was a link or a file that was only in the cloud, of which there is no copy: left as it is");
+                else if (!now.Unread.Keys.Concat(now.Links).Any(u => u.Length == 0 || l.StartsWith(u + "\\", StringComparison.OrdinalIgnoreCase))) stuck.Add($"{l}, a link (or a file that was only in the cloud), is gone");
+            }
+
+            var changed = new List<(string, string)>();
+            foreach (var name in _was.Files.Keys.Where(Free))
+                if (now.Files.TryGetValue(name, out var file) && Change(name, file, quick) is { } how) changed.Add((name, how));
+            return new Comparison(now, changed, _was.Files.Keys.Where(f => !now.Files.ContainsKey(f) && Free(f)).ToList(), now.Files.Keys.Where(f => !_was.Files.ContainsKey(f) && Free(f)).ToList(),
+                _was.Folders.Where(f => !now.Folders.Contains(f) && Free(f)).ToList(), now.Folders.Where(f => !_was.Folders.Contains(f) && Free(f)).ToList(), stuck);
+        }
+
+        public override List<string> Differences(bool quick = false)
+        {
+            if (Elsewhere(out _) is { } why) return [why];
+            if (!_existed) return PathLook.At(Name, out _) != null ? [ExistsNow] : [];
             try
             {
-                using var x = new FileStream(Of(name), FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-                using var y = File.OpenRead(CopyOf(name));
-                return System.Security.Cryptography.SHA256.HashData(x).AsSpan().SequenceEqual(System.Security.Cryptography.SHA256.HashData(y));
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-                return false;
-            }
-        }
-
-        private (List<string> changed, List<string> gone, List<string> added, List<string> addedFolders, List<string> goneFolders) Compare()
-        {
-            var (files, folders) = (new Dictionary<string, (long, DateTime, FileAttributes)>(StringComparer.OrdinalIgnoreCase), new HashSet<string>(StringComparer.OrdinalIgnoreCase));
-            Scan(files, folders);
-            return (_files.Keys.Where(f => files.ContainsKey(f) && !Same(f, files[f])).ToList(), _files.Keys.Where(f => !files.ContainsKey(f)).ToList(), files.Keys.Where(f => !_files.ContainsKey(f)).ToList(),
-                folders.Where(f => !_folders.Contains(f)).ToList(), _folders.Where(f => !folders.Contains(f)).ToList());
-        }
-
-        public override List<string> Differences()
-        {
-            if (!_existed) return File.Exists(Name) || Directory.Exists(Name) ? ["it exists now"] : [];
-            try
-            {
-                var c = Compare();
-                return [.. c.changed.Select(f => "changed " + f), .. c.added.Select(f => "new " + f), .. c.gone.Concat(c.goneFolders.Select(f => f + "\\")).Select(f => "gone " + f),
-                    .. c.addedFolders.Where(d => !c.added.Any(f => f.StartsWith(d + "\\", StringComparison.OrdinalIgnoreCase))).Select(f => $"new {f}\\")];
+                var c = Compare(quick);
+                return [.. c.Changed.Select(f => $"{f.how} {f.name}"), .. c.Added.Select(f => "new " + f), .. c.Gone.Concat(c.GoneFolders.Select(f => f + "\\")).Select(f => "gone " + f),
+                    .. c.AddedFolders.Where(d => !c.Added.Any(f => f.StartsWith(d + "\\", StringComparison.OrdinalIgnoreCase))).Select(f => $"new {f}\\"), .. c.Stuck];
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
@@ -366,7 +472,7 @@ internal static partial class KeepTools
             }
         }
 
-        protected override List<string> Write()
+        protected override List<string> Write(out bool again)
         {
             var left = new List<string>();
             void Try(string name, Action action)
@@ -381,33 +487,44 @@ internal static partial class KeepTools
                 }
             }
 
+            if (Elsewhere(out var forGood) is { } why)
+            {
+                again = !forGood;
+                return [why];
+            }
+
+            again = true;
             if (!_existed)
             {
-                // It was not there. A folder that turned up is removed only with what it holds now being the app's: all of it.
-                if (File.Exists(Name)) Try(Name, () => Delete(Name));
-                else if (Directory.Exists(Name) && (File.GetAttributes(Name) & FileAttributes.ReparsePoint) == 0) Try(Name, () => Directory.Delete(Name, true));
-                return left;
+                // It was not there. What turned up is removed: all of it, since the app made it.
+                if (PathLook.At(Name, out _) is not { } it) return left;
+                if ((it & FileAttributes.Directory) == 0)
+                {
+                    Try(Name, () => Delete(Name));
+                    return left;
+                }
             }
 
             try
             {
-                var c = Compare();
+                var c = Compare(quick: true);
                 if (_folder) Try(Name, () => Directory.CreateDirectory(Name));
-                foreach (var f in c.added) Try(f, () => Delete(Of(f)));
-                foreach (var d in c.addedFolders.OrderByDescending(d => d.Length)) Try(d, () => Directory.Delete(Of(d)));
-                foreach (var d in c.goneFolders.OrderBy(d => d.Length)) Try(d, () => Directory.CreateDirectory(Of(d)));
-                foreach (var f in c.changed.Concat(c.gone))
-                {
-                    Try(f, () =>
-                    {
-                        var to = Of(f);
-                        Directory.CreateDirectory(Path.GetDirectoryName(to)!);
-                        if (File.Exists(to)) File.SetAttributes(to, FileAttributes.Normal);
-                        File.Copy(CopyOf(f), to, overwrite: true);
-                        File.SetLastWriteTimeUtc(to, _files[f].written);
-                        File.SetAttributes(to, _files[f].attributes & (FileAttributes.ReadOnly | FileAttributes.Hidden | FileAttributes.System | FileAttributes.Archive | FileAttributes.NotContentIndexed));
-                    });
-                }
+                foreach (var f in c.Added) Try(f, () => Delete(Place(f)));
+                var holdsStuck = new HashSet<string>(StringComparer.OrdinalIgnoreCase); // such a folder is not empty
+                foreach (var s in c.Now.Links.Concat(c.Now.Unread.Keys))
+                    for (var d = s; d.Length > 0; d = Path.GetDirectoryName(d) ?? "") holdsStuck.Add(d);
+                foreach (var d in c.AddedFolders.Where(d => !holdsStuck.Contains(d)).OrderByDescending(d => d.Length)) Try(d, () => DeleteFolder(Place(d)));
+                foreach (var d in c.GoneFolders.OrderBy(d => d.Length)) Try(d, () => Directory.CreateDirectory(Place(d)));
+                foreach (var f in c.Gone) Try(f, () => PutBack(f, seen: false));
+                foreach (var (f, how) in c.Changed) Try(f, () => PutBack(f, seen: true, attributesOnly: how == "attributes of"));
+
+                // The files with the size and time they had are read last: that can take a while, and the others are back by then.
+                var handled = c.Changed.Select(f => f.name).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                foreach (var (f, now) in c.Now.Files.Where(f => _was.Files.TryGetValue(f.Key, out var was) && was.Written == f.Value.Written && !handled.Contains(f.Key)))
+                    if (Change(f, now, quick: false) is { } how) Try(f, () => PutBack(f, seen: true, attributesOnly: how == "attributes of"));
+                if (!_existed && c.Stuck.Count == 0 && left.Count == 0) Try(Name, () => DeleteFolder(Name));
+                again = left.Count > 0; // what is stuck stays so
+                left.AddRange(c.Stuck);
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
@@ -417,10 +534,51 @@ internal static partial class KeepTools
             return left;
         }
 
+        /// <summary>The full path of something in the kept folder, after one more look that no folder on the way to it is a link by now.</summary>
+        private string Place(string name)
+        {
+            var path = Of(name);
+            if (_real == null) return path;
+            var parent = _folder || !_existed ? Path.GetDirectoryName(name) is { Length: > 0 } d ? _real + "\\" + d : _real : _real[.._real.LastIndexOf('\\')];
+            if (!string.Equals(PathLook.Real(Path.GetDirectoryName(path)!), parent, StringComparison.OrdinalIgnoreCase)) throw new IOException("a folder on the way to it is a link now");
+            return path;
+        }
+
+        /// <param name="seen">It was there a moment ago. When it was not, a file that has come since is not written over.</param>
+        private void PutBack(string name, bool seen, bool attributesOnly = false)
+        {
+            var to = Place(name);
+            if (!attributesOnly)
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(to)!);
+                var now = seen ? File.GetAttributes(to) : FileAttributes.Normal;
+                if ((now & Told) != 0) File.SetAttributes(to, FileAttributes.Normal);
+                try
+                {
+                    File.Copy(CopyOf(name), to, overwrite: seen);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    if ((now & Told) != 0) File.SetAttributes(to, now & Settable);
+                    throw;
+                }
+
+                File.SetLastWriteTimeUtc(to, _was.Files[name].Written);
+            }
+
+            File.SetAttributes(to, _was.Files[name].Attributes & Settable);
+        }
+
         private static void Delete(string file)
         {
             File.SetAttributes(file, FileAttributes.Normal);
             File.Delete(file);
+        }
+
+        private static void DeleteFolder(string folder)
+        {
+            if ((File.GetAttributes(folder) & FileAttributes.ReadOnly) != 0) File.SetAttributes(folder, FileAttributes.Directory);
+            Directory.Delete(folder);
         }
     }
 
@@ -432,7 +590,7 @@ internal static partial class KeepTools
 
         private sealed class Node
         {
-            public readonly Dictionary<string, (object value, RegistryValueKind kind)> Values = new(StringComparer.OrdinalIgnoreCase);
+            public readonly Dictionary<string, Raw> Values = new(StringComparer.OrdinalIgnoreCase);
             public readonly Dictionary<string, Node> Keys = new(StringComparer.OrdinalIgnoreCase);
         }
 
@@ -447,15 +605,12 @@ internal static partial class KeepTools
 
         public static (Item? item, string error) Take(TargetRuntime runtime, string spec)
         {
-            spec = spec.Replace('/', '\\').TrimEnd('\\');
+            // As `reg` reads it: a / in a path written with \ belongs to a key's name (...\MIME\text/html), unless only
+            // the key with \ in its place is there.
+            spec = spec.TrimEnd('\\');
+            if (spec.Contains('/') && (Hive(spec) is not { } asWritten || (!Exists(asWritten, spec) && Exists(asWritten, spec.Replace('/', '\\'))))) spec = spec.Replace('/', '\\').TrimEnd('\\');
             var parts = spec.Split('\\', StringSplitOptions.RemoveEmptyEntries);
-            var hive = parts[0].ToUpperInvariant().TrimEnd(':') switch
-            {
-                "HKCU" or "HKEY_CURRENT_USER" => RegistryHive.CurrentUser,
-                "HKLM" or "HKEY_LOCAL_MACHINE" => RegistryHive.LocalMachine,
-                "HKU" or "HKEY_USERS" => RegistryHive.Users,
-                _ => RegistryHive.ClassesRoot,
-            };
+            var hive = Hive(spec) ?? RegistryHive.ClassesRoot;
             if (hive == RegistryHive.ClassesRoot) return (null, "HKCR is a view of two other places: name the key under HKCU\\Software\\Classes or HKLM\\SOFTWARE\\Classes.");
             var name = (hive == RegistryHive.CurrentUser ? "HKCU" : hive == RegistryHive.LocalMachine ? "HKLM" : "HKU") + "\\" + string.Join('\\', parts[1..]);
             var depth = parts.Length - (hive == RegistryHive.Users ? 1 : 0);
@@ -499,18 +654,37 @@ internal static partial class KeepTools
             }
         }
 
-        /// <summary>
-        /// A value as its type number and its bytes: for the types .NET's registry classes do not read (a resource
-        /// list, a link, a program's own type number: they come back as nothing) or would not write back as they were
-        /// (REG_NONE with data would become REG_BINARY).
-        /// </summary>
-        private sealed record Raw(uint Type, byte[] Data);
-
-        private static (object value, RegistryValueKind kind) ReadValue(RegistryKey key, string name)
+        private static RegistryHive? Hive(string spec) => spec.Split('\\')[0].ToUpperInvariant().TrimEnd(':') switch
         {
-            var kind = key.GetValueKind(name);
-            if (kind is not (RegistryValueKind.Unknown or RegistryValueKind.None) && key.GetValue(name, null, RegistryValueOptions.DoNotExpandEnvironmentNames) is { } value) return (value, kind);
-            return (RawValue(key, name), RegistryValueKind.Unknown);
+            "HKCU" or "HKEY_CURRENT_USER" => RegistryHive.CurrentUser,
+            "HKLM" or "HKEY_LOCAL_MACHINE" => RegistryHive.LocalMachine,
+            "HKU" or "HKEY_USERS" => RegistryHive.Users,
+            "HKCR" or "HKEY_CLASSES_ROOT" => RegistryHive.ClassesRoot,
+            _ => null, // written with / throughout
+        };
+
+        private static bool Exists(RegistryHive hive, string spec)
+        {
+            try
+            {
+                using var root = RegistryKey.OpenBaseKey(hive, RegistryView.Registry64);
+                using var key = root.OpenSubKey(string.Join('\\', spec.Split('\\', StringSplitOptions.RemoveEmptyEntries)[1..]));
+                return key != null;
+            }
+            catch (Exception ex) when (ex is SecurityException or UnauthorizedAccessException or IOException)
+            {
+                return true; // it is there, and may not be read
+            }
+        }
+
+        /// <summary>
+        /// A value as its type number and its bytes. .NET's registry classes do not read every type (a resource list, a
+        /// link, a program's own type number), and would not write every value back as it was: a REG_DWORD that is not
+        /// four bytes long is refused, REG_NONE with data becomes REG_BINARY.
+        /// </summary>
+        private sealed record Raw(uint Type, byte[] Data)
+        {
+            public bool Same(Raw other) => Type == other.Type && Data.AsSpan().SequenceEqual(other.Data);
         }
 
         private static unsafe Raw RawValue(RegistryKey key, string name)
@@ -541,7 +715,7 @@ internal static partial class KeepTools
             foreach (var v in key.GetValueNames())
             {
                 count++;
-                node.Values[v] = ReadValue(key, v);
+                node.Values[v] = RawValue(key, v);
             }
 
             foreach (var s in key.GetSubKeyNames())
@@ -553,14 +727,6 @@ internal static partial class KeepTools
 
             return node;
         }
-
-        private static bool Equal(object x, object y) => (x, y) switch
-        {
-            (byte[] a, byte[] b) => a.AsSpan().SequenceEqual(b),
-            (string[] a, string[] b) => a.AsSpan().SequenceEqual(b),
-            (Raw a, Raw b) => a.Type == b.Type && a.Data.AsSpan().SequenceEqual(b.Data),
-            _ => Equals(x, y),
-        };
 
         private Node? Now()
         {
@@ -576,7 +742,7 @@ internal static partial class KeepTools
             foreach (var (name, v) in was.Values)
             {
                 if (!now.Values.TryGetValue(name, out var n)) to.Add("gone " + V(at, name));
-                else if (n.kind != v.kind || !Equal(n.value, v.value)) to.Add("changed " + V(at, name));
+                else if (!n.Same(v)) to.Add("changed " + V(at, name));
             }
 
             to.AddRange(now.Values.Keys.Where(k => !was.Values.ContainsKey(k)).Select(k => "new " + V(at, k)));
@@ -589,12 +755,12 @@ internal static partial class KeepTools
             to.AddRange(now.Keys.Keys.Where(k => !was.Keys.ContainsKey(k)).Select(k => $"new {at}{k}\\"));
         }
 
-        public override List<string> Differences()
+        public override List<string> Differences(bool quick = false)
         {
             try
             {
                 var now = Now();
-                if (_was == null) return now == null ? [] : ["it exists now"];
+                if (_was == null) return now == null ? [] : [ExistsNow];
                 if (now == null) return ["it is gone"];
                 var list = new List<string>();
                 Compare(_was, now, "", list);
@@ -606,8 +772,9 @@ internal static partial class KeepTools
             }
         }
 
-        protected override List<string> Write()
+        protected override List<string> Write(out bool again)
         {
+            again = true;
             var left = new List<string>();
             try
             {
@@ -631,16 +798,30 @@ internal static partial class KeepTools
 
         private static void Put(Node was, RegistryKey key, string at, List<string> left)
         {
-            var there = key.GetValueNames().ToHashSet(StringComparer.OrdinalIgnoreCase);
-            foreach (var v in there.Where(v => !was.Values.ContainsKey(v))) key.DeleteValue(v, false);
-            foreach (var (name, v) in was.Values)
+            // One at a time: what cannot be written does not keep the rest from being put back.
+            void Try(string name, Action action)
             {
-                if (there.Contains(name) && ReadValue(key, name) is var now && now.kind == v.kind && Equal(now.value, v.value)) continue;
-                if (v.value is Raw raw) WriteRaw(key, name, raw);
-                else key.SetValue(name, v.value, v.kind);
+                try
+                {
+                    action();
+                }
+                catch (Exception ex) when (ex is SecurityException or UnauthorizedAccessException or IOException)
+                {
+                    left.Add($"{at}{name} ({ex.Message.TrimEnd('.')})");
+                }
             }
 
-            foreach (var s in key.GetSubKeyNames().Where(s => !was.Keys.ContainsKey(s))) key.DeleteSubKeyTree(s, false);
+            var there = key.GetValueNames().ToHashSet(StringComparer.OrdinalIgnoreCase);
+            foreach (var v in there.Where(v => !was.Values.ContainsKey(v))) Try(v, () => key.DeleteValue(v, false));
+            foreach (var (name, v) in was.Values)
+            {
+                Try(name, () =>
+                {
+                    if (!there.Contains(name) || !RawValue(key, name).Same(v)) WriteRaw(key, name, v);
+                });
+            }
+
+            foreach (var s in key.GetSubKeyNames().Where(s => !was.Keys.ContainsKey(s))) Try(s + "\\", () => key.DeleteSubKeyTree(s, false));
             foreach (var (name, node) in was.Keys)
             {
                 try
