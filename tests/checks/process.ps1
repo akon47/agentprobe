@@ -114,6 +114,7 @@ public static class ApProc {
   [DllImport("kernel32")] static extern IntPtr VirtualAlloc(IntPtr at, UIntPtr size, uint type, uint protect);
   [DllImport("kernel32", CharSet = CharSet.Unicode)] static extern IntPtr LoadLibraryW(string path);
   [DllImport("kernel32")] static extern IntPtr GetModuleHandleA(string name);
+  [DllImport("kernel32")] static extern uint SetErrorMode(uint mode);
   [DllImport("kernel32")] static extern IntPtr GetProcAddress(IntPtr module, string name);
   [DllImport("kernel32")] static extern IntPtr CreateThread(IntPtr a, UIntPtr stack, IntPtr start, IntPtr arg, uint flags, out uint id);
   [DllImport("kernel32", CharSet = CharSet.Unicode)] static extern IntPtr CreateFileMappingW(IntPtr file, IntPtr a, uint protect, uint high, uint low, string name);
@@ -173,6 +174,7 @@ public static class ApProc {
     Console.WriteLine("still stopped: " + Suspended(pid).Count(v => v > 0)); return 0;
   }
   static int Main(string[] a) {
+    SetErrorMode(0x8003); // whatever goes wrong in here ends it without a window
     if (a[0] == "hold") Hold(a[1], a[2]); else if (a[0] == "churn") Churn(int.Parse(a[1])); else if (a[0] == "pipes") Pipes(a[1]); else if (a[0] == "window") ApWindow.Run(a[1], int.Parse(a[2])); else if (a[0] == "little") while (true) { For(8, () => RtlComputeCrc32(0, one, 1000)); Thread.Sleep(250); } else if (a[0] == "exit") return int.Parse(a[1]);
     else if (a[0] == "kill") return KillWhileStopped(int.Parse(a[1]), a[2], a[3]); return 0;
   }
