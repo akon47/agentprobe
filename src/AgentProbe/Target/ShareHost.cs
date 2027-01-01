@@ -146,6 +146,13 @@ internal sealed partial class ShareHost
                 "share: --local은 agentprobe가 이 PC의 세션을 시작할 때 쓰는 것이라 다른 옵션과 함께 쓸 수 없습니다. 이 PC의 앱을 테스트하려면: agentprobe -t local start --exe <경로>. 공유하지 않았습니다.");
         }
 
+        if (args.Positionals.FirstOrDefault(Discovery.HasBadPort) is { } badPort)
+        {
+            return Lang.T(
+                $"share: {badPort} does not end in a port (1 to 65535). Nothing was shared.",
+                $"share: {badPort}의 포트가 올바르지 않습니다 (1~65535). 공유하지 않았습니다.");
+        }
+
         if (args.Get("trust") is { } trust && trust.Replace("-", "").Length != 16)
         {
             // A shortened key would accept every developer PC whose key merely starts the same way.

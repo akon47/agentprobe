@@ -598,7 +598,7 @@ function header() {
   $('#d-dot').className = 'dot ' + t.state; $('#d-name').textContent = t.name;
   const r = $('#d-rights'); r.textContent = rightsText(t); r.className = 'tag' + (t.admin === '1' ? ' admin' : '');
   $('#d-sub').textContent = `${t.user}@${t.machine} · ${t.address} · ${t.os} · ${stateText(t)} · agentprobe ${t.version}`;
-  const u = $('#d-update'); $('#d-rename').hidden = t.local === '1'; u.hidden = !info || t.local === '1' || t.state === 'offline' || t.version === info.version; if (!u.hidden) u.textContent = T('upd_t_btn', info.version);
+  const u = $('#d-update'); $('#d-rename').hidden = t.local === '1'; u.hidden = !info || t.local === '1' || t.state === 'offline' || t.canUpdate !== '1'; if (!u.hidden) u.textContent = T('upd_t_btn', info.version);
 }
 function open(id) { sel = id; $('#drawer').classList.add('open'); header(); showTab(tab); render(); }
 function close() { sel = null; $('#drawer').classList.remove('open'); render(); }

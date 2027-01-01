@@ -12,7 +12,15 @@ internal sealed class TargetSession(SecureChannel channel, TargetRuntime runtime
 {
     private readonly ConcurrentDictionary<int, CancellationTokenSource> _running = new();
     private readonly ConcurrentDictionary<int, Upload> _uploads = new();
+    private readonly ConcurrentDictionary<int, TaskCompletionSource<Delivery>> _awaited = new(); // files on their way, until the developer PC has said what became of them
     private volatile bool _alive = true;
+
+    private enum Delivery
+    {
+        Stored,
+        ConnectionLost,
+        NotSaved, // it arrived, but the developer PC could not save it (and has said why)
+    }
 
     public async Task RunAsync(Dictionary<string, string> hello, CancellationToken ct)
     {
@@ -49,6 +57,9 @@ internal sealed class TargetSession(SecureChannel channel, TargetRuntime runtime
                             if (_uploadRuns.TryRemove(m.Id, out var stopped)) (stopped.ExitCode, stopped.EndUtc) = (130, DateTime.UtcNow);
                             _pausedUploads.TryRemove(m.Id, out _);
                             break;
+                        case "stored":
+                            if (_awaited.TryGetValue(m.Id, out var sent)) sent.TrySetResult(m.Code == 0 ? Delivery.Stored : Delivery.NotSaved);
+                            break;
                         case "upload":
                             BeginUpload(m);
                             break;
@@ -67,6 +78,7 @@ internal sealed class TargetSession(SecureChannel channel, TargetRuntime runtime
         {
             _alive = false;
             statCts.Cancel();
+            foreach (var waiting in _awaited.Values) waiting.TrySetResult(Delivery.ConnectionLost);
 
             // A push that was still arriving ends here, and is said to have: left open, `history` would list it as
             // running for the rest of the session, and `update` and `elevate` would wait for it. (One that has all
@@ -180,13 +192,14 @@ internal sealed class TargetSession(SecureChannel channel, TargetRuntime runtime
         using var cts = new CancellationTokenSource();
         _running[m.Id] = cts;
         var sink = new OutputSink(this, m.Id, record);
+        var undelivered = false;
         var ctx = new ToolContext
         {
             Out = new CallbackWriter(s => sink.Write(s, false)),
             Err = new CallbackWriter(s => sink.Write(s, true)),
             Ct = cts.Token,
             Runtime = runtime,
-            SendFile = (name, path, zip, delete) => SendFileAsync(m.Id, name, path, zip, delete, sink, cts.Token),
+            SendFile = async (name, path, zip, delete) => undelivered |= !await SendFileAsync(m, name, path, zip, delete, sink, cts.Token),
         };
 
         var code = 1;
@@ -195,6 +208,7 @@ internal sealed class TargetSession(SecureChannel channel, TargetRuntime runtime
             try
             {
                 code = await tool.Run(ctx, args);
+                if (undelivered && code == 0) code = 1; // `result` and `history` must not call it a success
             }
             catch (OperationCanceledException)
             {
@@ -274,17 +288,18 @@ internal sealed class TargetSession(SecureChannel channel, TargetRuntime runtime
 
     /// <summary>
     /// Sends a file to the developer PC. A temporary file (a dump, a trace, a zipped folder) is deleted only once it
-    /// has actually been delivered: if the link is down it is kept in the session workspace and the command's output
-    /// says where, so it can be pulled after reconnecting.
+    /// has actually been delivered, which the developer PC says once it has stored it: if the link is down it is kept in
+    /// the session workspace and the command's output says where, so it can be pulled after reconnecting. (A developer PC
+    /// of an older version does not say so: then a file that went out whole counts as delivered.) Returns whether it was.
     /// </summary>
     /// <exception cref="IOException">The file could not be opened or read (another program holds it): the command's error, the connection is fine.</exception>
     /// <exception cref="UnauthorizedAccessException">This account may not read the file.</exception>
-    private async Task SendFileAsync(int id, string name, string path, bool zip, bool deleteAfter, OutputSink sink, CancellationToken ct)
+    private async Task<bool> SendFileAsync(Msg run, string name, string path, bool zip, bool deleteAfter, OutputSink sink, CancellationToken ct)
     {
-        bool delivered;
+        Delivery delivery;
         try
         {
-            delivered = await SendFileContentAsync(id, name, path, zip, ct);
+            delivery = await SendFileContentAsync(run.Id, name, path, zip, run.Confirm, ct);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
@@ -304,39 +319,62 @@ internal sealed class TargetSession(SecureChannel channel, TargetRuntime runtime
             throw;
         }
 
-        if (!deleteAfter) return;
+        if (!deleteAfter)
+        {
+            if (delivery == Delivery.ConnectionLost) sink.Write($"[the connection dropped before {name} was delivered: it is NOT on the developer PC. Pull it again]\n", true);
+            return delivery == Delivery.Stored;
+        }
+
         try
         {
-            if (delivered)
+            if (delivery == Delivery.Stored)
             {
                 File.Delete(path);
-                return;
+                return true;
             }
 
             var keep = Path.Combine(runtime.WorkDir, "undelivered");
             Directory.CreateDirectory(keep);
             var kept = Path.Combine(keep, zip ? name + ".zip" : name);
             File.Move(path, kept, overwrite: true);
-            sink.Write($"[the connection dropped before {name} was delivered. It is kept on the target: agentprobe pull \"{kept}\"]\n", true);
+            sink.Write($"[{(delivery == Delivery.NotSaved ? $"{name} was not saved on the developer PC" : $"the connection dropped before {name} was delivered")}. It is kept on the target: agentprobe pull \"{kept}\"]\n", true);
             runtime.Audit.Write($"undelivered file kept: {kept}");
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             // best effort: the file stays where the tool wrote it
         }
+
+        return delivery == Delivery.Stored;
     }
 
     /// <summary>
-    /// True when the whole file went out, false when the connection was lost on the way. Only what the channel
+    /// What became of the file, as far as this side can know (see <see cref="SendFileAsync"/>). Only what the channel
     /// throws is a lost connection. What the file throws (it is held by another program, a read fails halfway) is
     /// passed on: taken for a lost connection it would stop the heartbeat of a session that is fine, with no word
     /// of why.
     /// </summary>
-    private async Task<bool> SendFileContentAsync(int id, string name, string path, bool zip, CancellationToken ct)
+    private async Task<Delivery> SendFileContentAsync(int id, string name, string path, bool zip, bool confirm, CancellationToken ct)
+    {
+        var stored = new TaskCompletionSource<Delivery>(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (confirm) _awaited[id] = stored; // before anything is sent: the session may end at any moment
+        try
+        {
+            if (!await SendPiecesAsync(id, name, path, zip, confirm, ct)) return Delivery.ConnectionLost;
+            return confirm ? await stored.Task.WaitAsync(ct) : Delivery.Stored;
+        }
+        finally
+        {
+            _awaited.TryRemove(id, out _);
+        }
+    }
+
+    /// <summary>True when the whole file went out, false when the connection was lost on the way.</summary>
+    private async Task<bool> SendPiecesAsync(int id, string name, string path, bool zip, bool confirm, CancellationToken ct)
     {
         await using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1 << 16, true);
         var length = fs.Length;
-        if (!await TrySendAsync(new Msg { Type = "blob", Id = id, Name = name, Size = length, Zip = zip })) return false;
+        if (!await TrySendAsync(new Msg { Type = "blob", Id = id, Name = name, Size = length, Zip = zip, Confirm = confirm })) return false;
         var buf = new byte[256 * 1024];
         long sent = 0;
         while (true)

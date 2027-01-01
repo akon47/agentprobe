@@ -198,13 +198,15 @@ internal static partial class Cli
                 """
                 name [-t target] <new-name>
                   Gives a connected PC a name of your own: -t takes it from then on, and that PC keeps it. "" as the
-                  name takes it away again. A name has no spaces, commas or \ / : * ? " < > | and is not what -t reads
+                  name takes it away again. The name of a PC that is not connected can be given to another one that
+                  takes its place; the answer says so. A name has no spaces, commas or \ / : * ? " < > | and is not what -t reads
                   as something else (all, local, an address).
                 """,
                 """
                 name [-t 대상] <새 이름>
                   연결된 PC에 이름을 붙입니다. 그 뒤로 -t에 그 이름을 쓰고, 그 PC는 이 이름을 계속 가집니다. 이름으로 ""를
-                  주면 붙인 이름을 지웁니다. 이름에는 공백, 쉼표, \ / : * ? " < > | 를 쓸 수 없고, -t가 다르게 읽는 것
+                  주면 붙인 이름을 지웁니다. 연결되어 있지 않은 PC의 이름을 그 자리를 대신하는 다른 PC에 줄 수도 있으며,
+                  그러면 결과에서 알려 줍니다. 이름에는 공백, 쉼표, \ / : * ? " < > | 를 쓸 수 없고, -t가 다르게 읽는 것
                   (all, local, 주소)도 이름이 될 수 없습니다.
                 """)),
             ["push"] = new([], true, T(
@@ -320,6 +322,14 @@ internal static partial class Cli
     /// <summary>"Unknown command", with the commands whose names are close to what was typed.</summary>
     internal static string UnknownCommandText(string command)
     {
+        // Known, but not here: what starts these looks at the first word only.
+        if (command is "share" or "daemon" or "mcp")
+        {
+            return Util.Lang.P(
+                $"{command} has to be the first word after agentprobe, and takes neither -t nor --full: agentprobe {command}. Nothing was run.",
+                $"{command}은(는) agentprobe 바로 다음에 써야 하고 -t나 --full을 받지 않습니다: agentprobe {command}. 아무것도 실행하지 않았습니다.");
+        }
+
         static int Distance(string a, string b)
         {
             var d = new int[b.Length + 1];
@@ -398,6 +408,10 @@ internal static partial class Cli
         }
 
         var args = ExtractGlobals(command, rest, ref target, ref full, ref outPath);
+
+        // -t "$pc" with an empty variable: without a word it would run on whatever PC is there.
+        if (target != null && target.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Length == 0)
+            throw new Util.UsageException($"-t was given without the name of a PC (\"{target}\"; `agentprobe list` has the names). Nothing was run.");
 
         // AGENTPROBE_TARGET names the PC for commands that run on one, when -t is not given: a piece of work then
         // keeps its target whatever else connects. (Not for `update`, where -t changes what is updated.)
@@ -611,7 +625,7 @@ internal static partial class Cli
         if (Target.LocalSession.IsName(target))
         {
             if (Target.LocalSession.Refusal(tool.Name, toolArgs) is { } notHere) return Fail(notHere);
-            if (!Target.LocalSession.Takes(tool, toolArgs)) return await LocalRunner.RunAsync(tool, toolArgs, Console.Out, Console.Error, outPath);
+            if (!Target.LocalSession.Takes(tool, toolArgs)) return await LocalRunner.RunAsync(tool, toolArgs, VisibleControls.Out, VisibleControls.Error, outPath);
         }
 
         var req = new PipeMsg
@@ -1213,7 +1227,7 @@ internal static partial class Cli
         pipe.WriteByte((byte)'\n');
         await pipe.FlushAsync();
 
-        var limiter = new OutputLimiter(tool, full || capture != null, quietOk: quietOk);
+        var limiter = new OutputLimiter(tool, full || capture != null, VisibleControls.Out, VisibleControls.Error, quietOk);
         var reader = new StreamReader(pipe, Encoding.UTF8);
         var code = 75;
         var gotExit = false;
@@ -1278,7 +1292,7 @@ internal static partial class Cli
         // Not running yet: start it detached (own hidden console, no inherited handles) and wait for its pipe.
         try
         {
-            Process.Start(new ProcessStartInfo(AppInfo.ExePath, "daemon") { UseShellExecute = true, WindowStyle = ProcessWindowStyle.Hidden })?.Dispose();
+            Process.Start(new ProcessStartInfo(AppInfo.ExePath, "daemon") { UseShellExecute = true, WindowStyle = ProcessWindowStyle.Hidden, WorkingDirectory = Daemon.HomeFolder })?.Dispose();
         }
         catch (System.ComponentModel.Win32Exception)
         {

@@ -30,8 +30,18 @@ internal sealed partial class Daemon
     public string ReleasePage => _latest?.PageUrl ?? "";
 
     /// <summary>Connected PCs whose agentprobe is another version than this PC's, as "name (version)".</summary>
+    /// <remarks>Only those that `-t NAME update` can bring to this PC's version (see <see cref="HowToMatch"/>).</remarks>
     public List<string> OtherVersions() =>
-        _targets.Values.Where(r => r.Online && !r.IsLocal && r.Version != AppInfo.Version).OrderBy(r => r.Name, StringComparer.OrdinalIgnoreCase).Select(r => $"{r.Name} ({r.Version})").ToList();
+        _targets.Values.Where(r => r.Online && !r.IsLocal && CanUpdate(r)).OrderBy(r => r.Name, StringComparer.OrdinalIgnoreCase).Select(r => $"{r.Name} ({r.Version})").ToList();
+
+    /// <summary>Would `-t NAME update` do something there? Not to a PC shared read-only, nor to one with a newer version than this PC's.</summary>
+    public static bool CanUpdate(TargetRecord r) => r.Version != AppInfo.Version && !r.ReadOnly && !Updater.IsNewer(r.Version, AppInfo.Version);
+
+    /// <summary>What brings a PC with another version and this one together: a command that would be refused is not it.</summary>
+    private static string HowToMatch(string name, string theirs, bool readOnly, bool ko) =>
+        Updater.IsNewer(theirs, AppInfo.Version) ? (ko ? "그 PC가 더 새 버전이니 이 PC를 업데이트하세요: agentprobe update" : "that one is newer, so update this PC: agentprobe update")
+        : readOnly ? (ko ? "읽기 전용으로 공유되어 여기서 업데이트할 수 없습니다. 그 PC의 사용자가 새 agentprobe.exe로 다시 공유해야 합니다" : "it is shared read-only, so the person there has to start the new agentprobe.exe")
+        : $"agentprobe -t {name} update";
 
     public (int online, int busy) Load()
     {
@@ -231,7 +241,7 @@ internal sealed partial class Daemon
 
         try
         {
-            Process.Start(new ProcessStartInfo(AppInfo.ExePath, $"daemon --after {Environment.ProcessId}") { UseShellExecute = true, WindowStyle = ProcessWindowStyle.Hidden })?.Dispose();
+            Process.Start(new ProcessStartInfo(AppInfo.ExePath, $"daemon --after {Environment.ProcessId}") { UseShellExecute = true, WindowStyle = ProcessWindowStyle.Hidden, WorkingDirectory = HomeFolder })?.Dispose();
             return null;
         }
         catch (System.ComponentModel.Win32Exception ex)
@@ -295,6 +305,8 @@ internal sealed partial class Daemon
             return 3;
         }
 
+        if (targets.Count == 1 && !AsksForAny(spec)) InUse(targets[0]);
+
         if (checkOnly)
         {
             // Only say what an update would do: nothing is sent and nothing restarts.
@@ -303,8 +315,8 @@ internal sealed partial class Daemon
                 var theirs = t.Info.GetValueOrDefault("ver", "?");
                 await output(theirs == AppInfo.Version
                     ? (ko ? $"{t.DisplayName}: agentprobe {theirs}, 이 PC와 같습니다.\n" : $"{t.DisplayName}: agentprobe {theirs}, the same as this PC.\n")
-                    : (ko ? $"{t.DisplayName}: agentprobe {theirs}, 이 PC는 {AppInfo.Version}. 맞추려면: agentprobe -t {t.DisplayName} update\n"
-                          : $"{t.DisplayName}: agentprobe {theirs}, this PC has {AppInfo.Version}. To bring it to that: agentprobe -t {t.DisplayName} update\n"));
+                    : (ko ? $"{t.DisplayName}: agentprobe {theirs}, 이 PC는 {AppInfo.Version}. 맞추려면: {HowToMatch(t.DisplayName, theirs, t.Info.GetValueOrDefault("ro") == "1", ko)}\n"
+                          : $"{t.DisplayName}: agentprobe {theirs}, this PC has {AppInfo.Version}. To make them the same: {HowToMatch(t.DisplayName, theirs, t.Info.GetValueOrDefault("ro") == "1", ko)}\n"));
             }
 
             return 0;
@@ -399,7 +411,7 @@ internal sealed partial class Daemon
         var sw = Stopwatch.StartNew();
         while (sw.Elapsed < TimeSpan.FromSeconds(60))
         {
-            if (_targets.Values.FirstOrDefault(x => x.Online && x.Connection != t && x.Connection!.Fingerprint == t.Fingerprint) is { } r)
+            if (_targets.Values.FirstOrDefault(x => x.Online && x.Connection != t && x.Connection!.Fingerprint == t.Fingerprint && !SameProcess(t, x.Connection)) is { } r)
             {
                 // What the target itself reported about things it stopped or could no longer follow goes along.
                 var told = said.ToString();

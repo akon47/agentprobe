@@ -344,7 +344,7 @@ agentprobe wait --idle MyApp --below 25                              # "finished
 - A command that takes minutes can outlive the connection (a VPN that changes the address, a network blip): it goes
   on there, and `exec` ends with exit 75. `exec --reattach 5m` waits that long for the target to connect again and
   for the command to end, and then answers with the rest of its output and its exit code: no `list`, `history` and
-  `result` afterwards. `result <#> --wait 5m` does the same for a run that is already cut off.
+  `result` afterwards. If agentprobe was started anew there, the output is lost with the old session and that is said. `result <#> --wait 5m` does the same for a run that is already cut off.
 - `close <app>` ends an app as its X button does, so it can save its settings, and waits for it: the answer gives
   its exit code, or what keeps it from ending (the question it asks, with its text and buttons; a window it hid
   while it runs on). An app whose window is disabled under a dialog is not asked at all: answer the dialog first.
@@ -681,15 +681,20 @@ Set `AGENTPROBE_TARGET=local` to leave the `-t` out, also for `run steps.txt`.
 
 With one target you can omit `-t`. When another PC connects while you work, commands without `-t` keep going to the
 PC you were using and say so in a `[...]` line (for half an hour after the last one; `end` and `reboot` always need
-the name then). When the PC you were using drops and another is connected, an unnamed command is refused rather
-than run there. `list` shows when each PC connected.
+the name then). When the PC the last command went to is away and another one is connected, an unnamed command is refused
+(exit 3) rather than run there, however long ago that was and also after agentprobe was restarted here. The answer names
+both: add the `-t <name>` it gives if the other PC is the one you want. `end` on a PC means that you are done with it.
+`list` shows when each PC connected.
 
 `-t <name>` picks one, `-t a,b` or `-t "LAB-*"` or `-t all` runs on many at once: identical results are printed once
 with the list of targets that produced them. `agentprobe name -t LAB-PC07 gpu-rig` gives a target a short name.
 A name stays with its PC. When it is away, `-t gpu-rig` says offline, and another PC that comes under that name is
 listed under one of its own with a note: ask the user which PC it is. If it is the same one (Windows was installed again), or takes its
 place, `agentprobe name -t <its name now> gpu-rig` gives it the name.
-`agentprobe list --all` also shows targets that went offline, with their last command. ADDRESS is the address
+`<name> is offline` or `is not connected` (exit 3): nothing was run. After a network break, sleep or a reboot the PC connects again by
+itself: wait and try again. If it stays away, or its session was ended, a person has to go there.
+`agentprobe list --all` also shows targets that went offline, with their last command; of those not seen since
+agentprobe's background process started it knows only the names. ADDRESS is the address
 the PC connects from; a PC with several network adapters is listed with its other addresses below the table, as it
 reports them now (a target sends them again when they change).
 STATE is about commands (`busy(1) 42m` = one has been running that long, `idle 12s` = the last one ended then, or the PC connected then and has run none,
@@ -700,7 +705,7 @@ without `-t` never go there.
 `agentprobe list` adds a line when a newer release exists (`agentprobe update`) or when a target runs another
 version than this PC (`agentprobe -t <name> update`: sends this PC's exe; the target restarts agentprobe and its
 session, approval and workspace carry over; settings this session changed are put back and captures stop, as with
-`elevate`). Tell the user instead of updating on your own: an update restarts
+`elevate`). When the target has the newer version, or is shared read-only, the line says what to do instead. Tell the user instead of updating on your own: an update restarts
 agentprobe's background process, and a command you are waiting for ends with exit 75 (fetch it with `result <#>`).
 Both commands hold back with exit 4 and an explanation while commands are running; `--force` is the user's call.
 `update --check` (with or without `-t`) only reports. If your shell is a pseudo-terminal on a Korean Windows and

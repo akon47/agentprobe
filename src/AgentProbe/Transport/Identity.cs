@@ -38,35 +38,65 @@ internal sealed class Identity : IDisposable
     /// only when there is none, or when this account cannot decrypt the stored one: every PC that approved the old
     /// key has to approve the new one again. A file that merely cannot be read right now is an error to report.
     /// </summary>
+    /// <param name="replaced">Where a key was put that this account cannot use, when a new one has just taken its place: who approved the old one has to be told. Null otherwise.</param>
     /// <exception cref="IOException">The key file is there and could not be read; it was left as it is.</exception>
-    public static Identity LoadOrCreate(string path)
+    public static Identity LoadOrCreate(string path, out string? replaced)
     {
-        if (File.Exists(path))
+        replaced = null;
+        for (var attempt = 0; ; attempt++)
         {
-            byte[] stored;
-            try
+            if (File.Exists(path))
             {
-                stored = ReadKeyFile(path);
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-                throw new IOException($"The key file {path} could not be read ({ex.Message.TrimEnd('.')}). It was left as it is: a new key would void every approval given to this one. Try again.", ex);
+                byte[] stored;
+                try
+                {
+                    stored = ReadKeyFile(path);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    throw new IOException($"The key file {path} could not be read ({ex.Message.TrimEnd('.')}). It was left as it is: a new key would void every approval given to this one. Try again.", ex);
+                }
+
+                try
+                {
+                    return FromPrivateKey(Dpapi.Unprotect(stored));
+                }
+                catch (Exception ex) when (ex is CryptographicException or System.ComponentModel.Win32Exception)
+                {
+                    // Not a key this account can decrypt (copied from another account or PC, or damaged): replace it.
+                    replaced = path + ".damaged";
+                    File.Move(path, replaced, overwrite: true);
+                }
             }
 
-            try
-            {
-                return FromPrivateKey(Dpapi.Unprotect(stored));
-            }
-            catch (Exception ex) when (ex is CryptographicException or System.ComponentModel.Win32Exception)
-            {
-                // Not a key this account can decrypt (copied from another account or PC, or damaged): replace it.
-            }
+            var id = Create();
+            if (StoreNew(path, Dpapi.Protect(id.ExportPrivateKey()))) return id;
+            id.Dispose(); // another process has made one in this very moment: that one is the key
+            if (attempt == 5) throw new IOException($"The key file {path} could not be written.");
         }
+    }
 
-        var id = Create();
+    public static Identity LoadOrCreate(string path) => LoadOrCreate(path, out _);
+
+    /// <summary>Writes a new key file, whole or not at all. False when there is one by now, which is left as it is.</summary>
+    public static bool StoreNew(string path, byte[] content)
+    {
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-        File.WriteAllBytes(path, Dpapi.Protect(id.ExportPrivateKey()));
-        return id;
+        var temp = $"{path}.{Guid.NewGuid():N}";
+        try
+        {
+            File.WriteAllBytes(temp, content);
+            File.Move(temp, path);
+            return true;
+        }
+        catch (IOException) when (File.Exists(path))
+        {
+            return false;
+        }
+        finally
+        {
+            File.Delete(temp);
+        }
     }
 
     /// <summary>
