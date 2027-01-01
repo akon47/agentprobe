@@ -36,7 +36,7 @@ internal static class Shell
         if (fileArgs != null)
         {
             var cmd = shell.Equals("cmd", StringComparison.OrdinalIgnoreCase);
-            var file = Path.Combine(runtime.WorkDir, $"script-{Guid.NewGuid():N}.{(cmd ? "cmd" : "ps1")}");
+            var file = Path.Combine(runtime.ScriptDir, $"script-{Guid.NewGuid():N}.{(cmd ? "cmd" : "ps1")}");
             onTempFile?.Invoke(file);
 
             // A PowerShell script ends with the same exit-code rule an inline command gets, so a script whose last
@@ -86,7 +86,7 @@ internal static class Shell
                 else
                 {
                     // Too long for a command line: run it from a script file in the session workspace.
-                    var file = Path.Combine(runtime.WorkDir, $"script-{Guid.NewGuid():N}.ps1");
+                    var file = Path.Combine(runtime.ScriptDir, $"script-{Guid.NewGuid():N}.ps1");
                     onTempFile?.Invoke(file);
                     File.WriteAllText(file, script, new UTF8Encoding(true));
                     psi.Arguments = common + "-File \"" + file + "\"";
@@ -1382,7 +1382,7 @@ internal static class ExecTools
         // The options are read before the output is: reading marks it as read, and a pattern or a number that is
         // refused must not cost the lines it was meant for.
         var all = a.Flag("all") || a.Has("tail");
-        int? tail = a.Has("tail") ? a.GetInt("tail", 50) : null;
+        int? tail = a.Bare("tail") ? 50 : a.Has("tail") ? a.GetInt("tail", 50) : null;
         System.Text.RegularExpressions.Regex? grep = null;
         if (a.Get("grep") is { } pattern)
         {

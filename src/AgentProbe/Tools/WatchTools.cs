@@ -544,6 +544,7 @@ internal static class WatchTools
               processes, most of them when the target is not elevated) the report says how many such exits it
               left out. A child whose parent lived shorter than the interval is not recognised as started by a
               watched process. Without names every event is listed.
+              There is one watch at a time: `watch start` ends the one that runs, and says so.
               Start it BEFORE the test, run the test, then ask for the report: one cheap call instead of polling
               `ps` in a loop.
             """, WatchAsync) { Quiet = true },
@@ -551,7 +552,7 @@ internal static class WatchTools
 
     private static Task<int> WatchAsync(ToolContext ctx, string[] args)
     {
-        var a = ArgParser.Parse(args, "all-events");
+        var a = ArgParser.Parse(args, "all-events", "if-none");
         var sub = a.Positionals.Count > 0 ? a.Positionals[0].ToLowerInvariant() : "report";
         var watcher = ctx.Runtime.Watcher;
         switch (sub)
@@ -559,6 +560,9 @@ internal static class WatchTools
             case "start":
                 var interval = a.GetDuration("interval") ?? TimeSpan.FromSeconds(2); // before the running watch is ended: a bad value changes nothing
                 foreach (var name in a.Positionals.Skip(1)) ProcessTools.NeedName(name);
+                if (watcher != null && a.Flag("if-none"))
+                    return Task.FromResult(ctx.Fail($"a watch is running already (of {watcher.Description}) and would be lost: `watch stop` ends it and gives its report."));
+                if (watcher != null) ctx.Out.WriteLine($"[the watch that was running (of {watcher.Description}) has ended and what it recorded is gone; `watch stop` first would have given its report]");
                 watcher?.Dispose();
                 ctx.Runtime.Watcher = null;
                 if (interval < TimeSpan.FromMilliseconds(250)) interval = TimeSpan.FromMilliseconds(250);

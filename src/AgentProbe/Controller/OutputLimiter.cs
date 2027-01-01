@@ -11,7 +11,7 @@ namespace AgentProbe.Controller;
 /// times in a row is printed once with its count. The saved file always holds the output as it came.
 /// </para>
 /// </summary>
-internal sealed class OutputLimiter
+internal sealed partial class OutputLimiter
 {
     private const int HeadLines = 200;
     private const int TailLines = 100;
@@ -32,8 +32,11 @@ internal sealed class OutputLimiter
     private readonly StringBuilder _all = new();
     private StreamWriter? _file;
     private bool _headClosed;
+    private bool _unsaved; // the file could not be written: what is cut says so
     private int _headCount, _headChars, _tailChars;
     private long _lines, _headRaw, _tailRaw;
+    private readonly List<(string header, Queue<string> last, List<string> notes, int lines)>? _groups; // quiet mode with several PCs: what is shown of each
+    private readonly List<string> _notes = []; // quiet mode: lines agentprobe added, which are said once only
 
     // The line that came last, held back until a different one follows: a run of the same line is one line.
     private string? _held;
@@ -44,8 +47,10 @@ internal sealed class OutputLimiter
     /// <c>exec --quiet-ok</c>: nothing is printed until the command has ended. Exit code 0 then gives its last few
     /// lines and where the rest is; any other code gives the output as usual.
     /// </param>
-    public OutputLimiter(string tool, bool unlimited, TextWriter? stdout = null, TextWriter? stderr = null, bool quietOk = false)
+    /// <param name="several">The output is that of several PCs, in groups with a header line each (see Daemon.RunOnManyAsync).</param>
+    public OutputLimiter(string tool, bool unlimited, TextWriter? stdout = null, TextWriter? stderr = null, bool quietOk = false, bool several = false)
     {
+        _groups = quietOk && several && !unlimited ? [] : null;
         _tool = tool;
         _unlimited = unlimited;
         _quietOk = quietOk && !unlimited;
@@ -96,8 +101,21 @@ internal sealed class OutputLimiter
     private void Line(string line, bool err)
     {
         _lines++;
-        if (_file != null) _file.WriteLine(line);
-        else _all.Append(line).Append('\n');
+        if (_quietOk) Quiet(line);
+        if (_file != null)
+        {
+            try
+            {
+                _file.WriteLine(line);
+            }
+            catch (IOException)
+            {
+                CloseFile(); // the disk is full: what is printed goes on, and says that it was not saved
+                FilePath = null;
+                _unsaved = true;
+            }
+        }
+        else if (!_unsaved) _all.Append(line).Append('\n');
 
         if (_held != null && line.Length > 0 && err == _heldErr && line == _held)
         {
@@ -109,6 +127,43 @@ internal sealed class OutputLimiter
         (_held, _heldErr, _heldCount) = (line, err, 1);
     }
 
+    /// <summary>Keeps what --quiet-ok shows beside the last lines: agentprobe's own notes, and each PC's header and last lines when there are several.</summary>
+    private void Quiet(string line)
+    {
+        var note = Steps.IsNote(line.TrimEnd());
+        if (note) _notes.Add(line);
+        if (_groups == null) return;
+        if (GroupHeader().IsMatch(line))
+        {
+            _groups.Add((line, new Queue<string>(), [], 0));
+            return;
+        }
+
+        if (_groups.Count == 0 || line.Length == 0) return;
+        var g = _groups[^1];
+        g.last.Enqueue(line);
+        if (note) g.notes.Add(line);
+        if (g.last.Count > QuietTail) g.last.Dequeue();
+        _groups[^1] = g with { lines = g.lines + 1 };
+    }
+
+    [System.Text.RegularExpressions.GeneratedRegex(@"^== \d+ targets? \(exit -?\d+\): ")]
+    internal static partial System.Text.RegularExpressions.Regex GroupHeader();
+
+    private void CloseFile()
+    {
+        try
+        {
+            _file?.Dispose();
+        }
+        catch (IOException)
+        {
+            // what it still held did not fit either
+        }
+
+        _file = null;
+    }
+
     private void FlushHeld()
     {
         if (_held == null) return;
@@ -117,7 +172,7 @@ internal sealed class OutputLimiter
         {
             // The rest of the line is not lost: the file holds it whole, and is made now when nothing else needed one.
             OpenFile();
-            shown = _held[..MaxLineChars] + $"…[+{_held.Length - MaxLineChars} chars of this line are not shown; the whole line: {FilePath ?? "(could not be saved)"}]";
+            shown = Util.Format.Head(_held, MaxLineChars) + $"…[+{_held.Length - MaxLineChars} chars of this line are not shown; the whole line: {FilePath ?? "(could not be saved)"}]";
         }
 
         if (_heldCount >= 3) Emit($"{shown}  [x{_heldCount}: this line came {_heldCount} times in a row]", _heldErr, _heldCount);
@@ -152,7 +207,7 @@ internal sealed class OutputLimiter
 
     private void OpenFile()
     {
-        if (_file != null || FilePath != null) return;
+        if (_file != null || FilePath != null || _unsaved) return;
         try
         {
             var dir = Path.Combine(Path.GetTempPath(), AppInfo.Name, "out");
@@ -162,9 +217,11 @@ internal sealed class OutputLimiter
             _file.Write(_all.ToString());
             _all.Clear();
         }
-        catch (IOException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
+            CloseFile();
             FilePath = null;
+            _unsaved = true;
         }
     }
 
@@ -175,26 +232,49 @@ internal sealed class OutputLimiter
         if (_partialErr.Length > 0) Line(_partialErr.ToString(), true);
         FlushHeld();
 
+        if (_groups is { Count: > 0 } && exitCode == 0)
+        {
+            // Of several PCs: the end of each answer, under the names of the PCs that gave it.
+            var hiddenLines = _groups.Sum(g => g.lines - g.last.Count - g.notes.Count(n => !g.last.Contains(n)));
+            if (hiddenLines > 0)
+            {
+                OpenFile();
+                CloseFile();
+                _out.WriteLine($"[exit 0; --quiet-ok shows the last lines of each answer only. {hiddenLines} earlier lines not shown. Full output ({_lines} lines): {FilePath ?? "(could not be saved)"}]");
+            }
+
+            foreach (var g in _groups)
+            {
+                _out.WriteLine(g.header);
+                foreach (var note in g.notes.Where(n => !g.last.Contains(n))) _out.WriteLine(note);
+                foreach (var line in g.last) _out.WriteLine(line);
+            }
+
+            CloseFile();
+            return;
+        }
+
         if (_quietOk && exitCode == 0)
         {
             // It went well: the end of the output and where the rest is. (Nothing is "omitted" when it all fits.)
             var entries = _head.Concat(_tail).ToList();
             var last = entries.TakeLast(QuietTail).ToList();
-            var hidden = _lines - last.Sum(e => (long)e.raw);
+            var added = _notes.Where(n => last.All(e => e.text != n)).ToList();
+            var hidden = _lines - last.Sum(e => (long)e.raw) - added.Count;
             if (hidden > 0)
             {
                 OpenFile();
-                _file?.Dispose();
-                _file = null;
+                CloseFile();
                 _out.WriteLine($"[exit 0; --quiet-ok shows the last lines only. {hidden} earlier lines not shown. Full output ({_lines} lines): {FilePath ?? "(could not be saved)"}]");
             }
 
+            foreach (var note in added) _out.WriteLine(note);
             foreach (var (text, err, _) in last) (err ? _err : _out).WriteLine(text);
-            _file?.Dispose();
+            CloseFile();
             return;
         }
 
-        _file?.Dispose();
+        CloseFile();
         foreach (var (text, err, _) in _head) (err ? _err : _out).WriteLine(text);
         if (_tail.Count == 0) return;
         var omitted = _lines - _headRaw - _tailRaw;

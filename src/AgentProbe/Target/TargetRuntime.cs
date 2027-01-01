@@ -285,6 +285,21 @@ internal sealed class TargetRuntime
 
     public bool HasWorkDir => _workDir != null;
 
+    /// <summary>Where a script is written for the time it runs.</summary>
+    public string ScriptDir
+    {
+        get
+        {
+            if (!OneCommand) return WorkDir;
+            var dir = Path.Combine(Path.GetTempPath(), AppInfo.Name, "scripts");
+            Directory.CreateDirectory(dir);
+            return dir;
+        }
+    }
+
+    /// <summary>This process runs one command on the developer PC itself: its "workspace" is the folder the user is in, where nothing of agentprobe's own belongs.</summary>
+    public bool OneCommand { get; init; }
+
     /// <summary>
     /// Scratch folder for pushed builds and relative paths. Created on first use and removed when sharing ends,
     /// so a normal session leaves nothing behind.
@@ -324,10 +339,25 @@ internal sealed class TargetRuntime
         lock (_history)
         {
             _history.Add(r);
-            if (_history.Count > 300) _history.RemoveAt(0);
+            if (_history.Count > 300)
+            {
+                _runsGoneUpTo = _history[0].No;
+                _history.RemoveAt(0);
+            }
         }
 
         return r;
+    }
+
+    private int _runsGoneUpTo;
+
+    /// <summary>The runs up to this number are not kept any more (0: every run of the session is): an answer about "the session" has to say so.</summary>
+    public int RunsGoneUpTo
+    {
+        get
+        {
+            lock (_history) return _runsGoneUpTo;
+        }
     }
 
     public List<RunRecord> History()
@@ -351,6 +381,7 @@ internal sealed class TargetRuntime
     {
         lock (_history)
         {
+            var seeded = 0;
             foreach (var line in lines)
             {
                 // number, start, end, exit code, [the restart an older record was already carried over], command.
@@ -359,6 +390,7 @@ internal sealed class TargetRuntime
                 if (f.Length < 5 || !int.TryParse(f[0], out var no) || !long.TryParse(f[1], out var start) || !long.TryParse(f[2], out var end)) continue;
                 var carried = f.Length >= 6 && f[4] is "" or "reboot" or "update";
                 var earlier = carried && f[4].Length > 0 ? f[4] : null;
+                if (seeded++ == 0) _runsGoneUpTo = no - 1; // numbers start at 1: what came before was not carried over
                 _history.Add(new RunRecord
                 {
                     No = no,

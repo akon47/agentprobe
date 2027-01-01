@@ -29,8 +29,8 @@ internal static class SessionTools
         new("report", "Session", "The session as a page a person can read: what was run, what passed and failed, with the output",
             """
             report [-o report.html]
-              Writes an HTML file on the developer PC: the PC that was tested, every command of the session in
-              order with its time, how long it took and how it ended, the checks (expect, wait) marked passed
+              Writes an HTML file on the developer PC: the PC that was tested, every command of the session (the last
+              300; what is missing before them is said) in order with its time, how long it took and how it ended, the checks (expect, wait) marked passed
               or FAILED, and each command's output to unfold. A picture comparison (expect --looks-like) is
               decided on the developer PC: the page shows its screenshot command, not its verdict. One file, nothing loaded from elsewhere: evidence of
               what an agent tested, to attach to a ticket or to read afterwards. Its path is printed.
@@ -110,10 +110,12 @@ internal static class SessionTools
     private static string? StepWord(string word)
     {
         if (word.Length > 0 && !word.Any(c => char.IsWhiteSpace(c) || c is '"' or '\'')) return word;
-        if (word.Contains('\n')) return null;
-        if (!word.Contains('"')) return $"\"{word}\"";
-        return word.Contains('\'') ? null : $"'{word}'";
+        if (word.Contains('\n') || word.Contains('\r')) return null;
+        return word.Contains('"') ? InQuotes(word) : $"\"{word}\"";
     }
+
+    /// <summary>In single quotes, as PowerShell and a step line read them: a single quote inside is written twice.</summary>
+    private static string InQuotes(string text) => $"'{text.Replace("'", "''")}'";
 
     /// <summary>The session's commands that acted, as a step file for <c>agentprobe run</c>.</summary>
     private static int AsSteps(ToolContext ctx, ArgParser a)
@@ -165,7 +167,10 @@ internal static class SessionTools
             {
                 // The command text is the rest of the line, taken as it stands.
                 var options = r.Args.Take(r.Args.Length - 1).Where(x => x != "--script").Select(StepWord).ToList();
-                line = options.Any(w => w == null) || r.Args[^1].Contains('\n') ? null : string.Join(' ', new[] { r.Tool }.Concat(options!).Append(r.Args[^1]));
+                // One that begins with a quote or a dash would be read as a quoted command or an option: in quotes of its own.
+                var text = r.Args[^1];
+                if (text.Length > 0 && (text[0] is '\'' or '"' or '-' || text != text.Trim())) text = InQuotes(text);
+                line = options.Any(w => w == null) || text.Contains('\n') || text.Contains('\r') ? null : string.Join(' ', new[] { r.Tool }.Concat(options!).Append(text));
             }
             else
             {
@@ -178,7 +183,7 @@ internal static class SessionTools
             if (line == null)
             {
                 unwritable++;
-                lines.Add($"# run #{r.No} ({r.Tool}) cannot be written as one step line (a line break, or both kinds of quotes): send it as a script with `exec -f`");
+                lines.Add($"# run #{r.No} ({r.Tool}) cannot be written as one step line (it has a line break): send it as a script with `exec -f`");
                 continue;
             }
 
@@ -190,6 +195,7 @@ internal static class SessionTools
         if (looks > 0) left.Add($"{looks} that only looked (--all keeps them)");
         if (failed > 0) left.Add($"{failed} that failed");
         if (running > 0) left.Add($"{running} still running");
+        if (ctx.Runtime.RunsGoneUpTo is > 0 and var gone && !a.Has("last")) left.Add($"runs #1 to #{gone}, which are not kept any more");
         ctx.Out.WriteLine($"# {steps} steps from this session, for `agentprobe run`" + (left.Count > 0 ? "; left out: " + string.Join(", ", left) : "") +
                           (unwritable > 0 ? $"; {unwritable} could not be written as a line (see below)" : ""));
         foreach (var line in lines) ctx.Out.WriteLine(line);
@@ -202,7 +208,7 @@ internal static class SessionTools
         static string B64(string s) => Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(s));
         var (product, build, display) = SystemTools.OsInfo();
         ctx.Out.WriteLine(string.Join('\t', "#target", B64(Environment.MachineName), B64(ctx.Runtime.Label ?? ""), B64(Environment.UserName), B64($"{product} {display} ({build})"), AppInfo.Version,
-            ctx.Runtime.ReadOnly ? "1" : "0", Environment.IsPrivilegedProcess ? "1" : "0", ctx.Runtime.StartedUtc.Ticks));
+            ctx.Runtime.ReadOnly ? "1" : "0", Environment.IsPrivilegedProcess ? "1" : "0", ctx.Runtime.StartedUtc.Ticks, ctx.Runtime.RunsGoneUpTo));
         foreach (var r in ctx.Runtime.History().Where(r => r.Tool is not ("history" or "result" or "report")))
         {
             var output = r.BeforeReboot ? "" : r.Output();
@@ -210,8 +216,8 @@ internal static class SessionTools
             // A very long output is kept by its end only (what `result` returns): then the page must not claim a beginning.
             var endOnly = r.OutputChars > output.Length + 16;
             var cut = endOnly ? "2" : output.Length > keep ? "1" : "0";
-            if (endOnly && output.Length > keep) output = output[^keep..];
-            else if (output.Length > keep) output = output[..(keep / 3)] + "\n…\n" + output[^(keep * 2 / 3)..];
+            if (endOnly && output.Length > keep) output = Format.Tail(output, keep);
+            else if (output.Length > keep) output = Format.Head(output, keep / 3) + "\n…\n" + Format.Tail(output, keep * 2 / 3);
             var state = r.BeforeReboot ? (r.Restart == "update" ? "before-update" : "before-reboot") : r.Orphaned ? "orphaned" : "";
             ctx.Out.WriteLine(string.Join('\t', "#run", r.No, r.StartUtc.Ticks, r.EndUtc?.Ticks.ToString() ?? "", r.ExitCode?.ToString() ?? "", state, B64(r.CommandLine), B64(output), r.OutputChars, cut));
         }

@@ -274,7 +274,7 @@ static class Shop {
     $bytes = [IO.File]::ReadAllBytes($proc); $at = [Text.Encoding]::Unicode.GetString($bytes).IndexOf("FileVersion")   # the text beside the numbers
     if ($at -gt 0) { $at = [Text.Encoding]::Unicode.GetString($bytes).IndexOf('1.2.3.4', $at); [Text.Encoding]::Unicode.GetBytes('9.8.7.6').CopyTo($bytes, 2 * $at); [IO.File]::WriteAllBytes("$p0\version.exe", $bytes) }
     $r = AP -t local stat "$p0\version.exe"
-    Check 'stat: the version is the one in numbers, which Windows and Explorer go by, and another one in words is said beside it' ($at -gt 0 -and $r.Out -match 'version\s+file 1\.2\.3\.4 \(its text says 9\.8\.7\.6\)') $r.Out
+    Check 'stat: the version is the one in numbers, which Windows and Explorer go by, and another one in words is said beside it' ($at -gt 0 -and $r.Out -match 'version\s+file 1\.2\.3\.4 \(its text says "9\.8\.7\.6"\)') $r.Out
     $pipes = Start-Process $proc -ArgumentList 'pipes', "`"$p0\pipes.txt`"" -WindowStyle Hidden -PassThru; $pHelpers += $pipes
     Wait-Until { Test-Path "$p0\pipes.txt" }
     $r = AP -t local handles $pipes.Id --names --type File --interval 1s

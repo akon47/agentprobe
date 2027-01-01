@@ -458,7 +458,7 @@ internal static partial class ProcessTools
         // A 32-bit process is read from its own 32-bit side. Where that failed, what is shown is not what its code sees.
         ctx.Out.WriteLine($"{p.Name} ({p.Pid}): {env.Count(e => !e.StartsWith('='))} environment variables as the process has them now" + (grep != null ? $", {shown.Count} match" : "") +
                           (nativeSide ? " (! a 32-bit process whose own environment could not be read: this is its 64-bit side, as it was started. Its own code sees the 32-bit folders in ProgramFiles and CommonProgramFiles, x86 in PROCESSOR_ARCHITECTURE, also PROCESSOR_ARCHITEW6432, and whatever it has changed since)" : ""));
-        foreach (var e in shown) ctx.Out.WriteLine(e.Length > 2000 ? e[..2000] + $"… ({e.Length} characters; `--grep` it more narrowly)" : e);
+        foreach (var e in shown) ctx.Out.WriteLine(e.Length > 2000 ? Format.Head(e, 2000) + $"… ({e.Length} characters; `--grep` it more narrowly)" : e);
         return 0;
     }
 
