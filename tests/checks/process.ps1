@@ -184,7 +184,7 @@ public static class ApProc {
   }
   static int Main(string[] a) {
     SetErrorMode(0x8003); // whatever goes wrong in here ends it without a window
-    if (a[0] == "hold") Hold(a[1], a[2]); else if (a[0] == "churn") Churn(int.Parse(a[1])); else if (a[0] == "pipes") Pipes(a[1]); else if (a[0] == "window") ApWindow.Run(a[1], int.Parse(a[2])); else if (a[0] == "little") while (true) { For(20, () => RtlComputeCrc32(0, one, 1000)); Thread.Sleep(900); } else if (a[0] == "exit") return int.Parse(a[1]);
+    if (a[0] == "hold") Hold(a[1], a[2]); else if (a[0] == "churn") Churn(int.Parse(a[1])); else if (a[0] == "pipes") Pipes(a[1]); else if (a[0] == "window") ApWindow.Run(a[1], int.Parse(a[2])); else if (a[0] == "little") while (true) { For(40, () => RtlComputeCrc32(0, one, 1000)); Thread.Sleep(1600); } else if (a[0] == "exit") return int.Parse(a[1]);
     else if (a[0] == "kill") return KillWhileStopped(int.Parse(a[1]), a[2], a[3]); else if (a[0] == "hung") HungMeanwhile(a[1], a[2]); return 0;
   }
 }
@@ -315,8 +315,8 @@ static class Shop {
     # ------------------------------------------------------------------ wait and expect
     $little = Start-Process $proc -ArgumentList 'little' -WindowStyle Hidden -PassThru; $pHelpers += $little
     Wait-Until { (Get-Process -Id $little.Id).TotalProcessorTime.TotalMilliseconds -gt 0 }
-    $r = AP -t local expect --idle $little.Id --below 5 --timeout 9s
-    Check 'expect --idle: a program that uses two percent is below five, though Windows counts its time in steps of 16 ms' ($r.Code -eq 0) "$($r.Code) $($r.Out)"
+    $r = AP -t local expect --idle $little.Id --below 4 --timeout 9s
+    Check 'expect --idle: a program that uses two or three percent is below four, though Windows counts its time in steps of 16 ms' ($r.Code -eq 0) "$($r.Code) $($r.Out)"
     $r = AP -t local expect --start ApPro --timeout 1s
     Check 'expect --start: a name is the name of the program, not a part of it, and the one that is like it is named' ($r.Code -eq 1 -and $r.Out -match 'ApProc\.exe') "$($r.Code) $($r.Out)"
     $refused = @(@('expect', '--window', 'Program Manager', '--control', '#no-such', '--timeout', '1s'), @('stat', $slow, '--min', '9'), @('net', '--listen', '--all'), @('crashes', '--why', '--since', '1h'), @('crashes', '--system', '--max', '3'), @('stacks', "$id", '--sample', '1s', '--frames', '5'))
