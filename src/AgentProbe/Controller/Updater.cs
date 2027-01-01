@@ -71,7 +71,21 @@ internal static partial class Updater
         using var client = Client();
         using var response = await client.GetAsync(Checked(Feed), ct);
         if (!response.IsSuccessStatusCode) throw new HttpRequestException($"{Feed} answered {(int)response.StatusCode} {response.ReasonPhrase}");
-        using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
+        var text = await response.Content.ReadAsStringAsync(ct);
+        try
+        {
+            return Read(text);
+        }
+        catch (InvalidOperationException)
+        {
+            // Valid JSON of another shape: a list, a number where a text belongs.
+            throw new InvalidDataException("the release feed answered with something that does not describe a release");
+        }
+    }
+
+    private static UpdateInfo Read(string feed)
+    {
+        using var doc = JsonDocument.Parse(feed);
         var root = doc.RootElement;
         var version = (root.TryGetProperty("tag_name", out var tag) ? tag.GetString() ?? "" : "").TrimStart('v', 'V');
         if (!VersionPattern().IsMatch(version)) throw new InvalidDataException($"the release feed names no usable version (tag '{version}')");
@@ -169,7 +183,7 @@ internal static partial class Updater
         }
         catch
         {
-            TryDelete(file);
+            await DeleteWhenFreeAsync(file);
             throw;
         }
     }
@@ -192,7 +206,9 @@ internal static partial class Updater
     /// Downloads, checks and installs a release in the place of <paramref name="exePath"/>. On failure nothing of
     /// the download stays behind, and the exception says whether the exe on disk was touched.
     /// </summary>
-    public static async Task InstallAsync(UpdateInfo info, string exePath, CancellationToken ct)
+    /// <param name="mayReplace">Asked when the new exe has been downloaded and checked, right before it takes its place.</param>
+    /// <returns>False when <paramref name="mayReplace"/> said no: nothing was changed.</returns>
+    public static async Task<bool> InstallAsync(UpdateInfo info, string exePath, CancellationToken ct, Func<bool>? mayReplace = null)
     {
         string file;
         try
@@ -206,17 +222,21 @@ internal static partial class Updater
 
         try
         {
-            Replace(file, exePath);
+            if (mayReplace?.Invoke() == false) return false;
+            Replace(file, exePath, ct);
+            return true;
         }
-        catch (UpdateFailedException)
+        catch (OperationCanceledException)
         {
-            TryDelete(file);
-            throw;
+            throw new UpdateFailedException("it was cancelled", changed: false);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            TryDelete(file);
             throw new UpdateFailedException($"{exePath} could not be replaced ({ex.Message})", changed: false);
+        }
+        finally
+        {
+            await DeleteWhenFreeAsync(file); // gone already when it is the exe now
         }
     }
 
@@ -259,21 +279,39 @@ internal static partial class Updater
     /// <summary>
     /// Puts <paramref name="newExe"/> in the place of <paramref name="exePath"/>. Processes that run from the old
     /// file keep running; it is moved aside under a name that <see cref="CleanupOld"/> removes later.
+    /// Between the two moves there is no exe at all, and if this process or the PC ends just then nothing puts it
+    /// back. So everything that can take time is done before: the new file is moved once, to a name beside the exe
+    /// (from another drive that copies it), which shows that nothing has it open; what is left is two renames.
     /// </summary>
-    public static void Replace(string newExe, string exePath)
+    /// <exception cref="OperationCanceledException">Cancelled while the old exe was still in its place.</exception>
+    public static void Replace(string newExe, string exePath, CancellationToken ct = default)
     {
-        var aside = exePath + ".old-" + DateTime.UtcNow.Ticks.ToString("x");
-        MoveWhenFree(exePath, aside);
+        var ready = exePath + ".new-" + Guid.NewGuid().ToString("N")[..8];
         try
         {
-            MoveWhenFree(newExe, exePath);
+            MoveWhenFree(newExe, ready, 10, ct);
+            Swap(ready, exePath, ct);
+        }
+        finally
+        {
+            TryDelete(ready);
+        }
+    }
+
+    private static void Swap(string newExe, string exePath, CancellationToken ct)
+    {
+        var aside = exePath + ".old-" + DateTime.UtcNow.Ticks.ToString("x");
+        MoveWhenFree(exePath, aside, 10, ct);
+        try
+        {
+            MoveWhenFree(newExe, exePath, 1);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             // Put the working exe back: never leave the PC without one. If even that fails, say exactly where it is.
             try
             {
-                MoveWhenFree(aside, exePath);
+                MoveWhenFree(aside, exePath, 10);
             }
             catch (Exception back) when (back is IOException or UnauthorizedAccessException)
             {
@@ -287,20 +325,21 @@ internal static partial class Updater
     }
 
     /// <summary>
-    /// Moves a file, trying again for up to ten seconds while something else has it open: a virus scanner reads an exe
+    /// Moves a file, trying again for some seconds while something else has it open: a virus scanner reads an exe
     /// that was just written or just started, and a move fails for as long as it does.
     /// </summary>
-    private static void MoveWhenFree(string from, string to)
+    private static void MoveWhenFree(string from, string to, int seconds, CancellationToken ct = default)
     {
         var sw = System.Diagnostics.Stopwatch.StartNew();
         while (true)
         {
+            ct.ThrowIfCancellationRequested();
             try
             {
                 File.Move(from, to);
                 return;
             }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException && sw.Elapsed < TimeSpan.FromSeconds(10) && File.Exists(from) && !File.Exists(to))
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException && sw.Elapsed < TimeSpan.FromSeconds(seconds) && File.Exists(from) && !File.Exists(to))
             {
                 Thread.Sleep(200);
             }
@@ -319,7 +358,9 @@ internal static partial class Updater
             {
                 foreach (var file in Directory.EnumerateFiles(dir, Path.GetFileName(exe) + pattern))
                 {
-                    if (!file.Equals(exe, StringComparison.OrdinalIgnoreCase)) TryDelete(file);
+                    if (file.Equals(exe, StringComparison.OrdinalIgnoreCase)) continue;
+                    if (pattern == ".new-*" && IsRecent(file)) continue; // an update, here or in another agentprobe, is about to put it in place
+                    TryDelete(file);
                 }
             }
         }
@@ -328,6 +369,9 @@ internal static partial class Updater
             // a folder that cannot be listed has nothing of ours to clean
         }
     }
+
+    private static bool IsRecent(string file) =>
+        new[] { File.GetCreationTimeUtc(file), File.GetLastWriteTimeUtc(file) }.Any(t => (DateTime.UtcNow - t).Duration() < TimeSpan.FromMinutes(30));
 
     /// <summary>
     /// For a process that itself still runs from a file an update moved aside and is about to end: has that file
@@ -346,15 +390,24 @@ internal static partial class Updater
         }
     }
 
-    private static void TryDelete(string file)
+    /// <summary>For a download that is not used: it was started a moment ago to see that it runs, and can be in use for a little longer.</summary>
+    private static async Task DeleteWhenFreeAsync(string file)
+    {
+        for (var i = 0; i < 20 && !TryDelete(file); i++) await Task.Delay(250, CancellationToken.None);
+    }
+
+    private static bool TryDelete(string file)
     {
         try
         {
+            // An exe that was copied here as read-only keeps that when it is moved aside, and is not deleted with it.
+            if (File.Exists(file) && File.GetAttributes(file) is var has && has.HasFlag(FileAttributes.ReadOnly)) File.SetAttributes(file, has & ~FileAttributes.ReadOnly);
             File.Delete(file);
+            return true;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            // still running from it, or a download in progress: a later start removes it
+            return false; // still running from it, or a download in progress: a later start removes it
         }
     }
 

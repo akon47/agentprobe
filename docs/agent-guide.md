@@ -165,7 +165,7 @@ none named; `4` held back because something is running, or `update` would put an
 refused, by the person at the target (ask the user); `6` refused: the PC is shared read-only; `7` `http` got no answer; `75` connection
 lost (the command may still be running: see `history`; `exec --reattach 5m` waits for it instead); `124` timeout; `130` cancelled. Crash codes are decoded,
 e.g. `0xC0000005 access violation`, `0xC0000135 DLL not found`, `0xE0434352 .NET exception`; `0x80008081` to
-`0x800080A7` come from the .NET host (`deps <exe>` says why).
+`0x800080A7` come from the .NET host (`deps <exe>` says why). Several PCs (`-t a,b`): the highest of their codes, so `0` means all of them.
 
 Full option lists: `agentprobe help <command>`.
 
@@ -332,8 +332,8 @@ agentprobe wait --idle MyApp --below 25                              # "finished
   person's environment, with `--env` on top, and what it writes is not captured. To see what differs between two copies: `modules <pid> --diff <other pid>` lists the
   DLLs only one of them has. `triage <app>` names the DLLs in the app's process that come from outside its own
   folder, Windows and .NET (its `foreign` line): a lead, not a verdict, as a plug-in of the app looks the same.
-- A .NET app that shows no window, writes no log and leaves nothing in `crashes` or `events` failed in its host,
-  before any of its own code ran: `deps <exe>` checks what the host needs (the app's DLL, `.runtimeconfig.json`,
+- A .NET app that shows no window and writes no log may have failed in its host, before any of its own code ran
+  (`crashes` then often says "its .NET host could not start it", but some of these failures leave no event): `deps <exe>` checks what the host needs (the app's DLL, `.runtimeconfig.json`,
   `.deps.json` and the files it lists, the runtime), and `deps <exe> --run` starts it once with the host's
   tracing on and says which mode the host took, what it wrote and the exit code. No administrator rights needed.
 - Swapping the installed app for a build under test: `start --replace MyApp.exe --exe <new build>` closes the
@@ -466,7 +466,8 @@ agentprobe crashdumps --no-autoreboot       # (elevated target) a bugcheck stays
   some boards report the same value every time.
 - `events --around TIME[,TIME...]` takes the times `boots` prints (11-24 06:35:22) and answers which (log, provider,
   id) came up in how many of the windows, the last events of each, and which windows had no event at all. It takes
-  `--grep`, `--long` and `--data` too.
+  `--grep`, `--long` and `--data` too. `--grep` looks in the events' own fields only with `--data`. A time without a
+  date is the last time it was that late.
   `--provider` accepts a classic source name (BugCheck) and says when a name is not registered on the PC.
 - `drivers` lists drivers that run as a service of their own; one loaded only as a dependency of another is not
   listed. MODIFIED is the file's date, INF DATE the driver date Device Manager shows. `devices` without options
@@ -646,7 +647,8 @@ waiting on it would make that question wait too, so it is given up on after half
 `handles --gdi` reads the GDI handle table Windows shares with the process; the table keeps only the low 16 bits of a
 process id and the answer names any process that shares them. `sys` and `triage` ask each DNS server the same way: one query, sent again after a second, and an answer within 3s;
 one later than a second is marked slow. Host names in `net` come from this PC's DNS cache: a
-name looked up recently that resolved to that address, not a reverse lookup. In `mem --pool` the driver files of a tag
+name looked up recently that resolved to that address, not a reverse lookup. A web server on HTTP.sys (IIS, .NET's
+HttpListener) listens as `System(4)`, so `net --name <app>` does not show its port; `net --port N` says so. In `mem --pool` the driver files of a tag
 are the running drivers whose file contains those four bytes: the likely owner, not proof. `freeze` suspends every
 thread; Windows does not mark such a window NOT RESPONDING (`windows` says SUSPENDED). `kill --pid` ends that one process; add
 `--tree` to include what it started (not what a program that has ended since had started: parent ids do not lead there). `boots` and `crashes --system` read the System log, which keeps a limited amount: they say how far back it reaches.
@@ -713,7 +715,8 @@ version than this PC (`agentprobe -t <name> update`: sends this PC's exe; the ta
 session, approval and workspace carry over; settings this session changed are put back and captures stop, as with
 `elevate`). When the target has the newer version, or is shared read-only, the line says what to do instead. Tell the user instead of updating on your own: an update restarts
 agentprobe's background process, and a command you are waiting for ends with exit 75 (fetch it with `result <#>`).
-Both commands hold back with exit 4 and an explanation while commands are running; `--force` is the user's call.
+Both commands hold back with exit 4 and an explanation while commands are running, also for one that was started during the
+download; `--force` is the user's call. With several PCs a failed update counts before one that was held back.
 `update --check` (with or without `-t`) only reports. If your shell is a pseudo-terminal on a Korean Windows and
 agentprobe's own messages come out in Korean, set `AGENTPROBE_LANG=en`.
 

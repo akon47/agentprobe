@@ -312,6 +312,7 @@ internal sealed class Dashboard(Daemon daemon)
                 ["version"] = r.Version,
                 ["canUpdate"] = Daemon.CanUpdate(r) ? "1" : "0",
                 ["admin"] = r.Admin ? "1" : "0",
+                ["readOnly"] = r.ReadOnly ? "1" : "0",
                 ["key"] = c?.Fingerprint ?? "",
                 ["state"] = !online ? "offline" : c!.Busy > 0 ? "busy" : "idle",
                 // As `agentprobe list` has it: how long the command that runs has run, how long nothing has run, or
@@ -381,6 +382,11 @@ internal sealed class Dashboard(Daemon daemon)
         if (tool == null || error != null) return (false, error ?? "unknown command");
         if (!background && Cli.UnknownOption(tool, args) is { } unknown) return (false, Cli.UnknownOptionText(tool, unknown));
         if (tool.Name == "push") return (false, "push sends a file from this PC: use the terminal for it (agentprobe push <local> [remote]).");
+        if (ClientSide.NeedsTerminal(tool, args))
+        {
+            var name = daemon.Records.FirstOrDefault(r => r.Key == id)?.Name ?? "<name>";
+            return (false, $"Part of this command is done by the command line on this PC. Nothing was run; use the terminal for it: agentprobe -t {name} {commandLine.Trim()}");
+        }
 
         // Files a command sends back (screenshot, dump, pull) land in the user's Downloads folder.
         var downloads = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads", AppInfo.Name);

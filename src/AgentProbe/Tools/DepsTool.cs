@@ -25,7 +25,7 @@ internal static partial class DepsTool
               next to an x86 app (0xC000007B), an API this Windows build lacks (0xC0000139), no matching .NET runtime.
               A .NET app is also looked at the way its host (apphost/hostfxr) sees it: the app's DLL, its
               .runtimeconfig.json and .deps.json, the files the .deps.json lists, the runtime it asks for. An app
-              that fails there shows no window, writes no log and leaves nothing in the event log.
+              that fails there shows no window and writes no log; most such failures, not all, are in `crashes`.
               The runtime is looked for where the host looks: the folder DOTNET_ROOT (DOTNET_ROOT_X64, ...) names,
               else the registered install location, else Program Files\dotnet, and as far forward as rollForward
               (or DOTNET_ROLL_FORWARD) lets it go. NO RUNTIME names the folder and goes by the environment of a

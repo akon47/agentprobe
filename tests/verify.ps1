@@ -500,7 +500,7 @@ Set-Content "$Dir\crash-tid.txt" ([ApCrash]::Tid)
                 Check 'crashes: the .NET line names the program, the exception and the method, whatever the language of the event' ($logged -match "(?m)\.NET  $crashName\.exe: System\.InvalidOperationException.* at P\.Main\(\)") $logged
                 if ($logged -notmatch "CRASH $crashName\.exe") { Check 'the crashing program left its crash in the Application log' $false $logged }
                 elseif ($real.Count -eq 0) {
-                    Check 'crashes --why: a dump older than the newest crash of that program is said not to be of it, before it is read' ($r.Code -eq 0 -and $r.Out -match "(?m)^! this dump is not of the newest crash, \d\d-\d\d \d\d:\d\d:\d\d CRASH $crashName\.exe .*, which left no dump\. The dump was written .* by pid 4711, \d+h\d\dm earlier" -and $r.Out -match 'Windows kept no dump of that crash: `crashdumps on' -and $r.Out -match '0xC0000094 integer divide by zero') $r.Out
+                    Check 'crashes --why: a dump older than the newest crash of that program is said not to be of it, before it is read' ($r.Code -eq 0 -and $r.Out -match "(?m)^! this dump is not of the newest crash, \d\d-\d\d \d\d:\d\d:\d\d CRASH $crashName\.exe .*, which left no dump\. The dump was written .* by pid 4711, \d+h\d\dm earlier" -and $r.Out -match 'Windows kept no dump of that crash: `crashdumps on' -and $r.Out -match '0xC0000094 integer divide by zero' -and $r.Out -notmatch 'came after it') $r.Out   # one crash: .NET's event and Windows' are not two
                 } else {
                     Check 'crashes --why: the dump Windows wrote of the newest crash is said to be of it' ($r.Code -eq 0 -and $r.Out -match "(?m)^this dump is of \d\d-\d\d \d\d:\d\d:\d\d CRASH $crashName\.exe .*the newest crash or hang") $r.Out
                 }
@@ -2944,9 +2944,10 @@ Write-Output 'script-done'
 
                 # A crash that Windows logs is added to a command's answer without being asked for, and only once.
                 $crashAt = Get-Date
-                $crashOut = (AP -t verify exec 'powershell -NoProfile -Command "[Environment]::FailFast(''agentprobe-verify'')"; exit 0').Out
-                $logged = $null; 1..20 | ForEach-Object { if (-not $logged) { Start-Sleep 1; $logged = Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Id = 1000; StartTime = $crashAt } -ErrorAction SilentlyContinue | Where-Object { $_.Message -match 'powershell\.exe' } | Select-Object -First 1 } }
-                if (-not $logged) { Write-Host '  skipped: Windows did not log the crash of the test process here, so there is nothing to report.' -ForegroundColor Yellow }
+                # On a PC whose Windows Error Reporting is off, this crash leaves an error box on the screen: not where someone works.
+                $crashOut = if ($SkipInput) { '' } else { (AP -t verify exec 'powershell -NoProfile -Command "[Environment]::FailFast(''agentprobe-verify'')"; exit 0').Out }
+                $logged = $null; 1..20 | ForEach-Object { if (-not $logged -and -not $SkipInput) { Start-Sleep 1; $logged = Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Id = 1000; StartTime = $crashAt } -ErrorAction SilentlyContinue | Where-Object { $_.Message -match 'powershell\.exe' } | Select-Object -First 1 } }
+                if (-not $logged) { Write-Host '  skipped: no crash of the test process here (-SkipInput), or Windows did not log it, so there is nothing to report.' -ForegroundColor Yellow }
                 else {
                     $next = (AP -t verify exec 'Write-Output after-crash').Out; $again = (AP -t verify exec 'Write-Output once-more').Out
                     $said = [regex]::Matches("$crashOut`n$next`n$again", 'Windows logged this on the target since the last command: \S+ \S+ CRASH powershell\.exe').Count
