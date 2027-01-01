@@ -1,7 +1,8 @@
 # agentprobe
 
 One Windows exe that lets an AI agent (or a person) on a developer PC debug and test another Windows PC on the same
-network. `README.md` describes the product; `docs/agent-guide.md` (embedded in the exe) is how agents use it.
+network. `README.md` introduces the product and `docs/reference.md` has the details (both also in Korean);
+`docs/agent-guide.md` (embedded in the exe) is how agents use it.
 
 **Public repository.** No personal data, machine names, internal addresses, credentials or references to private
 projects in code, comments, docs, tests, examples or commit messages. Use neutral examples (`DEV-PC`, `LAB-PC01`,
@@ -67,7 +68,8 @@ tests\verify.ps1 -Session                                # the test suite, about
 
 Add a `new Tool("name", "Group", "summary", """usage""", Handler)` to its group's `Tools` list (a new file is listed
 in `ToolRegistry`). The CLI forwards any registered name, so nothing else changes. Use `ArgParser`, `Table` and
-`Format`; mark read-only chatty tools `{ Quiet = true }`; document it in `docs/agent-guide.md` and both READMEs.
+`Format`; mark read-only chatty tools `{ Quiet = true }`; document it in `docs/agent-guide.md` and in
+`docs/reference.md` and `docs/reference.ko.md`. The READMEs stay short: pictures, tables and links to the reference.
 
 The guide is one file in two parts. What comes before the first `<!-- topic: name | summary -->` line is the core
 that `agentprobe guide` prints and every agent keeps in its context: keep it short. Detail goes under a topic,

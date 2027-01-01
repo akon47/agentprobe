@@ -16,7 +16,8 @@ internal static class FolderHashes
     {
         var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         Span<byte> mark = stackalloc byte[3];
-        foreach (var file in Directory.EnumerateFiles(folder, "*", SearchOption.AllDirectories))
+        var closed = new List<string>();
+        foreach (var file in Files(folder, closed))
         {
             ct.ThrowIfCancellationRequested();
             try
@@ -38,7 +39,38 @@ internal static class FolderHashes
             }
         }
 
+        unread?.AddRange(closed.Select(d => Path.GetRelativePath(folder, d) + "\\"));
         return result;
+    }
+
+    /// <summary>"12 files", or what can be said when a folder in it cannot be read.</summary>
+    public static string CountFiles(string folder)
+    {
+        var closed = new List<string>();
+        var count = Files(folder, closed).Count();
+        return $"{(closed.Count > 0 ? "at least " : "")}{count} file{(count == 1 ? "" : "s")}" + (closed.Count > 0 ? $"; {closed.Count} folder{(closed.Count == 1 ? "" : "s")} in it could NOT be read: {string.Join(", ", closed.Take(3).Select(d => Path.GetRelativePath(folder, d) + "\\"))}{(closed.Count > 3 ? ", …" : "")}" : "");
+    }
+
+    /// <summary>Every file in the folder and the ones below it. A folder below it without access is noted and passed over.</summary>
+    private static IEnumerable<string> Files(string folder, List<string> closed)
+    {
+        var left = new Stack<string>([folder]);
+        while (left.TryPop(out var at))
+        {
+            string[] files, folders;
+            try
+            {
+                (files, folders) = (Directory.GetFiles(at), Directory.GetDirectories(at));
+            }
+            catch (UnauthorizedAccessException) when (at != folder)
+            {
+                closed.Add(at);
+                continue;
+            }
+
+            foreach (var f in files) yield return f;
+            foreach (var d in folders) left.Push(d);
+        }
     }
 
     /// <summary>Reads what `stat FOLDER --hashes` printed; null when it is anything else (an older agentprobe, no such folder).</summary>

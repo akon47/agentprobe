@@ -130,6 +130,7 @@ internal sealed partial class Daemon
         ReadState(patient: true);
         Updater.CleanupOld();
         TakeOverFromUpdate();
+        _ = Task.Run(Target.WorkFolders.RemoveOldTransfers);
 
         var listener = new TcpListener(IPAddress.Any, AppInfo.Port);
         listener.Start();
@@ -236,6 +237,8 @@ internal sealed partial class Daemon
                 var isLocal = channel.PeerPublicKey.AsSpan().SequenceEqual(_identity.PublicKey);
                 if (isLocal && !IPAddress.IsLoopback(remote)) throw new AuthenticationFailedException("this PC's own key, from another address");
                 if (!isLocal && hello.GetValueOrDefault("machine") == Target.LocalSession.Name) throw new InvalidDataException("a PC that calls itself the session on this PC");
+                // How this PC calls itself, before anything else and only now that both keys are proved: the banner there shows it.
+                await channel.SendAsync(new Msg { Type = "hello", Info = new() { ["name"] = Environment.MachineName, ["user"] = Environment.UserName, ["ver"] = AppInfo.Version } });
                 var conn = new TargetConnection(channel, remote, hello) { IsLocal = isLocal };
                 var record = Register(conn);
                 Log($"target connected: {record.Name} ({conn.Machine}, {remote}) key {conn.Fingerprint}");
@@ -1227,6 +1230,15 @@ internal sealed partial class Daemon
                 {
                     t.KeyNoteSaid = true;
                     await Err(L(t.KeyNote!.Value.en, t.KeyNote.Value.ko));
+                }
+
+                foreach (var t in targets.Where(t => !t.VersionNoteSaid))
+                {
+                    t.VersionNoteSaid = true;
+                    var theirs = t.Info.GetValueOrDefault("ver", "?");
+                    if (theirs == AppInfo.Version) continue;
+                    await Err(L($"[{t.DisplayName} runs agentprobe {theirs}, this PC {AppInfo.Version}: its commands work as in that version, and what this PC's help says may not be there. Same version: agentprobe -t {t.DisplayName} update]",
+                        $"[{t.DisplayName}의 agentprobe는 {theirs}, 이 PC는 {AppInfo.Version} 버전입니다. 명령은 그쪽 버전대로 동작하며, 이 PC의 도움말에 있는 것이 거기에는 없을 수 있습니다. 버전 맞추기: agentprobe -t {t.DisplayName} update]"));
                 }
 
                 if (targets.Count == 1)
