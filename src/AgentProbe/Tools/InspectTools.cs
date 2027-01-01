@@ -972,7 +972,7 @@ internal static partial class InspectTools
     // with Environment.Exit (the share window closed, `end`, an update). So whatever is paused here is written down
     // first, and ResumeAllPaused lets all of it go on.
     private static readonly object PausedGate = new();
-    private static readonly Dictionary<nint, nint> PausedProcesses = []; // handles with PROCESS_SUSPEND_RESUME, and how each was paused (see StateChange)
+    private static readonly Dictionary<nint, List<nint>> PausedProcesses = []; // handles with PROCESS_SUSPEND_RESUME, and how each was paused (see PauseThreads)
     private static readonly Dictionary<nint, nint> PausedThreads = [];   // the same for handles with THREAD_SUSPEND_RESUME
     private static readonly Dictionary<int, long> Stopped = [];         // processes stopped here as a whole: long.MaxValue while it lasts, then when it ended
     private static Dictionary<int, uint>? _dumpBefore;          // a dump is being written: its threads' suspend counts before dbghelp stopped them
@@ -991,7 +991,7 @@ internal static partial class InspectTools
         {
             _ending |= ending;
             foreach (var (thread, change) in PausedThreads) LetThreadGo(thread, change);
-            foreach (var (process, change) in PausedProcesses) LetProcessGo(process, change);
+            foreach (var (process, changes) in PausedProcesses) LetProcessGo(process, changes);
             PausedThreads.Clear();
             PausedProcesses.Clear();
             foreach (var pid in Stopped.Where(s => s.Value == long.MaxValue && (ending || _dumpBefore == null || s.Key != _dumpPid)).Select(s => s.Key).ToList()) Stopped[pid] = Environment.TickCount64;
@@ -1019,7 +1019,7 @@ internal static partial class InspectTools
     /// <summary>A handle for <see cref="PauseProcess"/>, or 0.</summary>
     internal static nint OpenToPause(int pid)
     {
-        var h = Win32.OpenProcess(PROCESS_SUSPEND_RESUME | 0x0200, false, pid); // and PROCESS_SET_INFORMATION, which the way of Windows 11 wants
+        var h = Win32.OpenProcess(PROCESS_SUSPEND_RESUME | 0x0400, false, pid); // and PROCESS_QUERY_INFORMATION, to go through its threads
         return h != 0 ? h : Win32.OpenProcess(PROCESS_SUSPEND_RESUME, false, pid);
     }
 
@@ -1029,9 +1029,9 @@ internal static partial class InspectTools
         lock (PausedGate)
         {
             if (_ending) return false;
-            var change = StateChange(thread: false, process);
-            if (change == 0 && NtSuspendProcess(process) < 0) return false;
-            PausedProcesses[process] = change;
+            var changes = PauseThreads(process);
+            if (changes.Count == 0 && NtSuspendProcess(process) < 0) return false;
+            PausedProcesses[process] = changes;
             Stopped[pid] = long.MaxValue;
             HookExit();
             return true;
@@ -1045,17 +1045,65 @@ internal static partial class InspectTools
     }
 
     /// <summary>
-    /// Stops a process or a thread in the way Windows 11 has for it: what was stopped goes on by itself when the handle
-    /// returned here is closed, and Windows closes it also when agentprobe is killed in the middle. 0 on an older
-    /// Windows, or when it is refused: then the old way is left, where a program stays stopped if that happens.
+    /// Stops every thread of a process, each by <see cref="StateChange"/>, until a pass finds no new one. Windows 11 can
+    /// stop a process as a whole in that way too, but then it no longer calls its window hung that is, and everything
+    /// that looks meanwhile is told that it answers. Empty when it cannot be done for all of them: then none is stopped.
     /// </summary>
-    private static nint StateChange(bool thread, nint target)
+    private static List<nint> PauseThreads(nint process)
+    {
+        List<nint> changes = [];
+        var stopped = new HashSet<uint>();
+        for (var found = true; found;)
+        {
+            found = false;
+            nint thread = 0;
+            while (true)
+            {
+                var status = NtGetNextThread(process, thread, 0x0002 | 0x0020 | 0x0800, 0, 0, out var next); // SUSPEND_RESUME | SET_INFORMATION | QUERY_LIMITED_INFORMATION
+                if (thread != 0) Win32.CloseHandle(thread);
+                if (status == unchecked((int)0x8000001A)) break; // no more of them
+                var change = (nint)0;
+                if (status >= 0)
+                {
+                    thread = next;
+                    if (!stopped.Add(GetThreadId(next))) continue;
+                    change = StateChange(next);
+                    if (change == 0 && HasEnded(next)) continue;
+                }
+
+                if (change == 0)
+                {
+                    if (status >= 0) Win32.CloseHandle(next);
+                    foreach (var made in changes) Win32.CloseHandle(made);
+                    return [];
+                }
+
+                changes.Add(change);
+                found = true;
+            }
+        }
+
+        return changes;
+    }
+
+    private static unsafe bool HasEnded(nint thread)
+    {
+        var ended = 0u;
+        return NtQueryInformationThread(thread, 20, &ended, 4, out _) >= 0 && ended != 0; // ThreadIsTerminated
+    }
+
+    /// <summary>
+    /// Stops a thread in the way Windows 11 has for it: it goes on by itself when the handle returned here is closed,
+    /// and Windows closes it also when agentprobe is killed in the middle. 0 on an older Windows, or when it is
+    /// refused: then the old way is left, where a thread stays stopped if that happens.
+    /// </summary>
+    private static nint StateChange(nint thread)
     {
         nint change = 0;
         try
         {
-            if ((thread ? NtCreateThreadStateChange(out change, 1, 0, target, 0) : NtCreateProcessStateChange(out change, 1, 0, target, 0)) < 0) return 0;
-            if ((thread ? NtChangeThreadState(change, target, 0, 0, 0, 0) : NtChangeProcessState(change, target, 0, 0, 0, 0)) >= 0) return change; // 0: suspend
+            if (NtCreateThreadStateChange(out change, 1, 0, thread, 0) < 0) return 0;
+            if (NtChangeThreadState(change, thread, 0, 0, 0, 0) >= 0) return change; // 0: suspend
         }
         catch (EntryPointNotFoundException)
         {
@@ -1072,10 +1120,10 @@ internal static partial class InspectTools
         else Win32.CloseHandle(change);
     }
 
-    private static void LetProcessGo(nint process, nint change)
+    private static void LetProcessGo(nint process, List<nint> changes)
     {
-        if (change == 0) NtResumeProcess(process);
-        else Win32.CloseHandle(change);
+        if (changes.Count == 0) NtResumeProcess(process);
+        foreach (var change in changes) Win32.CloseHandle(change);
     }
 
     /// <summary>Lets a process that <see cref="PauseProcess"/> paused go on, unless <see cref="ResumeAllPaused"/> already has.</summary>
@@ -1083,8 +1131,8 @@ internal static partial class InspectTools
     {
         lock (PausedGate)
         {
-            if (!PausedProcesses.Remove(process, out var change)) return;
-            LetProcessGo(process, change);
+            if (!PausedProcesses.Remove(process, out var changes)) return;
+            LetProcessGo(process, changes);
             Stopped[pid] = Environment.TickCount64;
         }
     }
@@ -1094,7 +1142,7 @@ internal static partial class InspectTools
         lock (PausedGate)
         {
             if (_ending) return false;
-            var change = StateChange(thread: true, thread);
+            var change = StateChange(thread);
             if (change == 0 && (wow ? Wow64SuspendThread(thread) : SuspendThread(thread)) == uint.MaxValue) return false;
             PausedThreads[thread] = change;
             HookExit();
@@ -1174,12 +1222,6 @@ internal static partial class InspectTools
     private static unsafe partial int NtQueryInformationThread(nint thread, int infoClass, void* buffer, uint length, out uint returnLength);
 
     private const uint PROCESS_SUSPEND_RESUME = 0x0800;
-
-    [LibraryImport("ntdll.dll")]
-    private static partial int NtCreateProcessStateChange(out nint change, uint access, nint attributes, nint process, ulong reserved);
-
-    [LibraryImport("ntdll.dll")]
-    private static partial int NtChangeProcessState(nint change, nint process, int action, nint information, nuint length, ulong reserved);
 
     [LibraryImport("ntdll.dll")]
     private static partial int NtCreateThreadStateChange(out nint change, uint access, nint attributes, nint thread, ulong reserved);

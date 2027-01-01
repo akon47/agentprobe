@@ -87,7 +87,7 @@ internal static partial class InspectTools
             foreach (var h in listed)
             {
                 var tid = (int)GetThreadId(h);
-                if (_clocks.ContainsKey(tid) || (onlyTid != 0 && tid != onlyTid) || (Terminated(h) && !_ended.Add(tid)) || !QueryThreadCycleTime(h, out var cycles))
+                if (_clocks.ContainsKey(tid) || (onlyTid != 0 && tid != onlyTid) || (HasEnded(h) && !_ended.Add(tid)) || !QueryThreadCycleTime(h, out var cycles))
                 {
                     Win32.CloseHandle(h);
                     continue;
@@ -105,7 +105,7 @@ internal static partial class InspectTools
             var all = _clocks.Values.ToList();
             foreach (var c in all)
             {
-                var ended = Terminated(c.Handle);
+                var ended = HasEnded(c.Handle);
                 if (QueryThreadCycleTime(c.Handle, out var cycles))
                 {
                     if (onlyTid != 0) _used += cycles - Math.Max(c.Now, c.Last);
@@ -119,12 +119,6 @@ internal static partial class InspectTools
             }
 
             return all;
-        }
-
-        private static bool Terminated(nint thread)
-        {
-            var ended = 0u;
-            return NtQueryInformationThread(thread, 20, &ended, 4, out _) >= 0 && ended != 0; // ThreadIsTerminated
         }
 
         public void Dispose()

@@ -163,6 +163,15 @@ public static class ApProc {
   static uint[] Suspended(int pid) {
     return Process.GetProcessById(pid).Threads.Cast<ProcessThread>().Select(t => { uint v; var h = OpenThread(0x800, false, (uint)t.Id); return NtQueryInformationThread(h, 35, out v, 4, IntPtr.Zero) < 0 ? 0 : v; }).ToArray();
   }
+  [DllImport("user32", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowW(string type, string title);
+  [DllImport("user32")] static extern bool IsHungAppWindow(IntPtr window);
+  // What Windows says of the window that hangs, all the time while agentprobe looks at its program.
+  static void HungMeanwhile(string exe, string args) {
+    var w = FindWindowW(null, "ApProc Window"); bool before = IsHungAppWindow(w); int answers = 0;
+    var p = Process.Start(new ProcessStartInfo(exe, args) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true }); var text = p.StandardOutput.ReadToEndAsync();
+    while (!p.HasExited) { if (!IsHungAppWindow(w)) answers++; Thread.Sleep(2); }
+    Console.WriteLine("hung before: " + before + ", looks that said it answers: " + answers + ", " + (text.Result.Contains("paused") ? "paused" : "not paused") + "\n" + text.Result);
+  }
   // Ends the agentprobe it starts at the moment this process has the other one stopped, and says whether that goes on.
   static int KillWhileStopped(int pid, string exe, string args) {
     var threads = Process.GetProcessById(pid).Threads.Cast<ProcessThread>().Select(t => OpenThread(0x800, false, (uint)t.Id)).ToArray();
@@ -175,8 +184,8 @@ public static class ApProc {
   }
   static int Main(string[] a) {
     SetErrorMode(0x8003); // whatever goes wrong in here ends it without a window
-    if (a[0] == "hold") Hold(a[1], a[2]); else if (a[0] == "churn") Churn(int.Parse(a[1])); else if (a[0] == "pipes") Pipes(a[1]); else if (a[0] == "window") ApWindow.Run(a[1], int.Parse(a[2])); else if (a[0] == "little") while (true) { For(8, () => RtlComputeCrc32(0, one, 1000)); Thread.Sleep(250); } else if (a[0] == "exit") return int.Parse(a[1]);
-    else if (a[0] == "kill") return KillWhileStopped(int.Parse(a[1]), a[2], a[3]); return 0;
+    if (a[0] == "hold") Hold(a[1], a[2]); else if (a[0] == "churn") Churn(int.Parse(a[1])); else if (a[0] == "pipes") Pipes(a[1]); else if (a[0] == "window") ApWindow.Run(a[1], int.Parse(a[2])); else if (a[0] == "little") while (true) { For(20, () => RtlComputeCrc32(0, one, 1000)); Thread.Sleep(900); } else if (a[0] == "exit") return int.Parse(a[1]);
+    else if (a[0] == "kill") return KillWhileStopped(int.Parse(a[1]), a[2], a[3]); else if (a[0] == "hung") HungMeanwhile(a[1], a[2]); return 0;
   }
 }
 '@
@@ -307,7 +316,7 @@ static class Shop {
     $little = Start-Process $proc -ArgumentList 'little' -WindowStyle Hidden -PassThru; $pHelpers += $little
     Wait-Until { (Get-Process -Id $little.Id).TotalProcessorTime.TotalMilliseconds -gt 0 }
     $r = AP -t local expect --idle $little.Id --below 5 --timeout 9s
-    Check 'expect --idle: a program that uses three percent is below five, though Windows counts its time in steps of 16 ms' ($r.Code -eq 0) "$($r.Code) $($r.Out)"
+    Check 'expect --idle: a program that uses two percent is below five, though Windows counts its time in steps of 16 ms' ($r.Code -eq 0) "$($r.Code) $($r.Out)"
     $r = AP -t local expect --start ApPro --timeout 1s
     Check 'expect --start: a name is the name of the program, not a part of it, and the one that is like it is named' ($r.Code -eq 1 -and $r.Out -match 'ApProc\.exe') "$($r.Code) $($r.Out)"
     $refused = @(@('expect', '--window', 'Program Manager', '--control', '#no-such', '--timeout', '1s'), @('stat', $slow, '--min', '9'), @('net', '--listen', '--all'), @('crashes', '--why', '--since', '1h'), @('crashes', '--system', '--max', '3'), @('stacks', "$id", '--sample', '1s', '--frames', '5'))
@@ -326,8 +335,9 @@ static class Shop {
     Check 'hangs: with nothing caught it says what it cannot catch' ($r.Code -eq 0 -and (AP -t local hangs).Out -match ': 0 caught\. \(A window thread that waits in \.NET') $r.Out
     [void](New-Item "$p0\go.txt")
     Wait-Until { (AP -t local hangs show 1).Out -match '1\.5s later' } 50
-    $r = AP -t local hangs show 1; [void](New-Item "$p0\go.txt.stop")
+    $r = AP -t local hangs show 1; $looks = (& $proc hung $Exe "-t local stacks $($window.Id)") -join "`n"; [void](New-Item "$p0\go.txt.stop")
     Check 'hangs show: a window thread that runs in one function is busy in there, not stuck' ($r.Out -match 'ApWindow\.Compute' -and $r.Out -match '1\.5s later \(the same function, and it runs: busy' -and $r.Out -notmatch 'stuck there') $r.Out
+    Check 'stacks: a window that hangs is still hung for everybody who looks while its program is paused' ($looks -match '^hung before: True, looks that said it answers: 0, paused') $looks
     [void](AP stop)
 }
 finally {
