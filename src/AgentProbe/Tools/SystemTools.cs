@@ -1068,7 +1068,7 @@ internal static partial class SystemTools
         else if (dir != null)
         {
             var files = 0;
-            foreach (var f in Directory.EnumerateFiles(dir, "*", new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true }))
+            foreach (var f in Directory.EnumerateFiles(dir, "*", new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true, AttributesToSkip = 0 })) // hidden ones too
             {
                 if (++files > MostFiles)
                 {

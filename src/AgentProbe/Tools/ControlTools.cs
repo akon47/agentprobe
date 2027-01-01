@@ -110,6 +110,7 @@ internal static partial class ControlTools
         if (a.Positionals.Count == 0) return Task.FromResult(ctx.Fail("hold: which file?"));
         var path = ctx.Runtime.ResolvePath(a.Positionals[0]);
         if (Directory.Exists(path)) return Task.FromResult(ctx.Fail($"hold: {path} is a folder; name a file in it."));
+        if (!File.Exists(path) && PathLook.At(path, out var cannot) == null && cannot != null) return Task.FromResult(ctx.Fail($"hold: {PathLook.NotThere(path)}"));
         if (!File.Exists(path)) return Task.FromResult(ctx.Fail($"hold: {path} does not exist on the target (it is not created: an app that makes the file itself would find it there)."));
         var windows = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
         if (path.StartsWith(windows + "\\", StringComparison.OrdinalIgnoreCase)) return Task.FromResult(ctx.Fail($"hold: {path} belongs to Windows; locking it can stop more than the app under test. Nothing was changed."));

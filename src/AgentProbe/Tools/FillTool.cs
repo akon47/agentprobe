@@ -137,13 +137,26 @@ internal static class FillTools
 
         var runtime = ctx.Runtime;
         Action undo = () => End(runtime);
-        lock (Gate) _now = (fill, undo, time is { } t ? new Timer(_ => End(runtime), null, t, Timeout.InfiniteTimeSpan) : null);
+        lock (Gate) _now = (fill, undo, time is { } t ? new Timer(_ => EndInTime(runtime), null, t, Timeout.InfiniteTimeSpan) : null);
         runtime.AddUndo($"space taken on {root}", undo);
         runtime.Audit.Write($"took {Format.Bytes(fill.Taken)} of the free space on {root}{(time is { } x ? $" for {Format.Duration(x)}" : "")}");
         var now = new DriveInfo(root).AvailableFreeSpace;
         ctx.Out.WriteLine($"{root} has {Format.Bytes(now)} free now (it had {Format.Bytes(before)}): {Format.Bytes(fill.Taken)} taken by {fill.Path}. " +
                           (time is { } y ? $"Given back at {Format.Time(DateTime.UtcNow + y)}, or with `fill --off`." : "Given back with `fill --off` or at the end of the session."));
         return 0;
+    }
+
+    // Nobody is there to catch what a timer throws: it would take the whole of agentprobe with it.
+    private static void EndInTime(TargetRuntime runtime)
+    {
+        try
+        {
+            End(runtime);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            runtime.Audit.Write($"the space that `fill` took could not be given back in the usual way: {ex.Message}");
+        }
     }
 
     private static string? End(TargetRuntime runtime)
@@ -161,6 +174,13 @@ internal static class FillTools
         held.fill.Dispose();
         var root = Path.GetPathRoot(held.fill.Path)!;
         runtime.Audit.Write($"gave back the space on {root}");
-        return $"given back: {root} has {Format.Bytes(new DriveInfo(root).AvailableFreeSpace)} free";
+        try
+        {
+            return $"given back: {root} has {Format.Bytes(new DriveInfo(root).AvailableFreeSpace)} free";
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return $"given back: {root} is not there any more ({ex.Message.TrimEnd('.')})"; // a USB disk that was pulled out
+        }
     }
 }

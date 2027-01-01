@@ -422,6 +422,7 @@ internal static class BootHistory
             try
             {
                 var files = new DirectoryInfo(dir).EnumerateFiles(pattern, new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true }).Take(MostFiles + 1).ToList();
+                foreach (var f in files) f.Refresh(); // the folder's listing lags behind for a log its program has open
                 return new LogFolder(files.Take(MostFiles).ToList()) { Cut = files.Count > MostFiles };
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)

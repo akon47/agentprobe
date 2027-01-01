@@ -1054,7 +1054,7 @@ internal static class ExecTools
             else if (a.Get("exe") is { } exe)
             {
                 var path = ctx.Runtime.ResolvePath(exe);
-                if (!File.Exists(path)) return ctx.Fail($"start: {path} does not exist on the target.");
+                if (!File.Exists(path)) return ctx.Fail(PathLook.At(path, out var cannot) == null && cannot != null ? $"start: {PathLook.NotThere(path)}" : $"start: {path} does not exist on the target.");
                 if (await ReplaceFirstAsync() is { } notReplaced) return ctx.Fail(notReplaced);
                 job = ctx.Runtime.Jobs.StartExe(path, a.Positionals, cwd, a.Get("name"), env, unelevated: unelevated);
                 ctx.Out.WriteLine($"job {job.Id} started (pid {job.Pid}): {Path.GetFileName(path)}  cwd={job.WorkingDirectory}" +
