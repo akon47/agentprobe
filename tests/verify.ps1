@@ -693,7 +693,7 @@ Start-Sleep 7200
     Wait-Settled $pipeChild
     $sw = [Diagnostics.Stopwatch]::StartNew()
     $r = AP -t local handles $pipeChild --names --type File
-    Check 'handles --names: a pipe with a read waiting on it is skipped within a moment, and counted as not looked at' ($r.Code -eq 0 -and $sw.Elapsed.TotalSeconds -lt 8 -and $r.Out -match '(?m)^[1-9]\d* File handles not looked at: asking for the name did not answer') "$([int]$sw.Elapsed.TotalSeconds)s $($r.Out)"
+    Check 'handles --names: a pipe with a read waiting on it is skipped within a moment, and counted as not looked at' ($r.Code -eq 0 -and $sw.Elapsed.TotalSeconds -lt 8 -and $r.Out -match '(?m)^[1-9]\d* File handles not looked at: [1-9]\d* did not answer within') "$([int]$sw.Elapsed.TotalSeconds)s $($r.Out)"
     Stop-Process -Id $pipeChild, $pipeParent.Id -Force -ErrorAction SilentlyContinue
 
     # A handle count that grows: --names --interval names what grew.
@@ -729,7 +729,7 @@ Start-Sleep 7200
     Check 'vmmap --strings: finds a string the process holds in memory (UTF-16, a .NET string)' ($r.Code -eq 0 -and $r.Out -match "(?m)^\s*\d+\s+0x[0-9A-F]+\s+utf16\s+.*ApVerifyMemoryMarker-$guid") $r.Out
     Check 'vmmap --strings: says how much was searched, and that images were left out' ($r.Out -match 'searched \S+ of \S+ committed private and mapped memory \(EXE/DLL images left out: --images\)') $r.Out
     $r = AP -t local vmmap $named.Id --strings "ApVerifyNotThere-$([Guid]::NewGuid().ToString('N'))"
-    Check 'vmmap --strings: nothing found is exit 1 with 0 matches, not an error' ($r.Code -eq 1 -and $r.Out -match '; 0 distinct texts match, 0 times') "$($r.Code) $($r.Out)"
+    Check 'vmmap --strings: nothing found is exit 1 with 0 matches, not an error' ($r.Code -eq 1 -and $r.Out -match '; no text matches') "$($r.Code) $($r.Out)"
     Stop-Process -Id $named.Id -Force -ErrorAction SilentlyContinue
 
     # ------------------------------------------------------------------ GPU, kernel pool, atoms, DNS names
@@ -1449,7 +1449,7 @@ while ($true) {
     $spin.PriorityClass = 'High'   # it gets its processor whatever else runs here
     $r = AP -t local wait --idle $spin.Id --below 20 --timeout 5s
     Stop-Process -Id $spin.Id -Force
-    Check 'wait --idle --below: a busy process times out, and the message says what it used' ($r.Code -eq 124 -and $r.Out -match 'last used (\d+)(\.\d+)?% of a core' -and [double]$Matches[1] -gt 50) "$($r.Code) $($r.Out)"
+    Check 'wait --idle --below: a busy process times out, and the message says what it used' ($r.Code -eq 124 -and $r.Out -match 'used (\d+)(\.\d+)?% of a core over the last' -and [double]$Matches[1] -gt 20) "$($r.Code) $($r.Out)"
     Check 'wait --below without --idle is an error' ((AP -t local wait --below 5 --timeout 1s).Code -notin 0, 124) ''
 
     # The managed heap, against a process whose objects are known: 321 kept in a static list, 500 dropped.
@@ -2925,10 +2925,17 @@ Write-Output 'script-done'
                     Copy-Item $lnk $menuLnk
                     $unLnk = Join-Path ([Environment]::GetFolderPath('Programs')) 'Uninstall ApVerify Probe App.lnk'
                     $sc2 = $shell.CreateShortcut($unLnk); $sc2.TargetPath = "$env:WINDIR\System32\where.exe"; $sc2.Save()
+                    # And one that only the list of installed programs knows, with a comma in its path and the number of its icon.
+                    $unKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\ApVerifyProbe'; $commaExe = "$work\Probe, Inc\ApVerifyProbe.exe"
+                    New-Item -ItemType Directory (Split-Path $commaExe) -Force | Out-Null; Copy-Item "$env:WINDIR\System32\winver.exe" $commaExe
+                    New-Item $unKey -Force | Out-Null; Set-ItemProperty $unKey DisplayName 'ApVerifyProbe'; Set-ItemProperty $unKey DisplayIcon "`"$commaExe`",0"
+                    $tr = (AP -t verify triage ApVerifyProbe).Out
+                    Check 'triage finds an installed program whose path has a comma in it' ($tr -match "(?m)^\s+found\s+$([regex]::Escape($commaExe))") $tr
+                    Remove-Item $unKey -Recurse -Force
                     $tr = (AP -t verify triage ApVerifyProbe).Out
                     Check 'triage for an app that is not running: where it may be installed and how to start it' ($tr -match "(?m)^process\s+'ApVerifyProbe' is NOT running" -and $tr -match "(?m)^\s+maybe\s+$([regex]::Escape("$env:WINDIR\System32\winver.exe"))\s+\(shortcut\)" -and $tr -match "start --lnk `"$([regex]::Escape($menuLnk))`"" -and $tr -match 'If winver\.exe above is the app') $tr
                     Check 'triage does not offer an uninstaller as the app' ($tr -notmatch 'Uninstall ApVerify' -and $tr -notmatch 'where\.exe') $tr
-                } finally { Remove-Item $menuLnk, $unLnk -Force -ErrorAction SilentlyContinue }
+                } finally { Remove-Item $menuLnk, $unLnk, 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\ApVerifyProbe' -Recurse -Force -ErrorAction SilentlyContinue }
                 $tr = (AP -t verify triage NoSuchAppForVerifyZz).Out
                 Check 'triage for a name nothing is installed under says that nothing was found' ($tr -match "'NoSuchAppForVerifyZz' is not running, and nothing by that name was found") $tr
 

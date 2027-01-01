@@ -91,6 +91,9 @@ internal sealed class ArgParser
 
     public bool Has(string name) => _flags.Contains(name) || _options.ContainsKey(name);
 
+    /// <summary>The first option given that is none of these, or null: for a command where one passed over would change what its answer means.</summary>
+    public string? Unknown(params string[] known) => _options.Keys.Concat(_flags).FirstOrDefault(o => !known.Contains(o, StringComparer.OrdinalIgnoreCase));
+
     public bool Flag(string name) => _flags.Contains(name) || (_options.TryGetValue(name, out var v) && v is "true" or "1" or "yes");
 
     /// <summary>

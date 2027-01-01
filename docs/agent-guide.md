@@ -56,7 +56,7 @@ This is the short guide. Topics to read when you need them are listed at the end
 | Did it restart after its own update? | `wait --restart <name> --timeout 5m` (the same program only, not its setup; says when the old one ended, with its exit code, and the new pid) |
 | What is using the CPU? The GPU? Which thread? | `top` (`--gpu`), `threads <pid>` (`--grep <name>`, `--by-name`) |
 | Is it frozen? Where is it stuck? | `windows` (NOT RESPONDING), `stacks <pid>` (what each thread waits for and who holds it; `! DEADLOCK`; .NET frames), then `dump <pid>` |
-| It hangs sometimes, when nobody looks? | `hangs on MyApp` (stacks and a dump, taken while it hangs), `hangs show 1` |
+| It hangs sometimes, when nobody looks? | `hangs on MyApp` (stacks and a dump, taken while it hangs; not for a UI thread that waits in a .NET lock or Task: `stacks`), `hangs show 1` |
 | What happened just before it went wrong? | `blackbox on MyApp` (keeps the last 10 minutes; a crash or a hang saves them), `blackbox --at "14:32"`, `blackbox show 1` (`--at` there too) |
 | Does it make a sound? Does the picture stutter? | `audio MyApp --for 5s` (level, every break), `fps --window MyApp` (new pictures a second, every standstill), `fps --presents MyApp` (does the program itself draw evenly?) |
 | The person there can show how it happens | `learn on MyApp`, they do it, `learn off > steps.txt`, `run steps.txt --repeat 50` |
@@ -123,6 +123,7 @@ agentprobe kill app            # by force
   sees that and refuses the command (exit 2), whichever it is, instead of running it without them.
 - An option a command does not take is refused (exit 2) with the ones it takes, never ignored, and so is one given twice
   and a value that is missing, or not a number or a length of time where one is wanted: `agentprobe help <command>` explains the options.
+- A pattern (regex) gets 3 s on one text: one like `(a+)+$` that takes longer ends the command and says so.
 - Notes agentprobe adds to an answer (a crash, a followed log, a window that hangs, a system dialog) come on stdout,
   in [brackets] after the output; stderr carries errors and warnings. Windows PowerShell 5.1 turns each stderr line into an error record
   (`agentprobe.exe : ...`, `NativeCommandError`): the text after `agentprobe.exe :` is the message.
@@ -305,7 +306,8 @@ agentprobe start --name app --exe 'C:\App\MyApp.exe' --verbose -x 1  # what foll
 agentprobe start --env COREHOST_TRACE=1 --cwd 'C:\Temp' --exe 'C:\App\MyApp.exe'   # options go BEFORE --exe
 agentprobe start --lnk 'C:\Users\Public\Desktop\My App.lnk'         # as the person at the PC starts it
 agentprobe start --unelevated --exe 'C:\App\MyApp.exe'                # with their rights, from an elevated agentprobe
-agentprobe wait --idle MyApp --below 25                              # "finished starting" for an app that never idles
+agentprobe wait --idle MyApp --below 25                              # "finished starting" for an app that never idles (3 s are judged as one)
+agentprobe wait --exit MyApp                                         # the exact name, as for --start and --restart; what is only like it is named
 ```
 
 - agentprobe's own options go BEFORE the command (`exec --full '<command>'`, `exec --timeout 5m '<command>'`):
@@ -341,6 +343,9 @@ agentprobe wait --idle MyApp --below 25                              # "finished
   (`crashes` then often says "its .NET host could not start it", but some of these failures leave no event): `deps <exe>` checks what the host needs (the app's DLL, `.runtimeconfig.json`,
   `.deps.json` and the files it lists, the runtime), and `deps <exe> --run` starts it once with the host's
   tracing on and says which mode the host took, what it wrote and the exit code. No administrator rights needed.
+  An app packed into one file is checked for its runtime too; where its configuration cannot be read, the `ok` line says so.
+- `deps` takes DLLs as Windows 11 does: one for the other bitness is passed over when one that fits comes later in the
+  search (a `passed over:` line), and is WRONG ARCH only when none does.
 - Swapping the installed app for a build under test: `start --replace MyApp.exe --exe <new build>` closes the
   running one by closing its windows, waits for it to end, then starts the other. Where Program Files cannot be
   written (a target without administrator rights), copy the installed folder into the workspace on the target and
@@ -586,11 +591,13 @@ color" is rounded to 16 steps per channel.
 `heap --type` looks at a type's own name (`--type Window` finds MyApp.SettingsWindow, not all of System.Windows);
 `--ns` filters by namespace, and `--type "MyApp.*Window"` is a pattern for the whole name. Every `heap` call stops
 the app for the moment its snapshot is taken (the "snapshot taken in N ms" of the answer): ask for several types in
-one call (`--type "A,B"`) rather than one call each. `heap --show` prints fields, not WPF dependency properties, and
+one call (`--type "A,B"`) rather than one call each. In a .NET Framework app an object that only a local variable of a
+running method holds can be missing from `--live`, `--why` and the other walks; the answer says so. `heap --show` prints fields, not WPF dependency properties, and
 enums as numbers. `threads` shows a thread's name only when the app set one that Windows knows (.NET Core and later,
 native code); .NET Framework names stay empty. `read --between` goes by the time of day at the start of each line
 and knows nothing about dates; so does `read --since 07:40` (from that time of day on), and `read --since 10m` counts
-back from the target's clock (a log written in UTC is then off by the time zone). `stacks` names internal functions
+back from the target's clock (a log written in UTC is then off by the time zone). `stacks --sample` counts by the
+processor cycles each thread used; its first line says how much of what the process used is NOT in the table. `stacks` names internal functions
 as module+offset unless a PDB is present. `stacks --symbols <folder>` names the app's own native frames from the PDBs on the
 developer PC (.NET methods have their names from the runtime, and no source line), and only from a file that is the very build the target runs (same link time stamp and size): for
 another build it names nothing and its last line says so. Without a PDB a frame in a Windows file carries the nearest
@@ -602,7 +609,7 @@ nothing about the app; the first time takes a while). Where the internet is not 
 into the dump; native frames are named from the files on that PC (exports, so internal functions are module+offset);
 the .NET exception, its inner exceptions and stack come from the runtime's own data in the dump. A small dump has
 no heap: then the answer says that the exception object could not be read, and `crashdumps on --full` gets a full
-one for the next crash. Dumps of 32-bit or ARM64 programs give only the exception and its place: their stack and .NET
+one for the next crash. A file that is shorter than the memory it lists begins with CUT SHORT: copy it again. Dumps of 32-bit or ARM64 programs give only the exception and its place: their stack and .NET
 side are not read, and the answer says so. `trace --exceptions` lists exceptions as they are THROWN: most apps throw and catch some as
 a matter of routine, so a line there is not a bug by itself; look for the one that belongs to what you just did.
 With `--stacks` the report gives the top frames of the first throw of each: the stack is recorded by Windows and by
@@ -619,8 +626,8 @@ each await it passes on its way up, within milliseconds: the report counts the t
 fewer runs, the BURSTS (throws within 0.1 s of a burst's first count once), an estimate of the failures.
 
 The hang line added to an answer is Windows' own verdict (the window has not taken a message for 5 seconds), told
-once per window. A UI thread that waits inside a .NET `lock` still pumps messages and is never called hung: `stacks`
-shows it. `expect --looks-like` takes no other condition (give that an `expect` of its own) and one PC at a time. It compares pixels (a color channel may be off by `--tolerance`, default 8): a title
+once per window. A UI thread that waits in .NET (a `lock`, `Task.Wait`, `.Result`, `WaitOne`) still answers Windows and is never
+called hung, nor caught by `hangs`: `stacks` shows it. `expect --looks-like` takes no other condition (give that an `expect` of its own) and one PC at a time. It compares pixels (a color channel may be off by `--tolerance`, default 8): a title
 bar is drawn differently when the window is not in front, so compare `--control` or a region when that matters, and
 a picture of another size is "DIFFERENT SIZE", never compared. `record` looks every `--interval` (default 250 ms):
 something shorter than that can be missed, and its times are exact to one interval. `screenshot --text` is Windows'

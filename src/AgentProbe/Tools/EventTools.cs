@@ -987,6 +987,8 @@ internal static partial class EventTools
     private static Task<int> CrashesAsync(ToolContext ctx, string[] args)
     {
         var a = ArgParser.Parse(args, "system", "why");
+        if (a.Flag("system")) Refuse(a, "`crashes --system` lists all there is in its time (--since).", "max", "why");
+        if (a.Has("why")) Refuse(a, "`crashes --why` reads the newest dump, and only that.", "since", "max");
         if (a.Flag("system")) return Task.FromResult(BootHistory.SystemReport(ctx, Since(a) ?? TimeSpan.FromDays(30)));
         if (a.Has("why"))
         {

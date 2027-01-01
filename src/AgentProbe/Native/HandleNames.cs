@@ -23,6 +23,15 @@ internal static unsafe partial class HandleNames
 
         /// <summary>File handles whose name query did not answer in time (a pipe with a read waiting on it).</summary>
         public int Blocked;
+
+        /// <summary>File handles that were not asked at all: too many queries were waiting already.</summary>
+        public int NotAsked;
+
+        /// <summary>What each handle that was read refers to, when it was asked for (see `remember`).</summary>
+        public Dictionary<nint, (string type, string name)>? ByHandle;
+
+        /// <summary>The handles that are there and were not read, when it was asked for.</summary>
+        public readonly HashSet<nint> Unread = [];
     }
 
     private const uint DUPLICATE_SAME_ACCESS = 0x2;
@@ -36,7 +45,8 @@ internal static unsafe partial class HandleNames
         public readonly string UserSid = System.Security.Principal.WindowsIdentity.GetCurrent().User?.Value ?? "";
     }
 
-    public static Result? Read(int pid, Func<string, bool> wantType, List<(nint handle, string type)>? handles = null, Names? names = null)
+    /// <param name="remember">Keep which handle had which name, to compare this look with another one.</param>
+    public static Result? Read(int pid, Func<string, bool> wantType, List<(nint handle, string type)>? handles = null, Names? names = null, bool remember = false)
     {
         var source = Win32.OpenProcess(Win32.PROCESS_DUP_HANDLE | Win32.PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
         if (source == 0) return null;
@@ -59,6 +69,7 @@ internal static unsafe partial class HandleNames
                     !DuplicateHandle(source, handle, self, out copy, 0, false, DUPLICATE_SAME_ACCESS))
                 {
                     result.NotRead[type] = result.NotRead.GetValueOrDefault(type) + 1;
+                    if (remember) result.Unread.Add(handle);
                     continue;
                 }
 
@@ -67,10 +78,12 @@ internal static unsafe partial class HandleNames
                 {
                     // A name query on a synchronous pipe with a read pending waits for that read: ask on another
                     // thread and give up on it after a moment.
-                    name = FileName(copy, devices, out var blocked);
+                    name = FileName(copy, devices, out var blocked, out var asking);
                     if (blocked)
                     {
-                        result.Blocked++;
+                        if (asking) result.Blocked++;
+                        else result.NotAsked++;
+                        if (remember) result.Unread.Add(handle);
                         continue; // the copy now belongs to the abandoned query
                     }
                 }
@@ -87,6 +100,7 @@ internal static unsafe partial class HandleNames
                 Win32.CloseHandle(copy);
                 var key = (type, string.IsNullOrEmpty(name) ? "(unnamed)" : name);
                 result.Counts[key] = result.Counts.GetValueOrDefault(key) + 1;
+                if (remember) (result.ByHandle ??= [])[handle] = key;
             }
         }
         finally
@@ -164,7 +178,7 @@ internal static unsafe partial class HandleNames
     {
         var pid = GetProcessId(handle);
         if (pid == 0) return "(which process: not readable)";
-        if (Ended(handle)) return $"{EndedImageName(handle) ?? "?"}, ended";
+        if (Win32.HasEnded(handle, out _)) return $"{EndedImageName(handle) ?? "?"}, ended";
         return $"{(processes.TryGetValue(pid, out var name) ? name : Path.GetFileName(Win32.GetProcessImagePath(handle) ?? "?"))}({pid})";
     }
 
@@ -181,14 +195,21 @@ internal static unsafe partial class HandleNames
         return text == null || length == 0 ? null : Path.GetFileName(new string(text, 0, length / 2));
     }
 
-    private static bool Ended(nint process) => Win32.GetExitCodeProcess(process, out var code) && code != Win32.STILL_ACTIVE;
+    /// <summary>A thread can end with 259 too, which is also what Windows says of one that still runs: that one is asked about directly.</summary>
+    private static bool ThreadEnded(nint thread)
+    {
+        if (!GetExitCodeThread(thread, out var code)) return false;
+        if (code != Win32.STILL_ACTIVE) return true;
+        var terminated = 0u;
+        return NtQueryInformationThread(thread, 20, &terminated, 4, out _) >= 0 && terminated != 0; // ThreadIsTerminated
+    }
 
     private static string ThreadName(nint handle, Dictionary<int, string> processes)
     {
         var pid = GetProcessIdOfThread(handle);
         var tid = GetThreadId(handle);
         if (tid == 0) return "(which thread: not readable)";
-        var ended = GetExitCodeThread(handle, out var code) && code != Win32.STILL_ACTIVE;
+        var ended = ThreadEnded(handle);
         var owner = pid != 0 && processes.TryGetValue(pid, out var name) ? $"{name}({pid})" : pid != 0 ? $"pid {pid}" : "?";
         return ended ? $"a thread of {owner} that has ended" : $"thread of {owner}";
     }
@@ -207,18 +228,18 @@ internal static unsafe partial class HandleNames
 
     private static readonly object QueryGate = new(); // commands run at the same time, and one queue serves them all
 
-    private static string? FileName(nint handle, Dictionary<string, string> devices, out bool blocked)
+    private static string? FileName(nint handle, Dictionary<string, string> devices, out bool blocked, out bool asked)
     {
-        lock (QueryGate) return FileNameNow(handle, devices, out blocked);
+        lock (QueryGate) return FileNameNow(handle, devices, out blocked, out asked);
     }
 
-    private static string? FileNameNow(nint handle, Dictionary<string, string> devices, out bool blocked)
+    private static string? FileNameNow(nint handle, Dictionary<string, string> devices, out bool blocked, out bool asked)
     {
-        blocked = false;
+        (blocked, asked) = (false, true);
         if (Volatile.Read(ref _stuck) >= 8)
         {
             // Eight queries are still waiting; do not leave more threads behind.
-            blocked = true;
+            (blocked, asked) = (true, false);
             Win32.CloseHandle(handle);
             return null;
         }
@@ -269,6 +290,9 @@ internal static unsafe partial class HandleNames
 
     [LibraryImport("ntdll.dll")]
     private static partial int NtQueryObject(nint handle, int infoClass, void* buffer, uint length, out uint returnLength);
+
+    [LibraryImport("ntdll.dll")]
+    private static partial int NtQueryInformationThread(nint thread, int infoClass, void* buffer, uint length, out uint returnLength);
 
     [LibraryImport("kernel32.dll")]
     private static partial int GetProcessId(nint process);

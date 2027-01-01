@@ -247,6 +247,11 @@ internal sealed class TargetSession(SecureChannel channel, TargetRuntime runtime
                 sink.Write($"{tool.Name}: {ex.Message}\n", true);
                 code = 2;
             }
+            catch (System.Text.RegularExpressions.RegexMatchTimeoutException ex)
+            {
+                sink.Write($"{tool.Name}: {Patterns.Unfinished(ex)}\n", true);
+                code = 2;
+            }
             catch (Exception ex)
             {
                 sink.Write($"{tool.Name}: {ex.GetType().Name}: {ex.Message}\n", true);
