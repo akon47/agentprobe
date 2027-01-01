@@ -46,14 +46,15 @@ if ($kind -eq 'main') {
     $lines = New-Object 'Collections.ObjectModel.ObservableCollection[string]'; 1..15 | ForEach-Object { $lines.Add("line $_") }; $many.FindName('list').ItemsSource = $lines
     $many.FindName('edit').Add_Click({ $lines[13] = 'line 14 edited' })
 
-    $paint = Show 'Paint' "<Grid Background='White'><TextBlock x:Name='paper' Width='500' Height='300' Background='White' Foreground='Black' FontSize='40' Text='.'/></Grid>" 700 500
-    $paper = $paint.FindName('paper'); $script:dot = 0   # drawn anew all the time: a first frame can lack the text
-    $d = New-Object Windows.Threading.DispatcherTimer; $d.Interval = [TimeSpan]::FromMilliseconds(400)
-    $d.Add_Tick({ $script:dot++; $paper.Text = '.,'[$script:dot % 2].ToString() }); $d.Start()
-    $busy = Show 'Busy' "<Canvas Background='White'><Rectangle x:Name='box' Fill='Red' Width='60' Height='60'/></Canvas>" 300 200
-    $box = $busy.FindName('box'); $script:n = 0
+    # Two that draw with GDI: WPF does not draw a window outside the desktop at all times (a screen that is off, a locked session).
+    Add-Type -ReferencedAssemblies System.Windows.Forms, System.Drawing -TypeDefinition 'using System.Drawing; using System.Windows.Forms; public class Quiet : Form { protected override bool ShowWithoutActivation { get { return true; } } protected override CreateParams CreateParams { get { var p = base.CreateParams; p.ExStyle |= 0x08000000; return p; } } public Quiet(string title, int left, int width, int height) { Text = title; StartPosition = FormStartPosition.Manual; ShowInTaskbar = false; Bounds = new Rectangle(left, -20000, width, height); BackColor = Color.White; DoubleBuffered = true; } }'
+    $paint = New-Object Quiet "Paint $tag", -12000, 700, 500; $paper = New-Object Windows.Forms.Panel; $paper.AccessibleName = 'paper'; $paper.SetBounds(50, 50, 500, 300); $paint.Controls.Add($paper)
+    $paper.Add_Paint({ param($s, $e) $e.Graphics.FillRectangle([Drawing.Brushes]::Black, 100, 100, 3, 3) })
+    $busy = New-Object Quiet "Busy $tag", -11000, 300, 200; $script:n = 0
+    $busy.Add_Paint({ param($s, $e) $e.Graphics.FillRectangle([Drawing.Brushes]::Red, ($script:n * 20) % 200, 20, 60, 60) })
+    $paint.Show(); $busy.Show(); $script:mine += $paint.Handle; $script:mine += $busy.Handle
     $b = New-Object Windows.Threading.DispatcherTimer; $b.Interval = [TimeSpan]::FromMilliseconds(60)
-    $b.Add_Tick({ $script:n++; [Windows.Controls.Canvas]::SetLeft($box, ($script:n * 20) % 200) }); $b.Start()
+    $b.Add_Tick({ $script:n++; $busy.Invalidate(); $busy.Update() }); $b.Start()
 } elseif ($kind -eq 'slow') {
     # a button whose action comes back only when its handler is through, as with the classic controls
     Add-Type -ReferencedAssemblies PresentationFramework, PresentationCore, WindowsBase, UIAutomationProvider, UIAutomationTypes, System.Xaml -TypeDefinition 'using System.Windows.Automation.Peers; using System.Windows.Automation.Provider; using System.Windows.Controls; public class Blocking : Button { protected override AutomationPeer OnCreateAutomationPeer() { return new Peer(this); } class Peer : ButtonAutomationPeer, IInvokeProvider { public Peer(Button b) : base(b) { } void IInvokeProvider.Invoke() { System.Threading.Thread.Sleep(9000); } } }'
@@ -103,8 +104,7 @@ try {
     Check 'ui: an action that has not come back in one program does not keep another one from being compared' ($r2.Out -match 'copy of xyz') "$($r.Out)`n$($r2.Out)"
 
     # ------------------------------------------------------------------ pictures, each of one window that draws itself
-    # (looked at again when the window had not drawn its text yet)
-    for ($i = 0; $i -lt 8; $i++) { $r = AP -t local screenshot --window "Paint $uiTag" --control '#paper' --stats; if ($r.Out -match 'under 0\.1') { break }; Start-Sleep -Milliseconds 500 }
+    $r = AP -t local screenshot --window "Paint $uiTag" --control 'paper' --stats
     Check 'screenshot --stats: a few dark pixels are not 0%' ($r.Code -eq 0 -and $r.Out -match 'under 0\.1' -and $r.Out -notmatch '(?<![\d.])0% ') $r.Out
     # By handle. Never an empty name, which would be the window in front.
     function Handle-Of([string]$title) { $m = [regex]::Match((AP -t local windows --hwnd $title).Out, '0x[0-9A-Fa-f]+'); if ($m.Success) { $m.Value } else { "NoSuchWindow$uiTag" } }
