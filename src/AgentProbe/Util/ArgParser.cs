@@ -148,6 +148,14 @@ internal sealed class ArgParser
         return ParseDuration(v) ?? throw new UsageException($"--{name} wants a length of time like 30s, 10m, 2h, 6h30m or 7d; '{v}' is not one. Nothing was done.");
     }
 
+    /// <summary>
+    /// A duration that a clock has to run for (--timeout, --for). Windows' and .NET's timers take no more than some
+    /// weeks: refused here, before anything is begun, and not by the timer once the command runs or the file is locked.
+    /// </summary>
+    public TimeSpan? GetWait(string name) => GetDuration(name) is not { } t ? null
+        : t >= TimeSpan.Zero && t <= TimeSpan.FromDays(24) ? t
+        : throw new UsageException($"--{name} takes from 0 to 24 days; '{Get(name)}' is outside of that. Nothing was done.");
+
     /// <summary>A number option; a value that is not a number is refused rather than replaced by the default.</summary>
     public int GetInt(string name, int fallback, string? alt = null)
     {

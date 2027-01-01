@@ -205,6 +205,7 @@ internal static class DebugOutputTools
             }
         }
 
+        var named = a.Get("name") is { } n ? ProcessTools.NeedName(n) : null;
         if (sub == "stop")
         {
             capture?.Dispose();
@@ -251,7 +252,7 @@ internal static class DebugOutputTools
 
         IEnumerable<(long seq, DateTime time, int pid, string text)> filtered = lines;
         if (onlyPid is { } pid) filtered = filtered.Where(l => l.pid == pid);
-        if (a.Get("name") is { } name) filtered = filtered.Where(l => DebugCapture.NameOf(l.text).Contains(name.Replace(".exe", ""), StringComparison.OrdinalIgnoreCase));
+        if (named != null) filtered = filtered.Where(l => DebugCapture.NameOf(l.text).Contains(named, StringComparison.OrdinalIgnoreCase));
         if (re != null) filtered = filtered.Where(l => re.IsMatch(DebugCapture.TextOf(l.text)));
 
         var result = filtered.ToList();

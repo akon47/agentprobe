@@ -14,6 +14,7 @@ internal sealed class ProcessControls
         public required long CreateTime;
         public required string Name;
         public required Action Undo;
+        public required bool WasSuspended; // by something else, before this session froze it
         public CancellationTokenSource? Timer;
     }
 
@@ -25,6 +26,9 @@ internal sealed class ProcessControls
         public required Action Undo;
         public nuint? Affinity;     // the mask before this session changed it
         public uint? Priority;      // the priority class before
+        public long Since = DateTime.UtcNow.ToFileTimeUtc(); // what the process starts from here on inherits its limits
+        public readonly HashSet<nuint> GivenAffinity = [];   // what this session set, to know what was inherited from it
+        public readonly HashSet<uint> GivenPriority = [];
         public nint Job;            // the job object this session put the process in (a memory or upload limit)
         public bool Upload;
         public readonly List<string> What = [];
@@ -61,6 +65,7 @@ internal static partial class ControlTools
               hang (but Windows does not ghost its windows as NOT RESPONDING; `windows` marks them SUSPENDED). Tests what the other side does then: a client's timeout and reconnect, a watchdog, the
               "not responding" handling. Without --for it stays frozen until `freeze <name> --off` or the end of the
               session. Refused for Windows' own processes and for whatever shows agentprobe's window.
+              If agentprobe itself is killed meanwhile, nothing resumes the process: end it and start it again.
             """, FreezeAsync),
         new("limit", "Run", "Give a process less of the PC for a test: fewer CPU cores, a lower priority, a memory limit",
             """
@@ -72,7 +77,8 @@ internal static partial class ControlTools
               --upload is the most it may send to other PCs in a second, as over a slow line (what it sends to this same
               PC is not slowed). Only connections it opens AFTER this are slowed: set it before the program connects, or
               make it connect again. Windows can only slow what a program sends, not what it receives.
-              Put back at `limit <name> --off` or at the end of the session. A memory or upload limit is lifted then, but
+              Put back at `limit <name> --off` or at the end of the session, also for what the program started meanwhile
+              (as far as parent ids lead); not when agentprobe itself is killed. A memory or upload limit is lifted then, but
               the process stays in the job agentprobe made (Windows cannot take a process out of a job).
             """, LimitAsync),
         new("hold", "Run", "Keep a file locked for a test: the app meets \"in use by another process\"",
@@ -110,12 +116,13 @@ internal static partial class ControlTools
         if (a.Positionals.Count == 0) return Task.FromResult(ctx.Fail("hold: which file?"));
         var path = ctx.Runtime.ResolvePath(a.Positionals[0]);
         if (Directory.Exists(path)) return Task.FromResult(ctx.Fail($"hold: {path} is a folder; name a file in it."));
+        if (!File.Exists(path) && PathLook.At(path, out var cannot) == null && cannot != null) return Task.FromResult(ctx.Fail($"hold: {PathLook.NotThere(path)}"));
         if (!File.Exists(path)) return Task.FromResult(ctx.Fail($"hold: {path} does not exist on the target (it is not created: an app that makes the file itself would find it there)."));
         var windows = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
         if (path.StartsWith(windows + "\\", StringComparison.OrdinalIgnoreCase)) return Task.FromResult(ctx.Fail($"hold: {path} belongs to Windows; locking it can stop more than the app under test. Nothing was changed."));
         if (path.Equals(AppInfo.ExePath, StringComparison.OrdinalIgnoreCase) || path.Equals(ctx.Runtime.Audit.FilePath, StringComparison.OrdinalIgnoreCase))
             return Task.FromResult(ctx.Fail("hold: that is agentprobe's own file. Nothing was changed."));
-        var duration = a.GetDuration("for");
+        var duration = a.GetWait("for");
         if (a.Has("for") && (duration == null || duration <= TimeSpan.Zero)) return Task.FromResult(ctx.Fail("hold: --for needs a duration such as 30s or 2m."));
         lock (controls.Gate)
         {
@@ -190,20 +197,22 @@ internal static partial class ControlTools
         if (p.Pid == Environment.ProcessId) return "that is agentprobe itself";
         if (Untouchable.Contains(p.Name)) return $"{p.Name} is part of Windows: stopping it can stop the whole PC";
         if (UiTools.EnumerateWindows().Any(w => w.Pid == p.Pid && UiTools.IsOwnWindow(w.Hwnd))) return $"{p.Name} shows agentprobe's own window on the target, which the person there must always see";
-        var h = Win32.OpenProcess(Win32.PROCESS_QUERY_LIMITED_INFORMATION, false, p.Pid);
-        if (h != 0)
-        {
-            try
-            {
-                if (IsCritical(h)) return $"{p.Name} is a critical process: Windows stops when it does";
-            }
-            finally
-            {
-                Win32.CloseHandle(h);
-            }
-        }
+        return IsCritical(p.Pid) ? $"{p.Name} is a critical process: Windows stops when it does" : null;
+    }
 
-        return null;
+    /// <summary>Does Windows stop when this process ends? False when it cannot be asked.</summary>
+    internal static bool IsCritical(int pid)
+    {
+        var h = Win32.OpenProcess(Win32.PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+        if (h == 0) return false;
+        try
+        {
+            return IsCritical(h);
+        }
+        finally
+        {
+            Win32.CloseHandle(h);
+        }
     }
 
     private static unsafe bool IsCritical(nint process)
@@ -236,6 +245,12 @@ internal static partial class ControlTools
         return matches[0];
     }
 
+    /// <summary>Which of the processes this session froze or limited `--off [pid|name]` means: by the same rule that found them.</summary>
+    private static List<T> Meant<T>(ArgParser a, IReadOnlyCollection<T> all, Func<T, int> pid, Func<T, string> name)
+        => a.Positionals.Count == 0 ? [.. all]
+            : int.TryParse(a.Positionals[0], out var id) ? all.Where(x => pid(x) == id).ToList()
+            : ProcessTools.ByName(all, name, a.Positionals[0]);
+
     // ------------------------------------------------------------------ freeze
 
     private static Task<int> FreezeAsync(ToolContext ctx, string[] args)
@@ -248,11 +263,17 @@ internal static partial class ControlTools
             List<ProcessControls.Frozen> hits;
             lock (controls.Gate)
             {
-                hits = controls.FrozenProcesses.Values.Where(f => a.Positionals.Count == 0 || f.Pid.ToString() == a.Positionals[0] ||
-                                                                  f.Name.Contains(a.Positionals[0].Replace(".exe", "", StringComparison.OrdinalIgnoreCase), StringComparison.OrdinalIgnoreCase)).ToList();
+                hits = Meant(a, controls.FrozenProcesses.Values, f => f.Pid, f => f.Name);
             }
 
-            if (hits.Count == 0) return Task.FromResult(ctx.Fail(a.Positionals.Count == 0 ? "freeze --off: this session has frozen nothing." : $"freeze --off: this session has not frozen '{a.Positionals[0]}'."));
+            if (hits.Count == 0)
+            {
+                if (a.Positionals.Count == 0) return Task.FromResult(ctx.Fail("freeze --off: this session has frozen nothing."));
+                var others = ProcessTools.Find(ProcessSnapshot.Take(), a.Positionals[0]).Take(20).Where(x => InspectTools.AllSuspended(x.Pid)).Take(3).ToList();
+                return Task.FromResult(ctx.Fail($"freeze --off: this session has not frozen '{a.Positionals[0]}'." + (others.Count == 0 ? "" :
+                    $" {string.Join(", ", others.Select(x => $"{x.Name} ({x.Pid})"))} {(others.Count == 1 ? "is" : "are")} suspended all the same, by something else (a debugger, Windows for a Store app, an agentprobe that was killed): this session cannot undo that. Ending the program and starting it again does.")));
+            }
+
             var left = 0;
             foreach (var f in hits)
             {
@@ -267,25 +288,10 @@ internal static partial class ControlTools
         if (p == null) return Task.FromResult(2);
         if (Refusal(p) is { } why) return Task.FromResult(ctx.Fail($"freeze: {why}. Nothing was changed."));
         var key = (p.Pid, p.CreateTime);
-        lock (controls.Gate)
-        {
-            if (controls.FrozenProcesses.ContainsKey(key)) return Task.FromResult(ctx.Fail($"freeze: {p.Name} ({p.Pid}) is already frozen by this session; `freeze {p.Pid} --off` resumes it."));
-        }
-
-        var duration = a.GetDuration("for");
+        var duration = a.GetWait("for");
         if (a.Has("for") && (duration == null || duration <= TimeSpan.Zero)) return Task.FromResult(ctx.Fail("freeze: --for needs a duration such as 10s or 2m."));
         var h = Win32.OpenProcess(PROCESS_SUSPEND_RESUME, false, p.Pid);
         if (h == 0) return Task.FromResult(ctx.Fail(ProcessTools.WhyNotOpen("freeze", p.Name, p.Pid)));
-        try
-        {
-            var status = NtSuspendProcess(h);
-            if (status < 0) return Task.FromResult(ctx.Fail($"freeze: Windows refused to suspend {p.Name} ({p.Pid}): 0x{status:X8}. Nothing was changed."));
-        }
-        finally
-        {
-            Win32.CloseHandle(h);
-        }
-
         var what = $"freeze of {p.Name} (pid {p.Pid})";
         ProcessControls.Frozen? entry = null;
         Action undo = () =>
@@ -295,8 +301,24 @@ internal static partial class ControlTools
             entry!.Timer?.Cancel();
             lock (controls.Gate) controls.FrozenProcesses.Remove(key); // the session can go on after this (a reboot that did not happen)
         };
-        entry = new ProcessControls.Frozen { Pid = p.Pid, CreateTime = p.CreateTime, Name = p.Name, Undo = undo };
-        lock (controls.Gate) controls.FrozenProcesses[key] = entry;
+        try
+        {
+            // Looked up, suspended and noted in one go: of two `freeze` at the same moment the second would suspend it
+            // once more, and --off would leave it frozen.
+            lock (controls.Gate)
+            {
+                if (controls.FrozenProcesses.ContainsKey(key)) return Task.FromResult(ctx.Fail($"freeze: {p.Name} ({p.Pid}) is already frozen by this session; `freeze {p.Pid} --off` resumes it."));
+                entry = new ProcessControls.Frozen { Pid = p.Pid, CreateTime = p.CreateTime, Name = p.Name, Undo = undo, WasSuspended = InspectTools.AllSuspended(p.Pid) };
+                var status = NtSuspendProcess(h);
+                if (status < 0) return Task.FromResult(ctx.Fail($"freeze: Windows refused to suspend {p.Name} ({p.Pid}): 0x{status:X8}. Nothing was changed."));
+                controls.FrozenProcesses[key] = entry;
+            }
+        }
+        finally
+        {
+            Win32.CloseHandle(h);
+        }
+
         ctx.Runtime.AddUndo(what, undo);
         ctx.Runtime.Audit.Write($"froze {p.Name} (pid {p.Pid}){(duration != null ? $" for {Format.Duration(duration.Value)}" : "")}: its threads are suspended");
 
@@ -314,11 +336,15 @@ internal static partial class ControlTools
         var windows = UiTools.EnumerateWindows().Count(w => w.Pid == p.Pid && w.Visible && w.Title.Length > 0);
         ctx.Out.WriteLine($"froze {p.Name} ({p.Pid}): all its threads are suspended" + (windows > 0 ? $"; its {windows} window{(windows == 1 ? "" : "s")} take no input and answer nothing (Windows does not mark a suspended process NOT RESPONDING; `windows` says SUSPENDED)" : "") +
                           (duration != null ? $". It resumes at {DateTime.Now.Add(duration.Value):HH:mm:ss} (after {Format.Duration(duration.Value)})" : ". It stays frozen until `freeze " + p.Pid + " --off` or the end of the session") + ".");
+        if (entry.WasSuspended) ctx.Out.WriteLine("  it was suspended already, by something else (a debugger, Windows for a Store app, an agentprobe that was killed): it stays so when this freeze ends.");
         return Task.FromResult(0);
     }
 
     /// <summary>Resumes a process this session froze and forgets it; the text says what happened.</summary>
-    /// <param name="resumed">False when it is still frozen: Windows refused. It stays remembered, for another try and for the end of the session.</param>
+    /// <param name="resumed">
+    /// False when it does not run: Windows refused (it stays remembered, for another try and for the end of the
+    /// session), or something else suspended it as well.
+    /// </param>
     private static string Thaw(TargetRuntime runtime, ProcessControls.Frozen f, string how, out bool resumed)
     {
         resumed = true;
@@ -339,6 +365,15 @@ internal static partial class ControlTools
 
         f.Timer?.Cancel();
         runtime.RemoveUndo(f.Undo);
+        if (!gone && InspectTools.AllSuspended(f.Pid))
+        {
+            // This session's freeze is taken back, and yet the program does not run: "resumed" would be a lie.
+            resumed = false;
+            var held = $"{f.Name} ({f.Pid}): the freeze is taken back, but it is STILL suspended, by something else ({(f.WasSuspended ? "it was before this freeze" : "since this freeze")}: a debugger, Windows for a Store app, an agentprobe that was killed). Ending the program and starting it again helps.";
+            runtime.Audit.Write(held);
+            return held;
+        }
+
         var text = gone ? $"{f.Name} ({f.Pid}) has ended while frozen (nothing to resume)" : $"{f.Name} ({f.Pid}) {how}";
         runtime.Audit.Write(gone ? text : $"resumed {f.Name} (pid {f.Pid}) ({how})");
         return text;
@@ -373,8 +408,7 @@ internal static partial class ControlTools
             List<ProcessControls.Limited> hits;
             lock (controls.Gate)
             {
-                hits = controls.LimitedProcesses.Values.Where(l => a.Positionals.Count == 0 || l.Pid.ToString() == a.Positionals[0] ||
-                                                                   l.Name.Contains(a.Positionals[0].Replace(".exe", "", StringComparison.OrdinalIgnoreCase), StringComparison.OrdinalIgnoreCase)).ToList();
+                hits = Meant(a, controls.LimitedProcesses.Values, l => l.Pid, l => l.Name);
             }
 
             if (hits.Count == 0) return Task.FromResult(ctx.Fail(a.Positionals.Count == 0 ? "limit --off: this session has limited nothing." : $"limit --off: this session has not limited '{a.Positionals[0]}'."));
@@ -461,7 +495,7 @@ internal static partial class ControlTools
                 Action undo = () =>
                 {
                     // Thrown, so that the end of the session says "could not revert" and not "reverted" for a limit that stays.
-                    var text = Restore(created!, out var complete);
+                    var text = Restore(controls, created!, out var complete);
                     if (!complete) throw new InvalidOperationException(text);
                     lock (controls.Gate) controls.LimitedProcesses.Remove(key); // the session can go on after this (a reboot that did not happen)
                 };
@@ -484,6 +518,7 @@ internal static partial class ControlTools
                 else
                 {
                     entry.Affinity ??= current;
+                    entry.GivenAffinity.Add(mask.Value & system);
                     done.Add($"runs on CPU {Cpus(mask.Value & system)} ({System.Numerics.BitOperations.PopCount((ulong)(mask.Value & system))} of {Environment.ProcessorCount})");
                 }
             }
@@ -495,6 +530,7 @@ internal static partial class ControlTools
                 else
                 {
                     entry.Priority ??= before;
+                    entry.GivenPriority.Add(priority.Value);
                     done.Add($"priority {PriorityName(priority.Value)} (was {PriorityName(before)})");
                 }
             }
@@ -569,7 +605,7 @@ internal static partial class ControlTools
             if (!runtime.Controls.LimitedProcesses.Remove((l.Pid, l.CreateTime))) return $"{l.Name} ({l.Pid}) was already put back";
         }
 
-        var text = Restore(l, out complete);
+        var text = Restore(runtime.Controls, l, out complete);
         if (complete) runtime.RemoveUndo(l.Undo);
         else lock (runtime.Controls.Gate) runtime.Controls.LimitedProcesses[(l.Pid, l.CreateTime)] = l; // for another try, and for the end of the session
         runtime.Audit.Write($"limits on {l.Name} (pid {l.Pid}) {(complete ? "put back" : "NOT put back completely")}: {text}");
@@ -578,18 +614,33 @@ internal static partial class ControlTools
 
     /// <summary>Puts back what this session changed; says what it did.</summary>
     /// <param name="complete">False when a part of it could not be put back.</param>
-    private static string Restore(ProcessControls.Limited l, out bool complete)
+    private static string Restore(ProcessControls controls, ProcessControls.Limited l, out bool complete)
     {
         complete = true;
-        if (!ProcessSnapshot.Take().Any(x => x.Pid == l.Pid && x.CreateTime == l.CreateTime))
+        var all = ProcessSnapshot.Take();
+        var now = all.FirstOrDefault(x => x.Pid == l.Pid);
+        var ended = now == null || now.CreateTime != l.CreateTime;
+        var (children, childrenLeft) = RestoreChildren(controls, l, ProcessSnapshot.Descendants(all, l.Pid, l.Since, ended && now != null ? now.CreateTime : long.MaxValue));
+        var parts = new List<string>();
+        var meanwhile = new List<string>();
+        if (children > 0) meanwhile.Add($"{children} process{(children == 1 ? "" : "es")} it started meanwhile put back too");
+        if (childrenLeft.Count > 0) meanwhile.Add($"what it started meanwhile could NOT be put back: {string.Join(", ", childrenLeft)}");
+        if (ended)
         {
-            if (l.Job != 0) Win32.CloseHandle(l.Job);
+            if (l.Job != 0)
+            {
+                // What it started is in the job as well, and may still run.
+                SetUploadLimit(l.Job, 0);
+                SetMemoryLimit(l.Job, 0);
+                Win32.CloseHandle(l.Job);
+            }
+
             l.Job = 0;
-            return "has ended; nothing to put back";
+            complete = childrenLeft.Count == 0;
+            return meanwhile.Count > 0 ? "has ended; " + string.Join("; ", meanwhile) : "has ended; nothing to put back";
         }
 
-        var parts = new List<string>();
-        var ok = true;
+        var ok = childrenLeft.Count == 0;
         string Not(string what)
         {
             ok = false;
@@ -624,7 +675,56 @@ internal static partial class ControlTools
         }
 
         complete = ok;
-        return string.Join("; ", parts);
+        return string.Join("; ", parts.Concat(meanwhile));
+    }
+
+    /// <summary>
+    /// Windows hands the CPU affinity, and a priority below normal, down to what a process starts. Put back is what
+    /// still has exactly the value this session gave. One this session limited by itself keeps its own limit, and
+    /// goes back to what it would have had without this one.
+    /// </summary>
+    private static (int done, List<string> left) RestoreChildren(ProcessControls controls, ProcessControls.Limited l, List<ProcessEntry> children)
+    {
+        var done = 0;
+        var left = new List<string>();
+        if (l.Affinity == null && l.Priority == null) return (done, left);
+        foreach (var child in children)
+        {
+            lock (controls.Gate)
+            {
+                if (controls.LimitedProcesses.TryGetValue((child.Pid, child.CreateTime), out var own))
+                {
+                    if (own.Affinity is { } wasMask && l.GivenAffinity.Contains(wasMask)) own.Affinity = l.Affinity;
+                    if (own.Priority is { } wasClass && l.GivenPriority.Contains(wasClass)) own.Priority = l.Priority;
+                    continue;
+                }
+            }
+
+            var h = Win32.OpenProcess(Win32.PROCESS_QUERY_INFORMATION | PROCESS_SET_INFORMATION, false, child.Pid);
+            var changed = false;
+            var ok = h != 0;
+            if (h != 0)
+            {
+                if (l.Affinity is { } mask && GetProcessAffinityMask(h, out var current, out _) && l.GivenAffinity.Contains(current) && current != mask)
+                {
+                    changed = true;
+                    ok &= SetProcessAffinityMask(h, mask);
+                }
+
+                if (l.Priority is { } priority && GetPriorityClass(h) is var has && l.GivenPriority.Contains(has) && has != priority)
+                {
+                    changed = true;
+                    ok &= SetPriorityClass(h, priority);
+                }
+
+                Win32.CloseHandle(h);
+            }
+
+            if (ok && changed) done++;
+            else if (!ok && ProcessSnapshot.Take().Any(p => p.Pid == child.Pid && p.CreateTime == child.CreateTime)) left.Add($"{child.Name} ({child.Pid})");
+        }
+
+        return (done, left);
     }
 
     private static string Cpus(nuint mask)

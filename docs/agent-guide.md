@@ -308,7 +308,8 @@ agentprobe wait --idle MyApp --below 25                              # "finished
 - Quote the command with single quotes so your local shell leaves `$` and `|` alone. When the command itself
   needs both kinds of quotes, or holds C# for `Add-Type`, do not fight the quoting: send it as a script, from a
   file (`exec -f run.ps1`) or piped in (`@'<newline>...<newline>'@ | agentprobe exec -f -`). `start -f` does the
-  same for a background job (`start --name tests -f .\run-tests.ps1 -Filter 'A&B'`).
+  same for a background job (`start --name tests -f .\run-tests.ps1 -Filter 'A&B'`). `--shell cmd` takes one line as
+  a command (cmd runs only the first of several, so more are refused): several go as a batch file with `-f`.
 - Windows PowerShell 5.1 passes a single-quoted argument that contains double quotes to a program without them
   (`'Get-ChildItem "C:\My App"'` arrives as `Get-ChildItem C:\My App`; PowerShell 7.3 and later do not do this).
   agentprobe sees it in its own command line and refuses the command (exit 2, nothing run) instead of sending it
@@ -344,7 +345,7 @@ agentprobe wait --idle MyApp --below 25                              # "finished
 - A command that takes minutes can outlive the connection (a VPN that changes the address, a network blip): it goes
   on there, and `exec` ends with exit 75. `exec --reattach 5m` waits that long for the target to connect again and
   for the command to end, and then answers with the rest of its output and its exit code: no `list`, `history` and
-  `result` afterwards. `result <#> --wait 5m` does the same for a run that is already cut off.
+  `result` afterwards. If agentprobe was started anew there, the output is lost with the old session and that is said. `result <#> --wait 5m` does the same for a run that is already cut off.
 - `close <app>` ends an app as its X button does, so it can save its settings, and waits for it: the answer gives
   its exit code, or what keeps it from ending (the question it asks, with its text and buttons; a window it hid
   while it runs on). An app whose window is disabled under a dialog is not asked at all: answer the dialog first.
@@ -381,8 +382,10 @@ agentprobe wait --idle MyApp --below 25                              # "finished
 - Rights are those of whoever started agentprobe on the target (`list` shows `user` or `admin`). If a tool needs an
   elevated target, `elevate --why "..."` asks the person there; it works only when their account is an administrator.
   Otherwise ask the user to restart agentprobe there with *Run as administrator*.
-- `exec` has no time limit unless you give `--timeout`; when it passes, the command and what it started are killed
-  (exit 124).
+- `exec` has no time limit unless you give `--timeout` (up to 24 days); when it passes, the command and everything it
+  started are killed (exit 124), as `kill <job>` does with a job. What could not be ended is named.
+- `logs` shows a line that has no line break yet (a prompt, "Listening on 5000") as `[a line that has not ended yet: ...]`.
+  Of jobs that ended, the last 10 keep their output (4 MB each), older ones its last 64K characters; `logs` says so.
 - Output: a line that comes several times in a row is printed once with its count; `read` (log lines), `logs` and
   `dbg` print lines that differ only in their numbers as the first one plus how many followed and the last one
   (`--no-fold` prints them all). The same PowerShell error from the same place of a script (a loop in which one
@@ -426,6 +429,8 @@ Each of these is put back after its `--for`, with its `--off` (`reset`, `on`), a
 | a file in use | `hold <file> --for 30s` (others get a sharing violation; `--allow-read`) |
 | a device that is unplugged | `devices off "USB Capture" --for 10s` (administrator rights). It is Device Manager's "Disable": programs are asked first, and one that does not let go of the device prevents it |
 | a small or scaled screen | `display set --resolution 1366x768 --for 1m`, `display set --scale 150 --for 1m`, then `screenshot`; `display modes` lists what there is |
+
+If agentprobe itself is killed meanwhile, nothing puts a frozen or limited program back: end it and start it again.
 
 They go well with `run --repeat`: the condition, the action and `expect` in one steps file. Look at the app while the
 condition lasts (`expect --ui`, `windows`), and once more after it: does it recover by itself?
@@ -627,9 +632,11 @@ time the answer gives (usually well under a second); `--native` does not.
 (not OpenGL, Vulkan or GDI): the first low and the second high means the pictures do not get to the screen (covered,
 minimized, more than the display's refresh rate). `counters` is what the process says about itself, once a second; the first
 second after it is asked often reads 0. `http` measures from the target, through its proxy settings, which is what the app sees only if
-the app uses them too.
+the app uses them too; a failure on the way through a proxy names the proxy. A compressed answer is unpacked, and its size given both ways.
 
 `keep` puts back exactly what it saw when it was given: also what the person at that PC changed in those folders since.
+What it cannot look at then (no access, a drive that is away) it refuses, and it never goes through a link (a junction): a
+link that came in since stays, is named as NOT put back (exit 1), and what it leads to is not touched.
 Settings a program holds in memory come back when it writes them: close it before `keep --restore`. `end` stops this
 session's jobs first and says what could NOT be put back; the copy then stays on that PC, and its activity log says where.
 
@@ -641,7 +648,7 @@ one later than a second is marked slow. Host names in `net` come from this PC's 
 name looked up recently that resolved to that address, not a reverse lookup. In `mem --pool` the driver files of a tag
 are the running drivers whose file contains those four bytes: the likely owner, not proof. `freeze` suspends every
 thread; Windows does not mark such a window NOT RESPONDING (`windows` says SUSPENDED). `kill --pid` ends that one process; add
-`--tree` to include what it started. `boots` and `crashes --system` read the System log, which keeps a limited amount: they say how far back it reaches.
+`--tree` to include what it started (not what a program that has ended since had started: parent ids do not lead there). `boots` and `crashes --system` read the System log, which keeps a limited amount: they say how far back it reaches.
 
 <!-- topic: local | testing an app on the developer PC itself (-t local), without another PC -->
 ## An app on this PC (`-t local`)
@@ -679,15 +686,20 @@ Set `AGENTPROBE_TARGET=local` to leave the `-t` out, also for `run steps.txt`.
 
 With one target you can omit `-t`. When another PC connects while you work, commands without `-t` keep going to the
 PC you were using and say so in a `[...]` line (for half an hour after the last one; `end` and `reboot` always need
-the name then). When the PC you were using drops and another is connected, an unnamed command is refused rather
-than run there. `list` shows when each PC connected.
+the name then). When the PC the last command went to is away and another one is connected, an unnamed command is refused
+(exit 3) rather than run there, however long ago that was and also after agentprobe was restarted here. The answer names
+both: add the `-t <name>` it gives if the other PC is the one you want. `end` on a PC means that you are done with it.
+`list` shows when each PC connected.
 
 `-t <name>` picks one, `-t a,b` or `-t "LAB-*"` or `-t all` runs on many at once: identical results are printed once
 with the list of targets that produced them. `agentprobe name -t LAB-PC07 gpu-rig` gives a target a short name.
 A name stays with its PC. When it is away, `-t gpu-rig` says offline, and another PC that comes under that name is
 listed under one of its own with a note: ask the user which PC it is. If it is the same one (Windows was installed again), or takes its
 place, `agentprobe name -t <its name now> gpu-rig` gives it the name.
-`agentprobe list --all` also shows targets that went offline, with their last command. ADDRESS is the address
+`<name> is offline` or `is not connected` (exit 3): nothing was run. After a network break, sleep or a reboot the PC connects again by
+itself: wait and try again. If it stays away, or its session was ended, a person has to go there.
+`agentprobe list --all` also shows targets that went offline, with their last command; of those not seen since
+agentprobe's background process started it knows only the names. ADDRESS is the address
 the PC connects from; a PC with several network adapters is listed with its other addresses below the table, as it
 reports them now (a target sends them again when they change).
 STATE is about commands (`busy(1) 42m` = one has been running that long, `idle 12s` = the last one ended then, or the PC connected then and has run none,
@@ -698,7 +710,7 @@ without `-t` never go there.
 `agentprobe list` adds a line when a newer release exists (`agentprobe update`) or when a target runs another
 version than this PC (`agentprobe -t <name> update`: sends this PC's exe; the target restarts agentprobe and its
 session, approval and workspace carry over; settings this session changed are put back and captures stop, as with
-`elevate`). Tell the user instead of updating on your own: an update restarts
+`elevate`). When the target has the newer version, or is shared read-only, the line says what to do instead. Tell the user instead of updating on your own: an update restarts
 agentprobe's background process, and a command you are waiting for ends with exit 75 (fetch it with `result <#>`).
 Both commands hold back with exit 4 and an explanation while commands are running; `--force` is the user's call.
 `update --check` (with or without `-t`) only reports. If your shell is a pseudo-terminal on a Korean Windows and

@@ -47,6 +47,7 @@ internal static partial class Cli
         ["screenshot"] = ["thumb"],      // the dashboard's preview
         ["trace"] = ["debug"],           // trace's own counters
         ["stacks"] = ["rva", "pdbs"],    // sent with --symbols and --ms-symbols
+        ["watch"] = ["if-none"],         // sent by `run --watch`
         ["ls"] = ["recursive"],          // -r
         ["ps"] = ["name"],               // the name as an option
         ["display"] = ["display"],       // not taken: the tool says where the display's number goes instead
@@ -222,13 +223,15 @@ internal static partial class Cli
                 """
                 name [-t target] <new-name>
                   Gives a connected PC a name of your own: -t takes it from then on, and that PC keeps it. "" as the
-                  name takes it away again. A name has no spaces, commas or \ / : * ? " < > | and is not what -t reads
+                  name takes it away again. The name of a PC that is not connected can be given to another one that
+                  takes its place; the answer says so. A name has no spaces, commas or \ / : * ? " < > | and is not what -t reads
                   as something else (all, local, an address).
                 """,
                 """
                 name [-t 대상] <새 이름>
                   연결된 PC에 이름을 붙입니다. 그 뒤로 -t에 그 이름을 쓰고, 그 PC는 이 이름을 계속 가집니다. 이름으로 ""를
-                  주면 붙인 이름을 지웁니다. 이름에는 공백, 쉼표, \ / : * ? " < > | 를 쓸 수 없고, -t가 다르게 읽는 것
+                  주면 붙인 이름을 지웁니다. 연결되어 있지 않은 PC의 이름을 그 자리를 대신하는 다른 PC에 줄 수도 있으며,
+                  그러면 결과에서 알려 줍니다. 이름에는 공백, 쉼표, \ / : * ? " < > | 를 쓸 수 없고, -t가 다르게 읽는 것
                   (all, local, 주소)도 이름이 될 수 없습니다.
                 """)),
             ["push"] = new([], true, T(
@@ -344,6 +347,14 @@ internal static partial class Cli
     /// <summary>"Unknown command", with the commands whose names are close to what was typed.</summary>
     internal static string UnknownCommandText(string command)
     {
+        // Known, but not here: what starts these looks at the first word only.
+        if (command is "share" or "daemon" or "mcp")
+        {
+            return Util.Lang.P(
+                $"{command} has to be the first word after agentprobe, and takes neither -t nor --full: agentprobe {command}. Nothing was run.",
+                $"{command}은(는) agentprobe 바로 다음에 써야 하고 -t나 --full을 받지 않습니다: agentprobe {command}. 아무것도 실행하지 않았습니다.");
+        }
+
         static int Distance(string a, string b)
         {
             var d = new int[b.Length + 1];
@@ -423,6 +434,10 @@ internal static partial class Cli
 
         var args = ExtractGlobals(command, rest, ref target, ref full, ref outPath);
         var askedOut = outPath;
+
+        // -t "$pc" with an empty variable: without a word it would run on whatever PC is there.
+        if (target != null && target.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Length == 0)
+            throw new Util.UsageException($"-t was given without the name of a PC (\"{target}\"; `agentprobe list` has the names). Nothing was run.");
 
         // AGENTPROBE_TARGET names the PC for commands that run on one, when -t is not given: a piece of work then
         // keeps its target whatever else connects. (Not for `update`, where -t changes what is updated.)
@@ -615,7 +630,17 @@ internal static partial class Cli
         // What happens on this PC (a baseline picture to compare with) rather than on the target.
         if (await ClientSide.TryRunAsync(target, tool, args, outPath) is { } here)
         {
-            (here.code is 0 or 1 ? Console.Out : Console.Error).Write(here.text);
+            if (tool.Name == "stacks")
+            {
+                var limited = new OutputLimiter(tool.Name, full, VisibleControls.Out, VisibleControls.Error); // long like any other answer
+                limited.Write(here.text, here.code is not (0 or 1));
+                limited.Finish(here.code);
+            }
+            else
+            {
+                (here.code is 0 or 1 ? Console.Out : Console.Error).Write(here.text);
+            }
+
             return NothingSaved(here.code, tool.Name == "report" ? null : askedOut);
         }
 
@@ -663,7 +688,7 @@ internal static partial class Cli
             if (!Target.LocalSession.Takes(tool, toolArgs))
             {
                 // The same limits as for an answer that comes from a session.
-                var limiter = new OutputLimiter(tool.Name, full, quietOk: quietOk);
+                var limiter = new OutputLimiter(tool.Name, full, VisibleControls.Out, VisibleControls.Error, quietOk);
                 var (output, errors) = (new CallbackWriter(s => Limited(s, false)), new CallbackWriter(s => Limited(s, true)));
                 void Limited(string text, bool err)
                 {
@@ -1352,7 +1377,7 @@ internal static partial class Cli
         await pipe.FlushAsync();
 
         var several = req.Target is { } to && (to.Contains(',') || to.Contains('*') || to.Equals("all", StringComparison.OrdinalIgnoreCase));
-        var limiter = new OutputLimiter(tool, full || capture != null, quietOk: quietOk, several: several);
+        var limiter = new OutputLimiter(tool, full || capture != null, VisibleControls.Out, VisibleControls.Error, quietOk, several);
         var reader = new StreamReader(pipe, Encoding.UTF8);
         var code = 75;
         var gotExit = false;
@@ -1418,7 +1443,7 @@ internal static partial class Cli
         // Not running yet: start it detached (own hidden console, no inherited handles) and wait for its pipe.
         try
         {
-            Process.Start(new ProcessStartInfo(AppInfo.ExePath, "daemon") { UseShellExecute = true, WindowStyle = ProcessWindowStyle.Hidden })?.Dispose();
+            Process.Start(new ProcessStartInfo(AppInfo.ExePath, "daemon") { UseShellExecute = true, WindowStyle = ProcessWindowStyle.Hidden, WorkingDirectory = Daemon.HomeFolder })?.Dispose();
         }
         catch (System.ComponentModel.Win32Exception)
         {
@@ -1800,7 +1825,7 @@ internal static partial class Setup
 
     private static bool Netsh(string arguments)
     {
-        using var p = Process.Start(new ProcessStartInfo("netsh.exe", arguments) { UseShellExecute = false, CreateNoWindow = true });
+        using var p = Process.Start(new ProcessStartInfo(AppInfo.WindowsProgram("netsh.exe"), arguments) { UseShellExecute = false, CreateNoWindow = true });
         p!.WaitForExit();
         return p.ExitCode == 0;
     }

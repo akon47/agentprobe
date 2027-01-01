@@ -129,6 +129,7 @@ internal static class SessionNotes
             followed.Add(entry);
         }
 
+        ctx.Runtime.Audit.Write($"follow {path} --grep {Format.Clip(patternText, 80)}"); // its lines leave the PC, as with `read`
         ctx.Out.WriteLine($"following {path}" + (wild ? $" ({existing.Count} file{(existing.Count == 1 ? "" : "s")} now{(more.Count > 0 ? $", the ones written last; {more.Count} more, written longer ago, are NOT followed unless they are written to again" : "")}; ones made later are followed too)" : existing.Count == 0 ? " (it does not exist yet: it is followed from its first line once it does)" : "") +
                           $": lines written from now on that match /{patternText}/ are added to the answers of your next commands. `follow --off` stops it.");
         return Task.FromResult(0);

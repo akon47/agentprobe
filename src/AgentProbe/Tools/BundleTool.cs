@@ -25,6 +25,8 @@ internal static class BundleTools
     {
         var a = ArgParser.Parse(args, "no-dumps", "no-screens");
         var name = a.Positionals.FirstOrDefault();
+        var bare = name != null && name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? name[..^4] : name; // only that: My.App is a whole name
+        if (bare != null) bare = Path.GetFileName(bare);
         var since = a.GetDuration("since") ?? TimeSpan.FromHours(1);
         var from = DateTime.UtcNow - since;
         var most = (long)Math.Clamp(a.GetInt("max", 300), 1, 4000) << 20;
@@ -32,7 +34,7 @@ internal static class BundleTools
         foreach (var l in (a.Get("logs") ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
         {
             var path = ctx.Runtime.ResolvePath(Environment.ExpandEnvironmentVariables(l));
-            if (!File.Exists(path) && !Directory.Exists(path)) return ctx.Fail($"bundle: --logs {path} does not exist on the target. Nothing was collected.");
+            if (!File.Exists(path) && !Directory.Exists(path)) return ctx.Fail($"bundle: --logs {PathLook.NotThere(path)} Nothing was collected.");
             logs.Add(path);
         }
 
@@ -104,47 +106,80 @@ internal static class BundleTools
             // ---- files: logs, and dumps
             var files = new List<(string path, string to, string why)>();
             foreach (var f in ctx.Runtime.Followed.SelectMany(f => f.Cursors.Keys).ToList()) files.Add((f, "logs", "followed"));
-            var options = new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true };
+            var left = new List<string>();
             foreach (var l in logs)
             {
-                if (File.Exists(l)) files.Add((l, "logs", "--logs"));
-                else files.AddRange(new DirectoryInfo(l).EnumerateFiles("*", options).Where(f => f.LastWriteTimeUtc >= from).Select(f => (f.FullName, Path.Combine("logs", Path.GetRelativePath(l, f.DirectoryName!)), "--logs")));
+                if (File.Exists(l))
+                {
+                    files.Add((l, "logs", "--logs"));
+                    continue;
+                }
+
+                var (unreadable, links) = (new List<string>(), new List<string>());
+                try
+                {
+                    files.AddRange(FileTools.Walk(l, true, unreadable, links).OfType<FileInfo>().Where(f => FileTools.Fresh(f).writtenUtc >= from).Select(f => (f.FullName, Path.Combine("logs", Path.GetRelativePath(l, f.DirectoryName!)), "--logs")));
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    left.Add($"{l}: could not be read: {ex.Message}");
+                }
+
+                left.AddRange(unreadable.Select(d => $"{d}\\: the folder could not be read"));
+                left.AddRange(links.Select(d => $"{d}\\: a link to another folder, not followed"));
             }
 
             if (!a.Flag("no-dumps"))
             {
                 var places = new[] { Path.Combine(ctx.Runtime.WorkDir, "hangs"), ctx.Runtime.WorkDir, Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "CrashDumps") };
                 foreach (var place in places.Where(Directory.Exists))
-                    files.AddRange(new DirectoryInfo(place).EnumerateFiles("*.dmp").Where(f => f.LastWriteTimeUtc >= from && (name == null || int.TryParse(name, out _) || f.Name.Contains(Path.GetFileNameWithoutExtension(name), StringComparison.OrdinalIgnoreCase))).Select(f => (f.FullName, "dumps", "written in that time")));
+                    files.AddRange(new DirectoryInfo(place).EnumerateFiles("*.dmp").Where(f => f.LastWriteTimeUtc >= from && (bare == null || int.TryParse(bare, out _) || f.Name.Contains(bare, StringComparison.OrdinalIgnoreCase))).Select(f => (f.FullName, "dumps", "written in that time")));
             }
 
-            var left = new List<string>();
             long total = 0;
-            foreach (var (path, to, why) in files.DistinctBy(f => f.path, StringComparer.OrdinalIgnoreCase).Where(f => File.Exists(f.path)).OrderBy(f => new FileInfo(f.path).Length))
+            var sized = new List<(string path, string to, string why, long size)>();
+            foreach (var (path, to, why) in files.DistinctBy(f => f.path, StringComparer.OrdinalIgnoreCase))
+            {
+                try
+                {
+                    sized.Add((path, to, why, new FileInfo(path).Length));
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    left.Add($"{path}: {(ex is FileNotFoundException ? "is gone (it was there a moment ago, or when it was followed)" : "could not be read: " + ex.Message)}");
+                }
+            }
+
+            foreach (var (path, to, why, size) in sized.OrderBy(f => f.size))
             {
                 ctx.Ct.ThrowIfCancellationRequested();
-                var size = new FileInfo(path).Length;
                 if (total + size > most)
                 {
                     left.Add($"{path} ({Format.Bytes(size)}): more than --max allows; `pull` fetches it");
                     continue;
                 }
 
+                string? partial = null;
                 try
                 {
                     var target = Path.Combine(folder, to);
                     Directory.CreateDirectory(target);
                     var file = Path.Combine(target, Path.GetFileName(path));
                     for (var n = 2; File.Exists(file); n++) file = Path.Combine(target, $"{Path.GetFileNameWithoutExtension(path)}-{n}{Path.GetExtension(path)}");
-                    await using var source = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete); // a program still writes its log
-                    await using var copy = File.Create(file);
-                    await source.CopyToAsync(copy, ctx.Ct);
+                    await using (var source = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)) // a program still writes its log
+                    await using (var copy = File.Create(file))
+                    {
+                        partial = file;
+                        await source.CopyToAsync(copy, ctx.Ct);
+                    }
+
                     total += size;
                     index.Add($"{Path.GetRelativePath(folder, file),-22} {path} ({Format.Bytes(size)}, {why})");
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                 {
                     left.Add($"{path}: could not be read: {ex.Message}");
+                    if (partial != null) File.Delete(partial); // what is left out is not in it by half
                 }
             }
 
@@ -155,7 +190,7 @@ internal static class BundleTools
             foreach (var l in index) ctx.Out.WriteLine(l);
             foreach (var l in left) ctx.Out.WriteLine("LEFT OUT " + l);
 
-            var zipName = $"{Environment.MachineName}{(name != null ? "-" + Path.GetFileNameWithoutExtension(name) : "")}-{DateTime.Now:MMdd-HHmmss}.zip";
+            var zipName = $"{Environment.MachineName}{(bare != null ? "-" + bare : "")}-{DateTime.Now:MMdd-HHmmss}.zip";
             var made = Path.Combine(Path.GetTempPath(), AppInfo.Name, zipName);
             ZipFile.CreateFromDirectory(folder, made, CompressionLevel.Optimal, false);
             ctx.Runtime.Audit.Write($"bundle: {index.Count} items sent to the developer PC ({Format.Bytes(new FileInfo(made).Length)})");

@@ -538,9 +538,7 @@ internal sealed class TargetRuntime
                      {
                          var running = Jobs.List().Where(j => j.ExitCode == null).ToList();
                          jobsRan = running.Count > 0;
-                         Jobs.KillAll();
-                         foreach (var j in running)
-                             if (!j.Process.WaitForExit(2000)) jobsLeft.Add($"{j.Name ?? "job " + j.Id} (pid {j.Pid})");
+                         jobsLeft.AddRange(Jobs.KillAll()); // it waits for them to end
                      },
                      () => undone.AddRange(RunUndoNow(jobsStillRun: false, failed)), // settings that were remembered (`keep`)
                      () => TryAgainLater(failed),
@@ -588,7 +586,7 @@ internal sealed class TargetRuntime
 /// <summary>What <see cref="TargetRuntime.Cleanup"/> did.</summary>
 /// <param name="PutBack">The changes of this session that were reverted.</param>
 /// <param name="NotPutBack">The ones that could not be, each with the reason.</param>
-/// <param name="JobsLeft">Jobs that were told to stop and still ran two seconds later.</param>
+/// <param name="JobsLeft">Jobs that were told to stop and of which something still ran two seconds later.</param>
 /// <param name="HadWorkDir">The session had made a scratch folder.</param>
 /// <param name="WorkDirLeft">Why that folder is still there, or null when it is gone.</param>
 internal sealed record EndOfSession(List<string> PutBack, List<string> NotPutBack, List<string> JobsLeft, bool HadWorkDir, string? WorkDirLeft);

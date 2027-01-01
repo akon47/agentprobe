@@ -61,9 +61,21 @@ internal sealed partial class Daemon
     private readonly CancellationTokenSource _stop = new();
     private readonly object _logGate = new();
     private Identity _identity = null!;
-    private Dictionary<string, string> _labels = new();
+    private readonly Dictionary<string, string> _labels = new();
+    private readonly DateTime _startedUtc = DateTime.UtcNow;
+    private readonly StateFile _labelsFile, _knownKeysFile, _namesFile, _lastFile;
+    private string? _keyReplaced; // where this PC's old key was put, when it was no use any more and this process made a new one
 
-    private static string LabelsPath => Path.Combine(AppInfo.StateDir, "labels.json");
+    private Daemon()
+    {
+        _labelsFile = new StateFile("labels.json", Log);
+        _knownKeysFile = new StateFile("known-targets.json", Log);
+        _namesFile = new StateFile("target-names.json", Log);
+        _lastFile = new StateFile("last-target.json", Log);
+    }
+
+    /// <summary>The folder this process runs in: Windows lets nobody delete or rename the one it was started from while it is there.</summary>
+    internal static string HomeFolder => Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
 
     private static string LogPath => Path.Combine(AppInfo.StateDir, "daemon.log");
 
@@ -87,6 +99,14 @@ internal sealed partial class Daemon
 
         using var single = new Mutex(true, $"Local\\{AppInfo.PipeName}-daemon", out var created);
         if (!created) return 0; // already running
+        try
+        {
+            Environment.CurrentDirectory = HomeFolder;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            // it stays where it is
+        }
 
         var d = new Daemon();
         try
@@ -105,10 +125,9 @@ internal sealed partial class Daemon
     private async Task ServeAsync()
     {
         Directory.CreateDirectory(AppInfo.StateDir);
-        _identity = Identity.LoadOrCreate(Path.Combine(AppInfo.StateDir, "controller.key"));
-        LoadLabels();
-        LoadKnownKeys();
-        LoadNames();
+        _identity = Identity.LoadOrCreate(Path.Combine(AppInfo.StateDir, "controller.key"), out _keyReplaced);
+        if (_keyReplaced != null) Log($"this PC's key could not be used and is kept as {_keyReplaced}; the new one has to be allowed on every PC again");
+        ReadState(patient: true);
         Updater.CleanupOld();
         TakeOverFromUpdate();
 
@@ -143,7 +162,7 @@ internal sealed partial class Daemon
                 if (info.Exists && info.Length > 2 * 1024 * 1024) File.Delete(LogPath);
                 File.AppendAllText(LogPath, $"{DateTime.Now:yyyy-MM-dd HH:mm:ss} {message}{Environment.NewLine}");
             }
-            catch (IOException)
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
                 // logging must never take the daemon down
             }
@@ -165,6 +184,12 @@ internal sealed partial class Daemon
             {
                 return;
             }
+            catch (SocketException)
+            {
+                // One connection went away (was reset) before it was taken: anybody can do that, and it is no reason to stop.
+                await Task.Delay(20);
+                continue;
+            }
 
             _ = Task.Run(() => ServeTargetAsync(tcp));
         }
@@ -172,9 +197,10 @@ internal sealed partial class Daemon
 
     private async Task ServeTargetAsync(TcpClient tcp)
     {
-        var remote = (tcp.Client.RemoteEndPoint as IPEndPoint)?.Address ?? IPAddress.None;
+        var remote = IPAddress.None;
         try
         {
+            remote = (tcp.Client.RemoteEndPoint as IPEndPoint)?.Address ?? IPAddress.None;
             tcp.NoDelay = true;
             tcp.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true);
             SecureChannel channel;
@@ -273,6 +299,7 @@ internal sealed partial class Daemon
         var machineId = conn.MachineId;
         lock (_targets)
         {
+            ReadState(); // a file that was held by another program when this process started
             if (conn.IsLocal)
             {
                 conn.RecordKey = conn.DisplayName = Target.LocalSession.Name;
@@ -321,10 +348,20 @@ internal sealed partial class Daemon
             conn.Label = _labels.GetValueOrDefault(key) ?? (string.IsNullOrEmpty(targetLabel) ? null : targetLabel);
 
             // Addressable name: label, else machine name; made unique against other PCs.
-            var name = UniqueName(conn.Label ?? conn.Machine, key);
+            var asked = conn.Label ?? conn.Machine;
+            var isNew = !_names.ContainsKey(key);
+            var name = UniqueName(asked, key);
             conn.DisplayName = name;
-            Remember(key, name, conn.Label ?? conn.Machine);
-            if (conn.KeyNote != null)
+            Remember(key, name, asked);
+            if (conn.KeyNote == null && isNew && AwayUnder(asked, conn.Machine, machineId) is { } away)
+            {
+                // Another id and another key: another PC, or that one with Windows installed again. Only a person knows.
+                conn.KeyNote = (
+                    $"[{name} ({conn.Machine}) is new here. It came with the {(name.Equals(asked, StringComparison.OrdinalIgnoreCase) ? "machine name" : "name")} of {away}, a PC known here that is not connected, and is NOT treated as {away}. If the person there confirms that it is the same PC (Windows was installed again) or takes its place: agentprobe -t {name} name {away}]",
+                    $"[{name}({conn.Machine})은(는) 처음 보는 PC입니다. 여기서 아는, 지금 연결되어 있지 않은 PC인 {away}의 {(name.Equals(asked, StringComparison.OrdinalIgnoreCase) ? "컴퓨터 이름" : "이름")}(으)로 연결했지만 {away}(으)로 취급하지 않습니다. 그 PC 앞의 사용자가 같은 PC(Windows를 다시 설치함)이거나 그 PC를 대신한다고 확인하면: agentprobe -t {name} name {away}]");
+                Log($"{name}: new, under the name of {away}, which is not connected");
+            }
+            else if (conn.KeyNote != null)
             {
                 var before = _labels.GetValueOrDefault(machineId) ?? _targets.GetValueOrDefault(machineId)?.Name ?? _names.GetValueOrDefault(machineId) ?? conn.Machine;
                 conn.KeyNote = (
@@ -494,43 +531,58 @@ internal sealed partial class Daemon
             ? (ko ? "아직 실행 중입니다. 작업 표시줄의 그 창을 닫아 끝내세요. " : "still running: close its window in the taskbar to end it. ") : "") + said.ToString().Trim().Replace("session ended: ", "ended: ", StringComparison.Ordinal) + "\n");
     }
 
-    private void LoadLabels()
-    {
-        try
-        {
-            if (File.Exists(LabelsPath))
-                _labels = JsonSerializer.Deserialize(File.ReadAllText(LabelsPath), JsonCtx.Default.DictionaryStringString) ?? new();
-        }
-        catch (Exception ex) when (ex is IOException or JsonException)
-        {
-            _labels = new();
-        }
-    }
-
     // The key each PC had (by record key), only for PCs that keep theirs between sessions (0.11 and later).
-    private Dictionary<string, string> _knownKeys = new();
+    private readonly Dictionary<string, string> _knownKeys = new();
 
-    private static string KnownKeysPath => Path.Combine(AppInfo.StateDir, "known-targets.json");
-
-    private void LoadKnownKeys()
+    /// <summary>
+    /// Reads what earlier processes kept: names, keys, the PC in use. What this process knows already wins. A file that
+    /// cannot be read now is read when a PC connects or is named; until then what it holds is not known.
+    /// </summary>
+    private void ReadState(bool patient = false)
     {
-        try
+        lock (_targets)
         {
-            if (File.Exists(KnownKeysPath))
-                _knownKeys = JsonSerializer.Deserialize(File.ReadAllText(KnownKeysPath), JsonCtx.Default.DictionaryStringString) ?? new();
-        }
-        catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException)
-        {
-            _knownKeys = new();
-            Log("the known target keys could not be read: " + ex.Message);
+            _labelsFile.Read((key, name) => _labels.TryAdd(key, name), patient);
+            _knownKeysFile.Read((key, fingerprint) => _knownKeys.TryAdd(key, fingerprint), patient);
+            _namesFile.Read((key, value) =>
+            {
+                var parts = value.Split('|'); // a name cannot hold one
+                if (_names.TryAdd(key, parts[0])) _nameBases[key] = parts[^1];
+            }, patient);
+            ReadLast(patient);
         }
     }
+
+    /// <summary>What `list` says about files of names and keys that are damaged or cannot be read: a name that is gone must not go unexplained.</summary>
+    private string StateNotes(bool ko)
+    {
+        var sb = new StringBuilder();
+        foreach (var (file, what, whatKo) in new[]
+                 {
+                     (_labelsFile, "the names given to PCs", "PC에 붙인 이름"),
+                     (_knownKeysFile, "which key each PC had, so another PC under the same id is not noticed", "각 PC의 키(그래서 같은 ID의 다른 PC를 알아채지 못함)"),
+                     (_namesFile, "the names PCs had here", "PC들이 쓰던 이름"),
+                 })
+        {
+            if (file.Damaged)
+                sb.Append(ko ? $"{file.Name} 파일이 손상되어 잃은 것: {whatKo}. 원본은 {file.Name}.damaged로 남겼습니다 ({AppInfo.StateDir}).\n" : $"{file.Name} was damaged. Lost: {what}. It is kept as {file.Name}.damaged in {AppInfo.StateDir}.\n");
+            else if (file.Unread)
+                sb.Append(ko ? $"{AppInfo.StateDir}의 {file.Name} 파일을 지금 읽을 수 없어 알 수 없는 것: {whatKo}.\n" : $"{file.Name} in {AppInfo.StateDir} cannot be read right now. Not known until it can: {what}.\n");
+        }
+
+        return sb.ToString() + KeyNotes(ko);
+    }
+
+    /// <summary>This PC has a new key because the old one was no use any more: every approval has to be given again.</summary>
+    private string KeyNotes(bool ko) => _keyReplaced == null ? "" : ko
+        ? $"이 PC의 키가 바뀌었습니다: 이전 키 파일을 쓸 수 없었습니다 ({_keyReplaced}(으)로 남김). 이 PC를 허용했던 PC마다 새 키 {_identity.Fingerprint}을(를) 다시 허용해야 합니다.\n"
+        : $"This PC's key has changed: the old key file could not be used (kept as {_keyReplaced}). Every PC that allowed this one has to allow the new key {_identity.Fingerprint}.\n";
 
     private void SaveKnownKeys()
     {
         try
         {
-            File.WriteAllText(KnownKeysPath, JsonSerializer.Serialize(_knownKeys, JsonCtx.Default.DictionaryStringString));
+            _knownKeysFile.Save(_knownKeys);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -541,29 +593,8 @@ internal sealed partial class Daemon
     // The name each PC had here (by record key), kept across a restart of this process. Two PCs that share a machine
     // name are LAB-PC01 and LAB-PC01-2: after an update of this PC's agentprobe they must not swap those names by
     // the order in which they happen to come back, or -t LAB-PC01-2 would reach the other PC.
-    private Dictionary<string, string> _names = new();
+    private readonly Dictionary<string, string> _names = new();
     private readonly Dictionary<string, string> _nameBases = new(); // what each was made from (LAB-PC01 of LAB-PC01-2): a PC that calls itself something else now gets a new one
-
-    private static string NamesPath => Path.Combine(AppInfo.StateDir, "target-names.json");
-
-    private void LoadNames()
-    {
-        try
-        {
-            if (!File.Exists(NamesPath)) return;
-            foreach (var (key, value) in JsonSerializer.Deserialize(File.ReadAllText(NamesPath), JsonCtx.Default.DictionaryStringString) ?? new())
-            {
-                var parts = value.Split('|'); // a name cannot hold one
-                _names[key] = parts[0];
-                _nameBases[key] = parts[^1];
-            }
-        }
-        catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException)
-        {
-            _names = new();
-            Log("the target names could not be read: " + ex.Message);
-        }
-    }
 
     private void Remember(string key, string name, string madeFrom)
     {
@@ -578,7 +609,7 @@ internal sealed partial class Daemon
         try
         {
             var both = _names.ToDictionary(n => n.Key, n => n.Value + "|" + _nameBases.GetValueOrDefault(n.Key, n.Value));
-            File.WriteAllText(NamesPath, JsonSerializer.Serialize(both, JsonCtx.Default.DictionaryStringString));
+            _namesFile.Save(both);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -589,6 +620,16 @@ internal sealed partial class Daemon
     /// <summary>Is the name one that another PC has here (given by a person, or its own), which is not connected now?</summary>
     private bool NamedElsewhere(string name, string key) =>
         _labels.Concat(_names).Any(l => l.Key != key && _knownKeys.ContainsKey(l.Key) && l.Value.Equals(name, StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>The PC known here and not connected that had this name, or was given a name of its own and has this machine name; null when there is none.</summary>
+    /// <param name="machineId">The id of the PC that comes with it: the same id with another key is told apart in <see cref="Register"/>.</param>
+    private string? AwayUnder(string name, string machine, string machineId)
+    {
+        bool Other(string key) => key.Split(':')[0] != machineId;
+        if (_labels.Concat(_names).FirstOrDefault(l => Other(l.Key) && _knownKeys.ContainsKey(l.Key) && l.Value.Equals(name, StringComparison.OrdinalIgnoreCase)) is { Key: { } key }
+            && _targets.GetValueOrDefault(key) is not { Online: true }) return name;
+        return _targets.Values.FirstOrDefault(r => !r.Online && !r.IsLocal && Other(r.Key) && r.Machine.Equals(machine, StringComparison.OrdinalIgnoreCase))?.Name;
+    }
 
     /// <summary>
     /// What a PC's name may hold, from what it or a person gave: nothing a file name cannot hold, no spaces or
@@ -634,6 +675,7 @@ internal sealed partial class Daemon
         lock (_targets)
         {
             if (!_targets.TryGetValue(key, out var record)) return ko ? "그런 PC가 없습니다" : "no such target";
+            ReadState();
             label = string.IsNullOrWhiteSpace(label) ? null : label.Trim();
             if (label != null && TargetName(label) != label)
             {
@@ -644,17 +686,27 @@ internal sealed partial class Daemon
             // (Its own machine name a person may give it, also when another PC has the same one.)
             if (label != null && !label.Equals(record.Machine, StringComparison.OrdinalIgnoreCase) && ReachedAs(label, key) is { } reached)
                 return ko ? $"{label}은(는) 연결된 다른 PC({reached.Name})의 컴퓨터 이름입니다" : $"{label} is the machine name of another connected PC ({reached.Name})";
-            if (label != null && _targets.Values.FirstOrDefault(r => r != record && r.Name.Equals(label, StringComparison.OrdinalIgnoreCase)) is { } holder)
+            // The name of a PC that is not connected: "it is the same PC", or "it takes its place", said by a person.
+            var holder = label == null ? null : _targets.Values.FirstOrDefault(r => r != record && r.Name.Equals(label, StringComparison.OrdinalIgnoreCase));
+            if (holder is { Online: true }) return ko ? $"{label}은(는) 이미 다른 PC의 이름입니다" : $"another target is already called {label}";
+
+            // Saved first: a name that could not be kept is not given, here or when the PC connects again.
+            var labels = _labels.Where(l => label == null || !l.Value.Equals(label, StringComparison.OrdinalIgnoreCase)).ToDictionary();
+            if (label == null) labels.Remove(machineId);
+            else labels[machineId] = label;
+            try
             {
-                // The name of a PC with the same machine id that is not connected: "it is the same PC", said by a person.
-                if (holder.Online || holder.MachineId != record.MachineId) return ko ? $"{label}은(는) 이미 다른 PC의 이름입니다" : $"another target is already called {label}";
-                _targets.TryRemove(holder.Key, out _);
+                _labelsFile.Save(labels);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                return ko ? $"이름을 저장하지 못해 아무것도 바꾸지 않았습니다: {ex.Message}" : $"the name could not be saved, so nothing was changed: {ex.Message}";
             }
 
             if (label != null)
             {
-                // Known by its kept name alone since this process started: a person may give that name away, but not without being told.
-                if (_labels.Concat(_names).Any(l => l.Key != key && l.Key.Split(':')[0] != record.MachineId && _knownKeys.ContainsKey(l.Key) && l.Value.Equals(label, StringComparison.OrdinalIgnoreCase)))
+                // A person may give the name of a PC that is away to another one, but not without being told.
+                if ((holder != null && holder.MachineId != record.MachineId) || _labels.Concat(_names).Any(l => l.Key != key && l.Key.Split(':')[0] != record.MachineId && _knownKeys.ContainsKey(l.Key) && l.Value.Equals(label, StringComparison.OrdinalIgnoreCase)))
                 {
                     note = ko
                         ? $"[{label}은(는) 지금 연결되어 있지 않은 다른 PC의 이름이었습니다. 그 PC는 다시 연결되면 다른 이름을 받습니다]"
@@ -662,25 +714,129 @@ internal sealed partial class Daemon
                     Log($"{label}: the name was taken from a PC that is not connected");
                 }
 
-                foreach (var other in _labels.Where(l => l.Key != key && l.Value.Equals(label, StringComparison.OrdinalIgnoreCase)).Select(l => l.Key).ToList()) _labels.Remove(other);
+                if (holder != null) _targets.TryRemove(holder.Key, out _);
                 foreach (var other in _names.Where(l => l.Key != key && l.Value.Equals(label, StringComparison.OrdinalIgnoreCase)).Select(l => l.Key).ToList()) _names.Remove(other);
             }
 
-            if (label == null) _labels.Remove(machineId);
-            else _labels[machineId] = label;
-            File.WriteAllText(LabelsPath, JsonSerializer.Serialize(_labels, JsonCtx.Default.DictionaryStringString));
+            _labels.Clear();
+            foreach (var (other, given) in labels) _labels[other] = given;
 
-            // Without a name of its own it is called by its machine name again, which another PC may have by now.
-            record.Name = label ?? UniqueName(record.Machine, key);
-            Remember(key, record.Name, label ?? record.Machine);
+            // Without a name given here it is called what it calls itself again (`share --name`, else its machine name),
+            // which another PC may have by now.
+            var own = label ?? (record.Connection?.Info.GetValueOrDefault("label") is { Length: > 0 } itsOwn ? itsOwn : record.Machine);
+            record.Name = label ?? UniqueName(own, key);
+            Remember(key, record.Name, own);
             if (record.Connection != null)
             {
-                record.Connection.Label = label;
+                record.Connection.Label = own == record.Machine ? label : own;
                 if (label != null) record.Connection.KeyNote = null; // somebody has decided what this PC is
                 record.Connection.DisplayName = record.Name;
             }
 
             return "";
+        }
+    }
+
+    // The PC the last command went to, named or not, kept on disk: a command that names none never goes to another one
+    // without a word, whatever happened in between (this process started again, that PC is away, hours have passed).
+    private (string Key, string Name, DateTime Utc) _last = ("", "", default);
+    private DateTime _lastSavedUtc;
+
+    private void ReadLast(bool patient)
+    {
+        var kept = new Dictionary<string, string>();
+        _lastFile.Read((key, value) => kept[key] = value, patient);
+        if (_last.Key.Length == 0 && kept.GetValueOrDefault("key") is { Length: > 0 } id)
+            _last = (id, kept.GetValueOrDefault("name", "?"), long.TryParse(kept.GetValueOrDefault("utc"), out var ticks) && ticks > 0 && ticks <= DateTime.UtcNow.Ticks ? new DateTime(ticks, DateTimeKind.Utc) : default);
+    }
+
+    /// <summary>A command goes to this one PC, or has just ended there.</summary>
+    private void InUse(TargetConnection t)
+    {
+        if (t.IsLocal || t.Ended) return;
+        lock (_targets)
+        {
+            var now = DateTime.UtcNow;
+            if (_implicitKey == t.RecordKey) _implicitUtc = now;
+            var known = _last.Key == t.RecordKey && _last.Name == t.DisplayName;
+            _last = (t.RecordKey, t.DisplayName, now);
+            if (!known || now - _lastSavedUtc > TimeSpan.FromMinutes(1)) SaveLast();
+        }
+    }
+
+    /// <summary>The session on that PC was ended: whoever did that is done with it.</summary>
+    private void NoLongerInUse(TargetConnection t)
+    {
+        lock (_targets)
+        {
+            if (_implicitKey == t.RecordKey) _implicitKey = "";
+            if (_last.Key != t.RecordKey) return;
+            _last = ("", "", default);
+            SaveLast();
+        }
+    }
+
+    private void SaveLast()
+    {
+        ReadLast(patient: false); // a file that could not be read so far: what is known now replaces what it says
+        try
+        {
+            _lastFile.Save(_last.Key.Length == 0 ? new() : new() { ["key"] = _last.Key, ["name"] = _last.Name, ["utc"] = _last.Utc.Ticks.ToString(CultureInfo.InvariantCulture) });
+            _lastSavedUtc = _last.Utc;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Log("the PC in use could not be saved: " + ex.Message);
+        }
+    }
+
+    /// <summary>Does -t ask for as many as there are (all, a wildcard)? One that is found that way was not chosen.</summary>
+    private static bool AsksForAny(string? spec) => spec != null && (spec.Contains('*') || spec.Split(',', StringSplitOptions.TrimEntries).Contains("all"));
+
+    private static string Ago(DateTime utc, bool ko) => utc == default ? "" : ko ? $"{Format.Duration(DateTime.UtcNow - utc)} 전" : $"{Format.Duration(DateTime.UtcNow - utc)} ago";
+
+    /// <summary>Why a PC that is known here cannot be reached, and whether to wait for it or to ask somebody.</summary>
+    private static string OfflineText(TargetRecord r, bool ko)
+    {
+        var last = r.LastCommand.Length > 0 ? (ko ? $", 마지막 명령: {Format.Clip(r.LastCommand, 80)}" : $"; last command: {Format.Clip(r.LastCommand, 80)}") : "";
+        if (r.Connection is { Ended: true })
+        {
+            return ko
+                ? $"{r.Name}은(는) 연결이 끊겨 있습니다 ({Ago(r.LastSeenUtc, ko)}에 `end`로 세션을 끝냈습니다{last}). 아무것도 실행하지 않았습니다. 다시 쓰려면 그 PC에서 agentprobe.exe를 실행하고 \"이 PC 공유\"를 골라야 합니다."
+                : $"{r.Name} is offline (its session was ended with `end` {Ago(r.LastSeenUtc, ko)}{last}). Nothing was run. To use it again a person has to run agentprobe.exe there and pick \"Share this PC\".";
+        }
+
+        return ko
+            ? $"{r.Name}은(는) 연결이 끊겨 있습니다 ({Ago(r.LastSeenUtc, ko)}에 마지막으로 연결됨{last}). 아무것도 실행하지 않았습니다. {ComesBack(ko)}"
+            : $"{r.Name} is offline (last seen {Ago(r.LastSeenUtc, ko)}{last}). Nothing was run. {ComesBack(ko)}";
+    }
+
+    private static string ComesBack(bool ko) => ko
+        ? "네트워크가 잠깐 끊겼거나 재부팅 중이면 스스로 다시 연결됩니다. 잠시 뒤 다시 시도하세요. 계속 연결되지 않으면 그 PC가 켜져 있고 agentprobe가 실행 중인지 사람이 확인해야 합니다."
+        : "After a break in the network, sleep or a reboot it connects again by itself: wait a moment and try again. If it stays away, a person has to look whether that PC is on and agentprobe still runs there.";
+
+    /// <summary>The same for a PC that this process knows by its kept name alone.</summary>
+    private string NotSeenText(string name, bool ko) => ko
+        ? $"{name}은(는) 연결되어 있지 않습니다 (여기서 아는 PC의 이름이며, {Ago(_startedUtc, ko)} 백그라운드 프로세스가 시작된 뒤로는 연결된 적이 없습니다). 아무것도 실행하지 않았습니다. {ComesBack(ko)}"
+        : $"{name} is not connected (it is the name of a PC known here, not seen since agentprobe's background process started {Ago(_startedUtc, ko)}). Nothing was run. {ComesBack(ko)}";
+
+    /// <summary>With no PC connected: what to say about the one that was meant, when it is known here; null when it is not.</summary>
+    private string? AwayText(string[] parts, bool ko)
+    {
+        lock (_targets)
+        {
+            var offline = _targets.Values.Where(r => !r.Online && !r.IsLocal).OrderByDescending(r => r.LastSeenUtc).ToList();
+            foreach (var part in parts)
+            {
+                if (offline.FirstOrDefault(r => r.Name.Equals(part, StringComparison.OrdinalIgnoreCase)) is { } named) return OfflineText(named, ko);
+                if (NamedElsewhere(part, "")) return NotSeenText(part, ko);
+                if (offline.FirstOrDefault(r => r.Machine.Equals(part, StringComparison.OrdinalIgnoreCase) || r.Address == part) is { } machine) return OfflineText(machine, ko);
+            }
+
+            if (parts.Length > 0 && !AsksForAny(string.Join(',', parts))) return null;
+            if ((parts.Length == 0 ? offline.FirstOrDefault(r => r.Key == _last.Key) : null) is { } inUse) return OfflineText(inUse, ko);
+            if (parts.Length == 0 && _last.Key.Length > 0) return NotSeenText(_names.GetValueOrDefault(_last.Key, _last.Name), ko);
+            return offline.Count > 0 ? OfflineText(offline[0], ko) : null;
         }
     }
 
@@ -708,9 +864,15 @@ internal sealed partial class Daemon
         // never run on the PC somebody works on.
         var online = _targets.Values.Where(r => r.Online && !r.IsLocal).OrderBy(r => r.Name, StringComparer.OrdinalIgnoreCase).ToList();
         var parts = (spec ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (spec != null && parts.Length == 0)
+        {
+            error = L($"-t was given without the name of a PC (\"{spec}\"). Nothing was run.", $"-t에 PC 이름이 없습니다 (\"{spec}\"). 아무것도 실행하지 않았습니다.");
+            return [];
+        }
+
         if (online.Count == 0 && !parts.Any(Target.LocalSession.IsName))
         {
-            error = L(
+            error = AwayText(parts, ko) ?? KeyNotes(ko) + L(
                 "No target PC is connected. Nothing was run. A person has to do this at the PC to test (an agent asks its user):\n" +
                 $"run agentprobe.exe there (same network or VPN), pick \"Share this PC\", and allow {Environment.MachineName} (key {_identity.Fingerprint}).\n" +
                 $"If it does not find this PC, start it there as: agentprobe share <one of: {string.Join(", ", LocalAddresses().Select(a => a.Split(' ')[0]))}>, or let the user run `agentprobe setup` here once (it opens the firewall port and asks for administrator rights).\n" +
@@ -722,20 +884,23 @@ internal sealed partial class Daemon
             return [];
         }
 
-        if (string.IsNullOrEmpty(spec))
+        if (spec == null)
         {
             var remembered = inUseCounts && _implicitKey.Length > 0 && DateTime.UtcNow - _implicitUtc < ImplicitFor;
             if (online.Count == 1)
             {
-                // The PC that unnamed commands were going to is gone and another one is the only one left: the
-                // work in progress must not move to it without anyone saying so.
-                if (remembered && online[0].Key != _implicitKey)
+                // The PC in use is gone and another one is the only one left: the work must not move to it without
+                // anyone saying so, `end` and `reboot` least of all.
+                lock (_targets)
                 {
-                    var gone = _targets.Values.FirstOrDefault(r => r.Key == _implicitKey)?.Name ?? "the target in use";
-                    error = L(
-                        $"{gone}, the target in use without -t until now, is not connected any more; {online[0].Name} is. Nothing was run. To run there, name it: -t {online[0].Name}",
-                        $"지금까지 -t 없이 쓰던 {gone}의 연결이 끊겼고, 연결된 PC는 {online[0].Name}입니다. 아무것도 실행하지 않았습니다. 그 PC에서 실행하려면 이름을 지정하세요: -t {online[0].Name}");
-                    return [];
+                    if (_last.Key.Length > 0 && online[0].Key != _last.Key)
+                    {
+                        var gone = _names.GetValueOrDefault(_last.Key, _last.Name);
+                        error = L(
+                            $"{gone}, the PC in use until now{(_last.Utc == default ? "" : $" (last command {Ago(_last.Utc, ko)})")}, is not connected; {online[0].Name} is. Nothing was run. To run there, name it: -t {online[0].Name}",
+                            $"지금까지 쓰던 {gone}{(_last.Utc == default ? "" : $"(마지막 명령 {Ago(_last.Utc, ko)})")}은(는) 연결되어 있지 않고, 연결된 PC는 {online[0].Name}입니다. 아무것도 실행하지 않았습니다. 그 PC에서 실행하려면 이름을 지정하세요: -t {online[0].Name}");
+                        return [];
+                    }
                 }
 
                 if (inUseCounts) (_implicitKey, _implicitUtc) = (online[0].Key, DateTime.UtcNow);
@@ -792,7 +957,7 @@ internal sealed partial class Daemon
                     lock (_targets) away = NamedElsewhere(part, "");
                     if (away)
                     {
-                        error = L($"{part} is not connected (it is the name of a PC known here). Nothing was run. Connected: ", $"{part}은(는) 연결되어 있지 않습니다 (여기서 아는 PC의 이름입니다). 아무것도 실행하지 않았습니다. 연결된 PC: ") + string.Join(", ", online.Select(r => r.Name));
+                        error = NotSeenText(part, ko) + L(" Connected: ", " 연결된 PC: ") + string.Join(", ", online.Select(r => r.Name));
                         return [];
                     }
 
@@ -812,9 +977,7 @@ internal sealed partial class Daemon
             {
                 var offline = _targets.Values.FirstOrDefault(r => !r.Online && r.Name.Equals(part, StringComparison.OrdinalIgnoreCase));
                 error = offline != null
-                    ? L(
-                        $"{offline.Name} is offline (last seen {Format.Duration(DateTime.UtcNow - offline.LastSeenUtc)} ago; last command: {Format.Clip(offline.LastCommand, 80)}).",
-                        $"{offline.Name}은(는) 연결이 끊겨 있습니다 ({Format.Duration(DateTime.UtcNow - offline.LastSeenUtc)} 전에 마지막으로 연결됨, 마지막 명령: {Format.Clip(offline.LastCommand, 80)}).")
+                    ? OfflineText(offline, ko)
                     : L($"No connected target matches '{part}'. Connected: ", $"'{part}'에 해당하는 연결된 대상 PC가 없습니다. 연결된 PC: ") + string.Join(", ", online.Select(r => r.Name));
                 return [];
             }
@@ -842,6 +1005,11 @@ internal sealed partial class Daemon
             {
                 await pipe.DisposeAsync();
                 return;
+            }
+            catch (IOException)
+            {
+                await pipe.DisposeAsync(); // a client that closed it before it was taken
+                continue;
             }
 
             _ = Task.Run(() => ServePipeAsync(pipe));
@@ -1011,6 +1179,8 @@ internal sealed partial class Daemon
                     return targets.Count == 0 ? 3 : 2; // 3: no such PC is connected, as for every command
                 }
 
+                if (!AsksForAny(req.Target)) InUse(targets[0]);
+
                 var problem = SetLabel(targets[0].RecordKey, req.Text, ko, out var note);
                 if (problem.Length > 0)
                 {
@@ -1044,7 +1214,7 @@ internal sealed partial class Daemon
 
                 // Naming another PC ends "the target in use": the next unnamed command has to choose again.
                 // (Not the session on this PC, which is never used without its name.)
-                if (!string.IsNullOrEmpty(req.Target) && targets.Any(t => t.RecordKey != _implicitKey && !t.IsLocal)) _implicitKey = "";
+                if (req.Target != null && targets.Any(t => t.RecordKey != _implicitKey && !t.IsLocal)) _implicitKey = "";
                 if (req.Tool == "end" && targets.Any(t => t.RecordKey == _implicitKey)) _implicitKey = "";
 
                 if (notice.Length > 0) await Err(notice); // which PC it went to: on stderr, so that output saved to a file (history --as-steps) stays clean
@@ -1058,7 +1228,18 @@ internal sealed partial class Daemon
                 if (targets.Count == 1)
                 {
                     var sink = new RunSink(Out, Err, no => emit(new PipeMsg { Ev = "started", Code = no }), path => emit(new PipeMsg { Ev = "saved", Text = path }));
-                    var code = await RunOneAsync(targets[0], req, sink, ct);
+                    var chosen = !AsksForAny(req.Target);
+                    if (chosen) InUse(targets[0]);
+                    int code;
+                    try
+                    {
+                        code = await RunOneAsync(targets[0], req, sink, ct);
+                    }
+                    finally
+                    {
+                        if (chosen) InUse(targets[0]); // it may have run for an hour
+                    }
+
                     return await AfterRunAsync(targets[0], req, code, Out, Err, ct);
                 }
 
@@ -1094,6 +1275,7 @@ internal sealed partial class Daemon
     private async Task<int> AfterRunAsync(TargetConnection t, PipeMsg req, int code, Func<string, Task> output, Func<string, Task> err, CancellationToken ct)
     {
         if (code != 0) return code;
+        if (req.Tool == "end") NoLongerInUse(t);
         if (req.Tool == "end" && (req.Args ?? []).Any(x => x.TrimStart('-').StartsWith("remove-exe", StringComparison.OrdinalIgnoreCase)))
         {
             // Its key was deleted with the exe: the next one it comes with is expected.
@@ -1129,7 +1311,7 @@ internal sealed partial class Daemon
                    "이 PC에 있는 앱을 테스트하려면 다른 PC가 필요 없습니다: agentprobe -t local start --exe <경로>\n" +
                    "대상이 이 PC를 찾지 못하면: 여기서 `agentprobe setup`을 한 번 실행하거나(방화벽), 대상에서\n" +
                    "  agentprobe share <이 PC의 주소>     (대상에서 `agentprobe share --dry-run`을 실행하면 어디를 찾는지 보여 줍니다)\n" +
-                   "이 PC의 주소: " + string.Join(", ", LocalAddresses()) + "\n" + UpdateNotes(ko);
+                   "이 PC의 주소: " + string.Join(", ", LocalAddresses()) + "\n" + Unseen(includeOffline, ko) + StateNotes(ko) + UpdateNotes(ko);
         }
 
         if (records.Count == 0)
@@ -1140,7 +1322,7 @@ internal sealed partial class Daemon
                    "An app on this PC itself needs no other PC: agentprobe -t local start --exe <path>   (`agentprobe guide local`)\n" +
                    "If the target cannot find this PC: the user runs `agentprobe setup` here once (firewall, asks for admin rights), or on the target\n" +
                    "  agentprobe share <address-of-this-pc>     (`agentprobe share --dry-run` there shows where it looks)\n" +
-                   "This PC's addresses: " + string.Join(", ", LocalAddresses()) + "\n" + UpdateNotes(ko);
+                   "This PC's addresses: " + string.Join(", ", LocalAddresses()) + "\n" + Unseen(includeOffline, ko) + StateNotes(ko) + UpdateNotes(ko);
         }
 
         // STATE is about commands: how long the oldest running one has been running, or how long ago the last
@@ -1172,7 +1354,34 @@ internal sealed partial class Daemon
         var only = !records.Any(r => r.IsLocal) ? "" : ko
             ? "local은 이 PC에서 도는 세션입니다. -t local을 준 명령만 여기서 실행됩니다" + (records.Any(r => r.Online && !r.IsLocal) ? ".\n" : ". 연결된 다른 PC는 없습니다.\n")
             : "local is the session on this PC: only commands with -t local run there" + (records.Any(r => r.Online && !r.IsLocal) ? ".\n" : ". No other PC is connected.\n");
-        return t.ToString() + only + keys + pausedNote + also + UpdateNotes(ko);
+        return t.ToString() + only + keys + pausedNote + also + Unseen(includeOffline, ko) + StateNotes(ko) + UpdateNotes(ko);
+    }
+
+    /// <summary>
+    /// The PCs that are not in the list although they are known: with --all those not seen since this process started
+    /// (it keeps their names, not when they were last there), and with nothing connected those that were a while ago.
+    /// </summary>
+    private string Unseen(bool all, bool ko)
+    {
+        lock (_targets)
+        {
+            if (all)
+            {
+                var names = _names.Where(n => !_targets.ContainsKey(n.Key)).Select(n => n.Value).Order(StringComparer.OrdinalIgnoreCase).ToList();
+                if (names.Count == 0) return "";
+                var shown = string.Join(", ", names.Take(20)) + (names.Count > 20 ? $", +{names.Count - 20}" : "");
+                return ko
+                    ? $"{Ago(_startedUtc, ko)} 백그라운드 프로세스가 시작된 뒤로 연결된 적이 없는, 이전부터 아는 PC: {shown}\n"
+                    : $"Known from before, not seen since the background process started {Ago(_startedUtc, ko)}: {shown}\n";
+            }
+
+            var away = _targets.Values.Where(r => !r.Online && !r.IsLocal).OrderByDescending(r => r.LastSeenUtc).ToList();
+            if (away.Count == 0 || _targets.Values.Any(r => r.Online && !r.IsLocal)) return "";
+            var offline = string.Join(", ", away.Take(5).Select(r => ko ? $"{r.Name}({Ago(r.LastSeenUtc, ko)}까지)" : $"{r.Name} (until {Ago(r.LastSeenUtc, ko)})"));
+            return ko
+                ? $"연결되어 있던 PC: {offline}. 스스로 다시 연결될 수 있습니다 (`agentprobe list --all`)\n"
+                : $"Connected before: {offline}. It may connect again by itself (`agentprobe list --all`)\n";
+        }
     }
 
     /// <summary>One line per thing that can be updated: this PC from a newer release, a connected PC from this PC.</summary>
@@ -1197,8 +1406,8 @@ internal sealed partial class Daemon
             }
 
             sb.Append(ko
-                ? $"{r.Name}은(는) agentprobe {r.Version}입니다 (이 PC는 {AppInfo.Version}): agentprobe -t {r.Name} update\n"
-                : $"{r.Name} runs agentprobe {r.Version} (this PC has {AppInfo.Version}): agentprobe -t {r.Name} update\n");
+                ? $"{r.Name}은(는) agentprobe {r.Version}입니다 (이 PC는 {AppInfo.Version}): {HowToMatch(r.Name, r.Version, r.ReadOnly, ko)}\n"
+                : $"{r.Name} runs agentprobe {r.Version} (this PC has {AppInfo.Version}): {HowToMatch(r.Name, r.Version, r.ReadOnly, ko)}\n");
         }
 
         return sb.ToString();
@@ -1249,13 +1458,20 @@ internal sealed partial class Daemon
                         var names = all.ToHashSet(StringComparer.OrdinalIgnoreCase);
                         var others = there.Keys.Count(f => !names.Contains(f));
                         var left = others > 0 ? $"; {others} other file{(others == 1 ? " is" : "s are")} only in the folder there, and {(others == 1 ? "stays" : "stay")}" : "";
-                        if (same > 0 && differ.Count == 0)
+                        var empty = Directory.EnumerateDirectories(local, "*", SearchOption.AllDirectories).Count(d => !Directory.EnumerateFileSystemEntries(d).Any());
+                        if (same > 0 && differ.Count == 0 && empty > 0)
+                        {
+                            // Which folders are there is not something the target says: they are made there if they are not.
+                            await sink.Out($"all {all.Count} files are there already with the same content and are not sent again; the {(empty == 1 ? "empty folder is" : $"{empty} empty folders are")}{left}\n");
+                            FolderHashes.Zip(local, [], tempZip);
+                        }
+                        else if (same > 0 && differ.Count == 0)
                         {
                             await sink.Out($"nothing to push: all {all.Count} files are there already with the same content{left}\n");
                             return 0;
                         }
 
-                        if (same > 0)
+                        else if (same > 0)
                         {
                             await sink.Out($"{same} of {all.Count} files are there already with the same content and are not sent again{left}\n");
                             FolderHashes.Zip(local, differ, tempZip);
@@ -1276,7 +1492,10 @@ internal sealed partial class Daemon
         }
 
         var (id, replies) = t.Begin(Format.Clip(description, 120), req.Background);
+        if (req is { Op: "run", Tool: "end" }) t.EndId = id;
         Download? download = null;
+        var received = false;
+        var confirm = false; // the target waits to hear what became of the file it sends
         var localFailure = false;
         var runNo = 0;
         var shown = req.ReattachSec > 0 ? new StringBuilder() : null; // what was passed on, so that a reattach does not repeat it
@@ -1287,12 +1506,37 @@ internal sealed partial class Daemon
                 await t.Channel.SendAsync(new Msg { Type = "upload", Id = id, Path = req.RemotePath, Size = source.Length, Zip = isFolder, Name = Path.GetFileName(req.LocalPath!.TrimEnd('\\', '/')), Text = req.LocalPath }, ct);
                 var buf = new byte[256 * 1024];
                 int n;
-                while ((n = await source.ReadAsync(buf, ct)) > 0) await t.Channel.SendDataAsync(id, buf.AsSpan(0, n), false, ct);
+                while (true)
+                {
+                    try
+                    {
+                        n = await source.ReadAsync(buf, ct);
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    {
+                        // The file, not the connection: a part of it is locked, its drive or share has gone.
+                        await CancelAsync(t, id);
+                        await sink.Err($"push: cannot read {req.LocalPath} on this PC to its end: {ex.Message.TrimEnd('.')}. Nothing was stored on the target.");
+                        return 2;
+                    }
+
+                    if (n == 0) break;
+                    await t.Channel.SendDataAsync(id, buf.AsSpan(0, n), false, ct);
+                }
+
                 await t.Channel.SendDataAsync(id, [], true, ct);
             }
             else
             {
-                await t.Channel.SendAsync(new Msg { Type = "run", Id = id, Tool = req.Tool, Args = req.Args ?? [], Background = req.Background, Cwd = t.IsLocal ? req.Cwd : null, Env = t.IsLocal ? req.Env : null }, ct);
+                try
+                {
+                    await t.Channel.SendAsync(new Msg { Type = "run", Id = id, Tool = req.Tool, Args = req.Args ?? [], Background = req.Background, Confirm = true, Cwd = t.IsLocal ? req.Cwd : null, Env = t.IsLocal ? req.Env : null }, ct);
+                }
+                catch (ArgumentException)
+                {
+                    await sink.Err($"{req.Tool}: what it was given is too large to be sent with the command (4 MB; text that is not ASCII takes up to six times its length). Nothing was run. Send it as a file, then name that: agentprobe push <file>");
+                    return 2;
+                }
             }
 
             await foreach (var reply in replies.ReadAllAsync(ct))
@@ -1310,8 +1554,17 @@ internal sealed partial class Daemon
                             await (m.Err ? sink.Err(m.Text ?? "") : sink.Out(m.Text ?? ""));
                             break;
                         case "blob":
-                            download?.Abort();
-                            download = null;
+                            confirm = m.Confirm;
+                            if (received)
+                            {
+                                // One command, one file: a target does not get to add others to the folder.
+                                localFailure = true;
+                                await sink.Err("[refused a second file the target tried to send in answer to one command]");
+                                Log($"refused a second file '{m.Name}' from {t.DisplayName} during {req.Tool}");
+                                break;
+                            }
+
+                            received = true;
                             if (req.Op != "run" || !FileSendingTools.Contains(req.Tool ?? ""))
                             {
                                 // A target does not get to write files on this PC unless a file was asked for.
@@ -1322,7 +1575,7 @@ internal sealed partial class Daemon
 
                             try
                             {
-                                download = Download.Begin(req.LocalPath, blobPrefix, m.Name, m.Zip);
+                                download = Download.Begin(req.LocalPath, blobPrefix, m.Name, m.Zip, req.Tool!, req.Args);
                             }
                             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException or ArgumentException)
                             {
@@ -1335,15 +1588,20 @@ internal sealed partial class Daemon
                             return localFailure && m.Code == 0 ? 1 : m.Code;
                     }
                 }
-                else if (reply.Data != null && download != null)
+                else if (reply.Data != null)
                 {
+                    var stored = false;
                     try
                     {
-                        download.Write(reply.Data);
+                        download?.Write(reply.Data);
                         if (!reply.Eof) continue;
-                        var saved = download.Finish();
-                        download = null;
-                        await sink.Saved(saved);
+                        if (download != null)
+                        {
+                            var saved = download.Finish();
+                            download = null;
+                            stored = true;
+                            await sink.Saved(saved);
+                        }
                     }
                     catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException)
                     {
@@ -1352,32 +1610,35 @@ internal sealed partial class Daemon
                         localFailure = true;
                         await sink.Err($"cannot save the file on this PC: {ex.Message}");
                     }
+
+                    // Only now may the target delete its copy (a dump cannot be made again) and call the command done.
+                    if (reply.Eof && confirm) await t.Channel.SendAsync(new Msg { Type = "stored", Id = id, Code = stored ? 0 : 1 }, CancellationToken.None);
                 }
             }
 
             // The reply stream ended without an exit message: the connection dropped.
-            if (shown != null && runNo > 0) return await ReattachAsync(t, runNo, shown.ToString(), TimeSpan.FromSeconds(req.ReattachSec), sink, ct);
-            await sink.Err(runNo > 0
+            if (shown != null && runNo > 0 && !t.Ended) return await ReattachAsync(t, runNo, shown.ToString(), TimeSpan.FromSeconds(req.ReattachSec), sink, ct);
+            await sink.Err(t.Ended
+                ? $"[the session on {t.DisplayName} was ended (`end`) while this command ran{(runNo > 0 ? $" as run #{runNo}" : "")}: the rest of its output and its exit code are lost with it. A program it started may still run there]"
+                : runNo > 0
                 ? $"[connection to {t.DisplayName} lost. The command keeps running there as run #{runNo}; when it reconnects: agentprobe result {runNo}]"
                 : $"[connection to {t.DisplayName} lost]");
             return 75;
         }
         catch (OperationCanceledException)
         {
-            try
-            {
-                await t.Channel.SendAsync(new Msg { Type = "cancel", Id = id }, CancellationToken.None);
-            }
-            catch (Exception ex) when (ex is IOException or ObjectDisposedException or SocketException)
-            {
-                // target already gone
-            }
-
+            await CancelAsync(t, id);
             return 130;
+        }
+        catch (ReaderTooSlowException)
+        {
+            await CancelAsync(t, id);
+            await sink.Err($"[the command on {t.DisplayName} was cancelled: whatever reads its output here stopped reading, and too much of it was waiting. The connection is fine]");
+            return 1;
         }
         catch (Exception ex) when (ex is IOException or ObjectDisposedException or SocketException or System.Threading.Channels.ChannelClosedException)
         {
-            if (shown != null && runNo > 0) return await ReattachAsync(t, runNo, shown.ToString(), TimeSpan.FromSeconds(req.ReattachSec), sink, ct);
+            if (shown != null && runNo > 0 && !t.Ended) return await ReattachAsync(t, runNo, shown.ToString(), TimeSpan.FromSeconds(req.ReattachSec), sink, ct);
             await sink.Err($"[connection to {t.DisplayName} lost: {ex.Message}]");
             return 75;
         }
@@ -1390,6 +1651,18 @@ internal sealed partial class Daemon
         }
     }
 
+    private static async Task CancelAsync(TargetConnection t, int id)
+    {
+        try
+        {
+            await t.Channel.SendAsync(new Msg { Type = "cancel", Id = id }, CancellationToken.None);
+        }
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException or SocketException)
+        {
+            // target already gone
+        }
+    }
+
     /// <summary>What the target has in the folder a push goes to, by content; null when there is none, or an older agentprobe cannot say.</summary>
     private async Task<Dictionary<string, string>?> OnTargetAsync(TargetConnection t, PipeMsg push, CancellationToken ct)
     {
@@ -1398,6 +1671,16 @@ internal sealed partial class Daemon
         var code = await RunOneAsync(t, new PipeMsg { Op = "run", Tool = "stat", Args = [push.RemotePath ?? "", "--hashes"] }, quiet, ct);
         return code == 0 ? FolderHashes.Parse(text.ToString()) : null;
     }
+
+    /// <summary>When agentprobe was started there, as it says itself; null when it does not.</summary>
+    private static string? Started(TargetConnection c) => c.Info.GetValueOrDefault("started") is { Length: > 0 } at ? at : null;
+
+    /// <summary>The same agentprobe on that PC, connected a second time: nothing was restarted there.</summary>
+    private static bool SameProcess(TargetConnection before, TargetConnection now) => Started(before) != null && Started(before) == Started(now);
+
+    /// <summary>Another session than before: neither the same process nor one that carried on after a reboot or an update, whose run numbers go on.</summary>
+    private static bool AnotherSession(TargetConnection before, TargetConnection now) =>
+        Started(before) != null && Started(now) != null && Started(before) != Started(now) && now.Info.GetValueOrDefault("resumed") != "1";
 
     /// <summary>
     /// exec --reattach: the connection dropped while the command ran, and the command goes on there. Waits for the
@@ -1430,6 +1713,13 @@ internal sealed partial class Daemon
                 return 75;
             }
 
+            if (AnotherSession(before, back))
+            {
+                // It counts its runs from 1 again: its run of the same number is somebody else's.
+                await sink.Err($"[{back.DisplayName} connected again after {Format.Duration(sw.Elapsed)}, but with a new session: the one that run #{runNo} belonged to has ended, and the rest of its output and its exit code with it]");
+                return 75;
+            }
+
             // One question that waits there for the run to end, rather than one every few seconds: each would be a
             // run of its own in the target's history.
             var left = limit - sw.Elapsed;
@@ -1443,13 +1733,13 @@ internal sealed partial class Daemon
             var request = new PipeMsg { Op = "run", Tool = "result", Args = [runNo.ToString(CultureInfo.InvariantCulture), "--wait", $"{Math.Max(1, (int)left.TotalSeconds)}s"] };
             var code = await RunOneAsync(back, request, new RunSink(Keep, Keep, _ => Task.CompletedTask, _ => Task.CompletedTask), ct);
             var text = answer.ToString();
-            if (code == 75)
+            var end = System.Text.RegularExpressions.Regex.Match(text, @"\[run #\d+: (still running|exit (-?\d+) after [^;\]]+)[^\]]*\]\s*$");
+            if (code == 75 && !end.Success) // with that line the run itself ended with 75
             {
                 lost = back; // lost again while it waited: wait for the next connection, within the same time
                 continue;
             }
 
-            var end = System.Text.RegularExpressions.Regex.Match(text, @"\[run #\d+: (still running|exit (-?\d+) after [^;\]]+)[^\]]*\]\s*$");
             var body = end.Success ? text[..end.Index] : text;
             var repeated = shown.Length > 0 && !body.StartsWith(shown, StringComparison.Ordinal);
             if (!repeated) body = body[shown.Length..];
@@ -1483,8 +1773,9 @@ internal sealed partial class Daemon
     }
 
     /// <summary>
-    /// A file (or zipped folder) arriving from a target. The name the target suggests is reduced to a bare file name,
-    /// so whatever it says, the result lands in the folder the user chose and nowhere else. Data goes to a temporary
+    /// A file (or zipped folder) arriving from a target. It lands in the folder the user chose and nowhere else, under
+    /// the name that was asked for (`pull`). Where only the target knows the name (a dump), that is reduced to a bare
+    /// file name of the kind the command returns, and never replaces anything that is there. Data goes to a temporary
     /// file first and only takes its final name once it is complete.
     /// </summary>
     private sealed class Download
@@ -1492,22 +1783,38 @@ internal sealed partial class Daemon
         private readonly string _final;
         private readonly string _temp;
         private readonly bool _zip;
+        private readonly bool _replace;
         private FileStream? _stream;
 
-        private Download(string final, string temp, bool zip)
+        private Download(string final, string temp, bool zip, bool replace)
         {
             _final = final;
             _temp = temp;
             _zip = zip;
-            _stream = new FileStream(temp, FileMode.Create, FileAccess.Write, FileShare.None, 1 << 16);
+            _replace = replace;
+            _stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1 << 16);
         }
 
-        public static Download Begin(string? requested, string? prefix, string? suggestedName, bool zip)
+        /// <summary>The name of what `pull` was asked for: the last part of the path. Null when the path does not say it (., .., a drive, a variable).</summary>
+        private static string? NameAskedFor(string tool, string[]? args)
+        {
+            if (tool != "pull" || args is not [var path, ..]) return null;
+            var name = path.Trim('"').Replace('/', '\\').TrimEnd('\\').Split('\\')[^1];
+            return name.Trim(' ', '.').Length == 0 || name.Contains('%') || name.Contains(':') ? null : name;
+        }
+
+        /// <summary>What the file is that a command returns; "" for `pull` (anything) and for a folder.</summary>
+        private static string ExtensionOf(string tool) => tool switch { "dump" => ".dmp", "wpr" => ".etl", "screenshot" => ".png", "bundle" => ".zip", _ => "" };
+
+        public static Download Begin(string? requested, string? prefix, string? suggestedName, bool zip, string tool, string[]? args)
         {
             // The prefix is a PC's name. Names are made safe where a PC connects; here once more, as this is where
             // a name turns into a path.
             if (prefix != null) prefix = new string(prefix.Where(c => !Path.GetInvalidFileNameChars().Contains(c) && !char.IsControl(c)).ToArray()).TrimStart('.', ' ');
-            var name = (prefix ?? "") + SafeName(suggestedName);
+            var asked = NameAskedFor(tool, args);
+            var name = SafeName(asked ?? suggestedName, 255 - (prefix?.Length ?? 0));
+            if (!zip && !name.EndsWith(ExtensionOf(tool), StringComparison.OrdinalIgnoreCase)) name += ExtensionOf(tool);
+            name = prefix + name;
             var where = string.IsNullOrEmpty(requested) ? Environment.CurrentDirectory : requested;
             var isFolderTarget = Directory.Exists(where) || where.EndsWith('\\') || where.EndsWith('/');
 
@@ -1518,17 +1825,29 @@ internal sealed partial class Daemon
             else final = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(where)) ?? ".", prefix + Path.GetFileName(where)); // several targets, one requested name
             final = Path.GetFullPath(final);
 
-            if (zip) return new Download(final, Path.Combine(Path.GetTempPath(), $"{AppInfo.Name}-pull-{Guid.NewGuid():N}.zip"), true);
-            Directory.CreateDirectory(Path.GetDirectoryName(final)!);
-            return new Download(final, final + ".part", false);
+            // A name that nobody here has chosen takes the place of nothing.
+            var replace = asked != null || !isFolderTarget;
+            if (!replace)
+            {
+                var (stem, ext) = zip ? (final, "") : (Path.ChangeExtension(final, null), Path.GetExtension(final));
+                for (var n = 2; Path.Exists(final); n++) final = $"{stem} ({n}){ext}";
+            }
+
+            if (zip) return new Download(final, Path.Combine(Path.GetTempPath(), $"{AppInfo.Name}-pull-{Guid.NewGuid():N}.zip"), true, replace);
+            var folder = Path.GetDirectoryName(final)!;
+            Directory.CreateDirectory(folder);
+            return new Download(final, Path.Combine(folder, $"~{AppInfo.Name}-{Guid.NewGuid():N}.part"), false, replace);
         }
 
-        private static string SafeName(string? suggested)
+        private static string SafeName(string? suggested, int longest)
         {
             var name = Path.GetFileName((suggested ?? "").Replace('/', '\\').TrimEnd('\\'));
             var invalid = Path.GetInvalidFileNameChars();
-            name = new string(name.Where(c => !invalid.Contains(c) && !char.IsControl(c)).ToArray()).Trim(' ', '.');
-            return name.Length == 0 ? "file.bin" : name.Length > 120 ? name[..120] : name;
+            name = new string(name.Where(c => !invalid.Contains(c) && !char.IsControl(c)).ToArray()).TrimStart(' ').TrimEnd(' ', '.');
+            if (name.Length == 0) return "file.bin";
+            if (name.Length <= longest) return name;
+            var ext = Path.GetExtension(name) is { Length: < 20 } e ? e : ""; // what it is stays readable
+            return name[..(longest - ext.Length)].TrimEnd(' ', '.') + ext;
         }
 
         public void Write(byte[] data) => _stream!.Write(data);
@@ -1547,7 +1866,7 @@ internal sealed partial class Daemon
                 return $"{_final}\\ ({Format.Bytes(size)} zipped)";
             }
 
-            File.Move(_temp, _final, overwrite: true);
+            File.Move(_temp, _final, overwrite: _replace);
             return $"{_final} ({Format.Bytes(size)})";
         }
 
@@ -1638,8 +1957,23 @@ internal sealed partial class Daemon
         var downAt = sw.Elapsed;
         while (sw.Elapsed < timeout)
         {
-            if (_targets.TryGetValue(before.RecordKey, out var r) && r.Online && r.Connection != before)
+            if (_targets.TryGetValue(before.RecordKey, out var r) && r.Connection is { Alive: true } now && now != before)
             {
+                if (SameProcess(before, now))
+                {
+                    // The same agentprobe as before: the link broke for a moment, and the reboot is still to come.
+                    before = now;
+                    while (before.Alive && sw.Elapsed < goDown) await Task.Delay(500, ct);
+                    if (before.Alive)
+                    {
+                        await err($"{before.DisplayName} has not restarted within {Format.Duration(goDown)}: only its connection broke for a moment (shutdown blocked or aborted?).");
+                        return 1;
+                    }
+
+                    downAt = sw.Elapsed;
+                    continue;
+                }
+
                 await output($"{r.Name} is back: down {Format.Duration(sw.Elapsed - downAt)}, reconnected {Format.Duration(sw.Elapsed)} after the reboot command.\n");
                 return 0;
             }

@@ -110,7 +110,7 @@ internal static class BinaryStrings
     }
 
     private static bool Printable(int c) => c == '\t' || (c >= 0x20 && c != 0x7F && !(c >= 0x80 && c < 0xA0) && !(c >= 0xD800 && c <= 0xDFFF) && !(c >= 0xE000 && c <= 0xF8FF) && c != 0xFFFD && c != 0xFEFF
-                                                       && CharUnicodeInfo.GetUnicodeCategory(c) is not (UnicodeCategory.Control or UnicodeCategory.OtherNotAssigned or UnicodeCategory.Format));
+                                                       && CharUnicodeInfo.GetUnicodeCategory(c) is not (UnicodeCategory.Control or UnicodeCategory.OtherNotAssigned or UnicodeCategory.Format or UnicodeCategory.PrivateUse));
 
     /// <summary>Runs of printable text in UTF-8 (which covers ASCII).</summary>
     private static IEnumerable<(long, string)> Utf8Runs(byte[] b, int minLength)
@@ -125,11 +125,14 @@ internal static class BinaryStrings
             if (c < 0x80) (code, len) = (c, 1);
             else if (c >= 0xC2 && c <= 0xDF && i + 1 < b.Length && (b[i + 1] & 0xC0) == 0x80) (code, len) = (((c & 0x1F) << 6) | (b[i + 1] & 0x3F), 2);
             else if (c >= 0xE0 && c <= 0xEF && i + 2 < b.Length && (b[i + 1] & 0xC0) == 0x80 && (b[i + 2] & 0xC0) == 0x80) (code, len) = (((c & 0x0F) << 12) | ((b[i + 1] & 0x3F) << 6) | (b[i + 2] & 0x3F), 3);
+            else if (c >= 0xF0 && c <= 0xF4 && i + 3 < b.Length && (b[i + 1] & 0xC0) == 0x80 && (b[i + 2] & 0xC0) == 0x80 && (b[i + 3] & 0xC0) == 0x80)
+                (code, len) = (((c & 0x07) << 18) | ((b[i + 1] & 0x3F) << 12) | ((b[i + 2] & 0x3F) << 6) | (b[i + 3] & 0x3F), 4); // an emoji, for one
             else (code, len) = (-1, 1);
-            if (code >= 0 && (len == 1 || code >= (len == 2 ? 0x80 : 0x800)) && Printable(code))
+            if (code >= 0 && code <= 0x10FFFF && (len == 1 || code >= (len == 2 ? 0x80 : len == 3 ? 0x800 : 0x10000)) && Printable(code))
             {
                 if (sb.Length == 0) start = i;
-                sb.Append((char)code);
+                if (code < 0x10000) sb.Append((char)code);
+                else sb.Append(char.ConvertFromUtf32(code));
             }
             else
             {
@@ -149,19 +152,25 @@ internal static class BinaryStrings
         var sb = new StringBuilder();
         long start = 0;
         int ascii = 0, notFromAscii = 0;
-        bool Text()
+        bool Text(bool ended)
         {
             // Mostly-ASCII text runs straight into the bytes after it when nothing ends it (a pointer, a length):
-            // one or two odd characters at the end of such a run are those bytes, not text.
-            if (ascii * 4 >= sb.Length * 3)
+            // one or two odd characters at the end of such a run are those bytes, not text. When a zero or the end of
+            // the line follows, the text has its end, and they belong to it ("Loading files…").
+            if (!ended && ascii * 4 >= sb.Length * 3)
+            {
                 for (var k = 0; k < 2 && sb.Length > 0 && sb[^1] >= 0x2000; k++) sb.Length--;
+                if (sb.Length > 0 && char.IsHighSurrogate(sb[^1])) sb.Length--;
+            }
+
             return sb.Length >= minLength && (ascii * 2 >= sb.Length || notFromAscii > 0);
         }
 
         for (var i = align; i + 1 < b.Length; i += 2)
         {
             var code = b[i] | (b[i + 1] << 8);
-            if (code >= 0x20 && Printable(code))
+            var pair = code >= 0xD800 && code <= 0xDBFF && i + 3 < b.Length && (b[i + 3] & 0xFC) == 0xDC; // an emoji, for one
+            if (pair ? Printable(char.ConvertToUtf32((char)code, (char)(b[i + 2] | (b[i + 3] << 8)))) : code >= 0x20 && Printable(code))
             {
                 if (sb.Length == 0)
                 {
@@ -170,7 +179,13 @@ internal static class BinaryStrings
                 }
 
                 sb.Append((char)code);
-                if (code < 0x80) ascii++;
+                if (pair)
+                {
+                    i += 2;
+                    sb.Append((char)(b[i] | (b[i + 1] << 8)));
+                    notFromAscii++;
+                }
+                else if (code < 0x80) ascii++;
 
                 // Plain ASCII text read two bytes at a time looks like CJK (U+2020..U+7E7E). A run of such characters
                 // only is taken for that, not for text; one character that two ASCII bytes cannot make is enough.
@@ -178,10 +193,10 @@ internal static class BinaryStrings
                 continue;
             }
 
-            if (Text()) yield return (start, sb.ToString());
+            if (Text(code is 0 or '\r' or '\n')) yield return (start, sb.ToString());
             sb.Clear();
         }
 
-        if (Text()) yield return (start, sb.ToString());
+        if (Text(true)) yield return (start, sb.ToString());
     }
 }

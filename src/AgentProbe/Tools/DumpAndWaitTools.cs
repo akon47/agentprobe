@@ -285,6 +285,8 @@ internal static class WaitTool
         // the answer names it). `wait --restart`: they have ended and a new one runs.
         var outcomes = new Dictionary<string, Func<string>>(); // per condition: what happened, for the answer either way
         var stillRunning = new List<Func<IEnumerable<int>>>(); // --exit / --restart: the pids that have not ended yet
+        foreach (var option in new[] { "exit", "restart", "start", "idle" })
+            if (a.Get(option) is { } program) ProcessTools.NeedName(program); // no process has an empty name: "ok" for --exit, and any process for --start
         if (a.Get("exit") is { } exit)
         {
             if (expect) checks.Add(($"exit of {exit}", () => ProcessTools.Find(ProcessSnapshot.Take(), exit).Count == 0));

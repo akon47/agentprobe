@@ -348,6 +348,7 @@ internal static class BlackboxTools
                 var interval = a.GetDuration("interval") ?? TimeSpan.FromSeconds(2);
                 if (keep < TimeSpan.FromMinutes(1) || keep > TimeSpan.FromHours(2)) return Task.FromResult(ctx.Fail("blackbox on: --keep is from 1m to 2h."));
                 if (interval < TimeSpan.FromMilliseconds(500) || interval > TimeSpan.FromMinutes(1)) return Task.FromResult(ctx.Fail("blackbox on: --interval is from 500ms to 1m."));
+                foreach (var name in a.Positionals.Skip(1)) ProcessTools.NeedName(name);
                 var anew = box != null;
                 box?.Dispose();
                 ctx.Runtime.Blackbox = box = new Blackbox(ctx.Runtime, a.Positionals.Skip(1).ToList(), keep, interval);

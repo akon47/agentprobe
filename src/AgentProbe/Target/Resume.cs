@@ -116,7 +116,7 @@ internal static class Resume
     {
         try
         {
-            using var p = Process.Start(new ProcessStartInfo("schtasks.exe", arguments)
+            using var p = Process.Start(new ProcessStartInfo(AppInfo.WindowsProgram("schtasks.exe"), arguments)
             {
                 UseShellExecute = false,
                 CreateNoWindow = true,

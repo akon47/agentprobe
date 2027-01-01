@@ -310,6 +310,7 @@ internal sealed class Dashboard(Daemon daemon)
                 ["address"] = r.Address,
                 ["os"] = r.Os,
                 ["version"] = r.Version,
+                ["canUpdate"] = Daemon.CanUpdate(r) ? "1" : "0",
                 ["admin"] = r.Admin ? "1" : "0",
                 ["key"] = c?.Fingerprint ?? "",
                 ["state"] = !online ? "offline" : c!.Busy > 0 ? "busy" : "idle",

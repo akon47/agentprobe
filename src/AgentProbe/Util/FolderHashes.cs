@@ -12,7 +12,7 @@ internal static class FolderHashes
     public const string Header = "folder-hashes 1";
 
     /// <summary>Relative path (with \) to SHA-256. A file that cannot be read is left out: it then counts as different.</summary>
-    public static Dictionary<string, string> Of(string folder, CancellationToken ct)
+    public static Dictionary<string, string> Of(string folder, CancellationToken ct, List<string>? unread = null)
     {
         var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         Span<byte> mark = stackalloc byte[3];
@@ -34,6 +34,7 @@ internal static class FolderHashes
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
                 // in use by a program, or gone meanwhile
+                unread?.Add(Path.GetRelativePath(folder, file));
             }
         }
 

@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Globalization;
+using System.IO.Compression;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Sockets;
@@ -24,10 +25,13 @@ internal static class HttpTools
               --json sends the text as JSON, --body as plain text (--header "Content-Type: ..." says otherwise), --file the
               file of the target as it is. With any of them the method is POST unless --method says something else. Text is
               sent as UTF-8. `--json -` and `--body -` read the text from stdin on the developer PC: no quoting to get wrong.
-              --headers prints the answer's headers. A body longer than --max characters is cut, and the answer says so.
+              --headers prints the answer's headers. A body that comes compressed (gzip, deflate, br) is unpacked, also for
+              --save, and the first line then gives both sizes. A body longer than --max characters is cut, and the answer says so.
               --save writes the body to a file on the target instead of printing it.
               --insecure accepts a certificate Windows does not trust; without it the answer says what is wrong with it.
-              Windows' proxy settings are used, as a browser does (not for this PC itself).
+              Windows' proxy settings are used, as a browser does (not for this PC itself). When a request through a
+              proxy fails, the answer names the proxy.
+              A name with several addresses (localhost is ::1 and 127.0.0.1) is tried at all of them, almost at once.
               localhost is the target. "localhost:8080/health" without http:// is taken as http.
               The command with its headers and body is in the activity log there, like every command: no real passwords.
               Exit code 0 for 2xx and 3xx, 1 for 4xx and 5xx, 7 when there was no answer or it broke off (and why), 2 when the
@@ -47,7 +51,7 @@ internal static class HttpTools
         }
         catch (UsageException)
         {
-            return true; // --method without its value, or twice: the tool refuses it itself
+            return false; // --method without its value: the tool refuses that itself, and sends nothing
         }
     }
 
@@ -55,7 +59,8 @@ internal static class HttpTools
 
     public static Uri? Address(string text)
     {
-        if (!text.Contains("://", StringComparison.Ordinal)) text = "http://" + text;
+        // Only a scheme at the front counts: `localhost:8080/login?next=http://x` has none.
+        if (!System.Text.RegularExpressions.Regex.IsMatch(text, @"^[A-Za-z][A-Za-z0-9+.-]*://")) text = "http://" + text;
         return Uri.TryCreate(text, UriKind.Absolute, out var uri) && (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps) ? uri : null;
     }
 
@@ -66,7 +71,8 @@ internal static class HttpTools
             UseProxy = !uri.IsLoopback,
             AllowAutoRedirect = redirect,
             MaxAutomaticRedirections = 10,
-            AutomaticDecompression = DecompressionMethods.All,
+            AutomaticDecompression = DecompressionMethods.None, // Unpack does it: .NET takes the headers away that say so
+            ConnectCallback = ConnectAsync,
             UseCookies = true, // within this one request: a login page that redirects back
         };
         handler.SslOptions.RemoteCertificateValidationCallback = (_, certificate, chain, errors) =>
@@ -84,6 +90,171 @@ internal static class HttpTools
         return client;
     }
 
+    /// <summary>
+    /// Connects to the addresses of a name side by side, each a moment after the one before. .NET takes one after the
+    /// other, and Windows needs 2 seconds to be refused: a service that listens on 127.0.0.1 only then "answered" to
+    /// `localhost` (::1 first) in 2.1s, and one that takes 3s not within the 5s of `wait --http`.
+    /// </summary>
+    private static async ValueTask<Stream> ConnectAsync(SocketsHttpConnectionContext context, CancellationToken ct)
+    {
+        var (host, port) = (context.DnsEndPoint.Host, context.DnsEndPoint.Port);
+        var addresses = IPAddress.TryParse(host.Trim('[', ']'), out var one) ? [one] : await Dns.GetHostAddressesAsync(host, ct);
+        if (addresses.Length == 0) throw new SocketException((int)SocketError.HostNotFound);
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var trying = new List<Task<Socket>>();
+        SocketException? failure = null;
+        try
+        {
+            for (var next = 0; next < addresses.Length || trying.Count > 0;)
+            {
+                if (next < addresses.Length) trying.Add(TryAsync(addresses[next++], port, stop.Token));
+                if (next < addresses.Length)
+                {
+                    // This PC itself takes a connection at once, or nothing listens there.
+                    var gap = Task.Delay(IPAddress.IsLoopback(addresses[next - 1]) ? 20 : 250, stop.Token);
+                    await Task.WhenAny([gap, .. trying]);
+                }
+                else
+                {
+                    await Task.WhenAny(trying);
+                }
+
+                foreach (var done in trying.Where(t => t.IsCompleted).ToList())
+                {
+                    trying.Remove(done);
+                    try
+                    {
+                        return new NetworkStream(await done, ownsSocket: true);
+                    }
+                    catch (SocketException ex)
+                    {
+                        // "Refused" says more than "no route" of an address family this PC has no network for.
+                        if (failure == null || ex.SocketErrorCode == SocketError.ConnectionRefused || failure.SocketErrorCode is SocketError.NetworkUnreachable or SocketError.HostUnreachable or SocketError.AddressNotAvailable) failure = ex;
+                    }
+                }
+            }
+
+            throw failure!;
+        }
+        finally
+        {
+            stop.Cancel();
+            foreach (var late in trying) _ = late.ContinueWith(t => { if (t.IsCompletedSuccessfully) t.Result.Dispose(); else _ = t.Exception; }, TaskScheduler.Default);
+        }
+    }
+
+    private static async Task<Socket> TryAsync(IPAddress address, int port, CancellationToken ct)
+    {
+        var socket = new Socket(address.AddressFamily, SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
+        try
+        {
+            await socket.ConnectAsync(new IPEndPoint(address, port), ct);
+            return socket;
+        }
+        catch
+        {
+            socket.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>The body with its compression taken off, the bytes that really came, and the name of the compression ("" for none).</summary>
+    private static async Task<(Stream body, Counted wire, string packed)> BodyAsync(HttpResponseMessage response, CancellationToken ct)
+    {
+        var wire = new Counted(await response.Content.ReadAsStreamAsync(ct));
+        Stream body = wire;
+        var known = response.Content.Headers.ContentEncoding.Select(e => e.Trim().ToLowerInvariant()).Where(e => e is "gzip" or "x-gzip" or "deflate" or "br").ToList();
+        foreach (var encoding in Enumerable.Reverse(known)) // the last one named was put on last
+        {
+            body = encoding switch
+            {
+                "br" => new BrotliStream(body, CompressionMode.Decompress),
+                // "deflate" is a zlib stream by the standard, and plain deflate from some servers: the first byte tells.
+                "deflate" when body == wire && await wire.PeekAsync(ct) is var first && (first & 0x0F) != 8 => new DeflateStream(body, CompressionMode.Decompress),
+                "deflate" => new ZLibStream(body, CompressionMode.Decompress),
+                _ => new GZipStream(body, CompressionMode.Decompress),
+            };
+        }
+
+        return (body, wire, string.Join(" + ", known));
+    }
+
+    /// <summary>Counts what is read from a stream, and can look at its first byte.</summary>
+    private sealed class Counted(Stream inner) : Stream
+    {
+        private int _first = -1;
+
+        public long Count { get; private set; }
+
+        /// <summary>The first byte, which is still read afterwards; 8 for an empty stream.</summary>
+        public async Task<int> PeekAsync(CancellationToken ct)
+        {
+            var one = new byte[1];
+            if (await inner.ReadAsync(one, ct) == 0) return 8;
+            return _first = one[0];
+        }
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken ct = default)
+        {
+            if (_first >= 0 && buffer.Length > 0)
+            {
+                buffer.Span[0] = (byte)_first;
+                _first = -1;
+                Count++;
+                return 1;
+            }
+
+            var n = await inner.ReadAsync(buffer, ct);
+            Count += n;
+            return n;
+        }
+
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken ct) => ReadAsync(buffer.AsMemory(offset, count), ct).AsTask();
+
+        public override int Read(byte[] buffer, int offset, int count) => ReadAsync(buffer.AsMemory(offset, count)).AsTask().GetAwaiter().GetResult();
+
+        public override bool CanRead => true;
+
+        public override bool CanSeek => false;
+
+        public override bool CanWrite => false;
+
+        public override long Length => throw new NotSupportedException();
+
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+
+        public override void Flush()
+        {
+        }
+
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
+        public override void SetLength(long value) => throw new NotSupportedException();
+
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) inner.Dispose();
+            base.Dispose(disposing);
+        }
+    }
+
+    /// <summary>"host:port" of the proxy a request to this address goes through, or null when it goes there directly.</summary>
+    private static string? ProxyFor(Uri uri)
+    {
+        if (uri.IsLoopback) return null;
+        try
+        {
+            var proxy = HttpClient.DefaultProxy;
+            return !proxy.IsBypassed(uri) && proxy.GetProxy(uri) is { } via && via != uri ? $"{via.Host}:{via.Port}" : null; // not the whole address: it can hold a password
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or NotSupportedException or UriFormatException)
+        {
+            return null;
+        }
+    }
+
     private static async Task<int> HttpAsync(ToolContext ctx, string[] args)
     {
         var a = ArgParser.Parse(args, HttpFlags);
@@ -94,7 +265,7 @@ internal static class HttpTools
             if (a.Has(o) && a.Get(o) == null) return ctx.Fail($"http: --{o} needs a value. Nothing was sent.");
         var method = Method(a);
         if (!method.All(char.IsAsciiLetter)) return ctx.Fail($"http: '{method}' is not a method. Nothing was sent.");
-        var timeout = a.GetDuration("timeout") ?? TimeSpan.FromSeconds(30);
+        var timeout = a.GetWait("timeout") ?? TimeSpan.FromSeconds(30);
         var max = Math.Max(0, a.GetInt("max", 4000));
         var save = a.Get("save") is { } s ? ctx.Runtime.ResolvePath(s) : null;
 
@@ -145,6 +316,7 @@ internal static class HttpTools
             }
         }
 
+        if (!request.Headers.Contains("Accept-Encoding")) request.Headers.TryAddWithoutValidation("Accept-Encoding", "gzip, deflate, br");
         string? certificate = null;
         using var client = Client(uri, !a.Flag("no-redirect"), a.Flag("insecure"), c => certificate = c);
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(ctx.Ct);
@@ -156,21 +328,22 @@ internal static class HttpTools
             var first = clock.Elapsed;
             var type = response.Content.Headers.ContentType?.ToString() ?? "";
             var text = new StringBuilder();
-            long size;
+            long size, came;
+            string packed;
             byte[] data = [];
             if (save != null)
             {
-                size = await SaveAsync(response, save, limit.Token);
+                (size, came, packed) = await SaveAsync(response, save, limit.Token);
             }
             else
             {
-                data = await ReadAsync(response, 64 * 1024 * 1024, limit.Token);
+                (data, came, packed) = await ReadAsync(response, 64 * 1024 * 1024, limit.Token);
                 size = data.Length;
             }
 
             var code = (int)response.StatusCode;
             var took = clock.Elapsed;
-            ctx.Out.WriteLine($"{code} {response.ReasonPhrase}  {(type.Length > 0 ? type : "no content type")}  {Format.Bytes(size)} in {Format.Duration(took)}{(took - first > TimeSpan.FromSeconds(1) ? $" (the first byte after {Format.Duration(first)})" : "")}");
+            ctx.Out.WriteLine($"{code} {response.ReasonPhrase}  {(type.Length > 0 ? type : "no content type")}  {Format.Bytes(size)}{(packed.Length > 0 && came > 0 ? $" ({Format.Bytes(came)} as {packed})" : "")} in {Format.Duration(took)}{(took - first > TimeSpan.FromSeconds(1) ? $" (the first byte after {Format.Duration(first)})" : "")}");
             if (response.RequestMessage?.RequestUri is { } final && final != uri) ctx.Out.WriteLine($"[redirected to {final}{(response.RequestMessage.Method.Method != method ? $", asked there with {response.RequestMessage.Method}" : "")}]");
             else if (code is >= 300 and < 400 && response.Headers.Location is { } to) ctx.Out.WriteLine($"[redirects to {to}]");
             if (certificate != null) ctx.Out.WriteLine($"[--insecure: accepted although Windows does not trust it: {certificate}]");
@@ -202,7 +375,7 @@ internal static class HttpTools
         }
         catch (OperationCanceledException) when (!ctx.Ct.IsCancellationRequested)
         {
-            ctx.Err.WriteLine($"http: no complete answer from {uri.Host}:{uri.Port} within {Format.Duration(timeout)} (--timeout).");
+            ctx.Err.WriteLine($"http: no complete answer from {uri.Host}:{uri.Port} within {Format.Duration(timeout)} (--timeout){(ProxyFor(uri) is { } via ? $"; it was asked through the proxy {via}" : "")}.");
             return 7;
         }
         catch (BodyCutOff ex)
@@ -218,7 +391,7 @@ internal static class HttpTools
         }
         catch (Exception ex) when (ex is HttpRequestException or IOException)
         {
-            ctx.Err.WriteLine($"http: no answer from {uri.Host}:{uri.Port}: {Why(ex, certificate)}");
+            ctx.Err.WriteLine($"http: no answer from {uri.Host}:{uri.Port}: {Why(ex, a.Flag("insecure") ? null : certificate, uri)}");
             return 7;
         }
     }
@@ -241,7 +414,7 @@ internal static class HttpTools
     }
 
     /// <summary>Writes the body to a file; returns its size. What goes wrong with the file is told apart from what goes wrong with the connection.</summary>
-    private static async Task<long> SaveAsync(HttpResponseMessage response, string save, CancellationToken ct)
+    private static async Task<(long size, long came, string packed)> SaveAsync(HttpResponseMessage response, string save, CancellationToken ct)
     {
         FileStream target;
         try
@@ -256,7 +429,8 @@ internal static class HttpTools
 
         await using (target)
         {
-            await using var source = await response.Content.ReadAsStreamAsync(ct);
+            var (body, wire, packed) = await BodyAsync(response, ct);
+            await using var source = body;
             var buffer = new byte[1 << 16];
             while (true)
             {
@@ -264,6 +438,10 @@ internal static class HttpTools
                 try
                 {
                     n = await source.ReadAsync(buffer, ct);
+                }
+                catch (Exception ex) when (ex is InvalidDataException or InvalidOperationException && packed.Length > 0)
+                {
+                    throw new BodyNotTaken(response, $"{Mislabeled(packed)} {save} is incomplete ({Format.Bytes(target.Length)}).");
                 }
                 catch (Exception ex) when (ex is IOException or HttpRequestException or OperationCanceledException)
                 {
@@ -282,17 +460,33 @@ internal static class HttpTools
                 }
             }
 
-            return target.Length;
+            return (target.Length, wire.Count, packed);
         }
     }
 
+    private static string Mislabeled(string packed) => $"its body is not the {packed} that its Content-Encoding header says, or is damaged. (--header \"Accept-Encoding: identity\" asks for a plain one.)";
+
     /// <summary>The reason in a few words, without the address again.</summary>
-    private static string Why(Exception ex, string? certificate)
+    private static string Why(Exception ex, string? certificate, Uri uri)
     {
         if (certificate != null) return $"Windows does not trust its {certificate} (--insecure goes ahead anyway)";
         for (Exception? e = ex; e != null; e = e.InnerException)
         {
             if (e is not SocketException socket) continue;
+
+            // Through a proxy it is the proxy that was not reached: the server's port was never asked.
+            if (ProxyFor(uri) is { } via)
+            {
+                return $"it was asked through the proxy {via} (Windows' proxy settings, or HTTP_PROXY), and " + socket.SocketErrorCode switch
+                {
+                    SocketError.ConnectionRefused => $"nothing listens there. {uri.Host} itself was not asked",
+                    SocketError.HostNotFound or SocketError.NoData => $"the name of the proxy was not found (DNS). {uri.Host} itself was not asked",
+                    SocketError.TimedOut => $"the proxy did not answer. {uri.Host} itself was not asked",
+                    SocketError.ConnectionReset => "the proxy closed the connection without an answer",
+                    _ => socket.Message,
+                };
+            }
+
             return socket.SocketErrorCode switch
             {
                 SocketError.ConnectionRefused => "refused, nothing listens on that port",
@@ -307,9 +501,10 @@ internal static class HttpTools
     }
 
     /// <exception cref="BodyNotTaken">The body is longer than <paramref name="most"/>.</exception>
-    private static async Task<byte[]> ReadAsync(HttpResponseMessage response, int most, CancellationToken ct)
+    private static async Task<(byte[] data, long came, string packed)> ReadAsync(HttpResponseMessage response, int most, CancellationToken ct)
     {
-        await using var source = await response.Content.ReadAsStreamAsync(ct);
+        var (body, wire, packed) = await BodyAsync(response, ct);
+        await using var source = body;
         using var all = new MemoryStream();
         var buffer = new byte[1 << 16];
         while (true)
@@ -318,6 +513,10 @@ internal static class HttpTools
             try
             {
                 n = await source.ReadAsync(buffer, ct);
+            }
+            catch (Exception ex) when (ex is InvalidDataException or InvalidOperationException && packed.Length > 0)
+            {
+                throw new BodyNotTaken(response, Mislabeled(packed));
             }
             catch (Exception ex) when (ex is IOException or HttpRequestException or OperationCanceledException)
             {
@@ -329,15 +528,18 @@ internal static class HttpTools
             if (all.Length > most) throw new BodyNotTaken(response, $"its body is more than {Format.Bytes(most)}") { TooLong = true };
         }
 
-        return all.ToArray();
+        return (all.ToArray(), wire.Count, packed);
     }
 
     /// <summary>The body as text in the character set it says, else as UTF-8 when it is that; null when it is not text.</summary>
     private static string? Decode(byte[] data, string? charset)
     {
-        if (data.Take(2000).Count(b => b == 0) > 0 && !(data.Length > 1 && data[0] is 0xFF or 0xFE)) return null;
         Encoding? said = null;
         charset = charset?.Trim('"', '\'', ' ');
+
+        // Zero bytes are no text, except in the two character sets that are full of them, when it says it is one.
+        var wide = charset != null && (charset.StartsWith("utf-16", StringComparison.OrdinalIgnoreCase) || charset.StartsWith("utf-32", StringComparison.OrdinalIgnoreCase));
+        if (!wide && data.Take(2000).Any(b => b == 0) && !(data.Length > 1 && data[0] is 0xFF or 0xFE)) return null;
         if (charset is { Length: > 0 })
         {
             try
@@ -376,14 +578,16 @@ internal static class HttpTools
         try
         {
             using var client = Client(uri, true, false, c => certificate = c);
+            using var request = new HttpRequestMessage(HttpMethod.Get, uri);
+            request.Headers.TryAddWithoutValidation("Accept-Encoding", "gzip, deflate, br");
             using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
             limit.CancelAfter(TimeSpan.FromSeconds(5));
-            using var response = client.Send(new HttpRequestMessage(HttpMethod.Get, uri), HttpCompletionOption.ResponseHeadersRead, limit.Token);
+            using var response = client.Send(request, HttpCompletionOption.ResponseHeadersRead, limit.Token);
             var code = (int)response.StatusCode;
             var said = $"it answers {code} {response.ReasonPhrase}".TrimEnd();
             if (status != null ? code != status : code >= 400) return (false, said);
             if (says == null) return (true, "");
-            var body = Decode(ReadAsync(response, 4 * 1024 * 1024, limit.Token).GetAwaiter().GetResult(), response.Content.Headers.ContentType?.CharSet) ?? "";
+            var body = Decode(ReadAsync(response, 4 * 1024 * 1024, limit.Token).GetAwaiter().GetResult().data, response.Content.Headers.ContentType?.CharSet) ?? "";
             return says.IsMatch(body) ? (true, "") : (false, $"{said}: {(body.Length == 0 ? "no text" : Format.Clip(body.ReplaceLineEndings(" ").Trim(), 120))}");
         }
         catch (OperationCanceledException)
@@ -398,11 +602,11 @@ internal static class HttpTools
         }
         catch (BodyNotTaken ex)
         {
-            return (false, $"it answers {ex.Status}, but {ex.Message}: too long to look for the text in");
+            return (false, $"it answers {ex.Status}, but {ex.Message}{(ex.TooLong ? ": too long to look for the text in" : "")}");
         }
         catch (Exception ex) when (ex is HttpRequestException or IOException)
         {
-            return (false, "no answer: " + Why(ex, certificate));
+            return (false, "no answer: " + Why(ex, certificate, uri));
         }
     }
 }
