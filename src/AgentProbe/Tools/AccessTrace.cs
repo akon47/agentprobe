@@ -1093,11 +1093,11 @@ internal sealed unsafe partial class AccessTracer : IDisposable
         try
         {
             ManagedThreads.Warm(pid); // what reading needs is loaded while the process still runs
-            suspender = Native.Win32.OpenProcess(0x0800, false, pid); // PROCESS_SUSPEND_RESUME
+            suspender = InspectTools.OpenToPause(pid);
             Monitor.Enter(InspectTools.DbgHelpLock, ref locked); // a dump that starts now would take our pause for the program's own
             var paused = System.Diagnostics.Stopwatch.StartNew();
             // Paused while it is read, by our own means: those let it go on also when agentprobe ends in the middle.
-            held = suspender != 0 && InspectTools.PauseProcess(suspender);
+            held = suspender != 0 && InspectTools.PauseProcess(suspender, pid);
             if (!held) throw new InvalidOperationException("the process could not be paused to read it");
             using var target = Microsoft.Diagnostics.Runtime.DataTarget.AttachToProcess(pid, false);
             var modules = target.EnumerateModules().Select(m => (start: m.ImageBase, end: m.ImageBase + (ulong)m.ImageSize, name: Path.GetFileNameWithoutExtension(m.FileName ?? "?"))).ToList();
@@ -1127,7 +1127,7 @@ internal sealed unsafe partial class AccessTracer : IDisposable
         }
         finally
         {
-            if (held) InspectTools.ResumeProcess(suspender);
+            if (held) InspectTools.ResumeProcess(suspender, pid);
             if (locked) Monitor.Exit(InspectTools.DbgHelpLock);
             if (suspender != 0) Native.Win32.CloseHandle(suspender);
         }

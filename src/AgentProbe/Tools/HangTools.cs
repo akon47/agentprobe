@@ -91,7 +91,9 @@ internal sealed partial class HangWatch : IDisposable
         var wanted = Names.Count == 0 ? null : Names.SelectMany(n => ProcessTools.Find(processes, n)).Select(p => p.Pid).ToHashSet();
         var windows = UiTools.EnumerateWindows().Where(w => w.Visible && w.Title.Length > 0 && w.Pid != Environment.ProcessId && w.Class != "Ghost"
                                                             && !frozen.Contains(w.Pid) && (wanted == null || wanted.Contains(w.Pid))).ToList();
-        var hung = windows.Where(Hangs).GroupBy(w => w.Pid).ToDictionary(g => g.Key, g => g.First());
+        // A program that agentprobe itself holds (while a dump of it is written, say) cannot answer: asked about after the
+        // windows were, because that takes its time.
+        var hung = windows.Where(Hangs).GroupBy(w => w.Pid).Where(g => _open.ContainsKey(g.Key) || !InspectTools.StoppedHere(g.Key)).ToDictionary(g => g.Key, g => g.First());
 
         foreach (var (pid, capture) in _open.ToList())
         {
@@ -157,7 +159,16 @@ internal sealed partial class HangWatch : IDisposable
         c.Later = Stacks(window.Pid, "--tid", tid.ToString(), "--frames", "30");
         if (!WithDump) return;
         var folder = Path.Combine(_runtime.WorkDir, "hangs");
-        Directory.CreateDirectory(folder);
+        try
+        {
+            Directory.CreateDirectory(folder);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            c.DumpProblem = ex.Message.ReplaceLineEndings(" ");
+            return;
+        }
+
         var file = Path.Combine(folder, $"{Path.GetFileNameWithoutExtension(name)}-{window.Pid}-{DateTime.Now:HHmmss}.dmp");
         c.Dump = DumpTool.Write(window.Pid, file, Full, out c.DumpProblem) ? file : null;
     }
@@ -189,7 +200,9 @@ internal static class HangTools
               Windows records that a program hung and was closed, not where it was stuck, and keeps no dump of it: once
               the greyed-out window is closed there is nothing left to look at. With this on, the moment a window stops
               responding its program's stacks are taken (who waits for whom, .NET frames, a deadlock), its window
-              thread's again after 1.5s (the same place: stuck; another: busy), and a dump.
+              thread's again after 1.5s (waiting in the same place: stuck; running, or in another: busy), and a dump.
+              NOT caught: a window thread that waits in .NET (a lock, Task.Wait, .Result, WaitOne). It still answers
+              Windows and repaints, and takes no input: `stacks MyApp` while it does shows what it waits for.
               Without names every program with a window is watched. --after: how long a window has not answered before
               it counts (250ms to 5s; 5s is Windows' own measure). Less than 5s needs names, because it asks each of
               their windows with a message twice a second.
@@ -241,7 +254,7 @@ internal static class HangTools
                 ctx.Out.WriteLine(c.Stacks);
                 if (c.Later.Length > 0)
                 {
-                    ctx.Out.WriteLine("--- its window thread 1.5s later" + (Frames(c.Later) is { Count: > 0 } later && Frames(c.Stacks, c.Later) is { } first ? later.SequenceEqual(first) ? " (the same place: stuck there)" : " (another place: it is busy, not stuck)" : ""));
+                    ctx.Out.WriteLine("--- its window thread 1.5s later" + (Frames(c.Later) is { Count: > 0 } later && Frames(c.Stacks, c.Later) is { } first ? later.SequenceEqual(first) ? Waits(c.Later) ? " (the same place: stuck there)" : " (the same function, and it runs: busy in there, not waiting)" : " (another place: it is busy, not stuck)" : ""));
                     ctx.Out.WriteLine(string.Join('\n', c.Later.Split('\n').Skip(1)));
                 }
 
@@ -267,13 +280,16 @@ internal static class HangTools
     private static void List(ToolContext ctx, HangWatch watch)
     {
         var captures = watch.Captures();
-        ctx.Out.WriteLine($"catching hangs of {Who(watch)} for {Format.Duration(DateTime.UtcNow - watch.SinceUtc)}: {captures.Count} caught{(watch.Left > 0 ? $"; more came after that and were not captured (the limit is {captures.Count})" : "")}");
+        ctx.Out.WriteLine($"catching hangs of {Who(watch)} for {Format.Duration(DateTime.UtcNow - watch.SinceUtc)}: {captures.Count} caught{(watch.Left > 0 ? $"; more came after that and were not captured (the limit is {captures.Count})" : "")}" +
+                          (captures.Count == 0 ? ". (A window thread that waits in .NET, for a lock or a Task, still answers Windows and is not caught: `stacks` shows it.)" : ""));
         foreach (var c in captures) ctx.Out.WriteLine(Line(c));
     }
 
     private static string Line(HangCapture c) =>
         $"#{c.No} {Format.Time(c.AtUtc)} {c.Process} (pid {c.Pid}) \"{Format.Clip(c.Window, 50)}\": {c.Outcome}. {c.Why}" +
         (c.Dump != null ? $"\n   dump {c.Dump}" : c.DumpProblem != null ? $"\n   no dump: {c.DumpProblem}" : "");
+
+    private static bool Waits(string thread) => thread.Split('\n').FirstOrDefault(l => l.StartsWith("== ", StringComparison.Ordinal))?.Contains("wait:", StringComparison.Ordinal) == true;
 
     /// <summary>The frames of the one thread in <paramref name="text"/>; with <paramref name="of"/>, of the thread that text is about, out of all of them.</summary>
     private static List<string>? Frames(string text, string? of = null)

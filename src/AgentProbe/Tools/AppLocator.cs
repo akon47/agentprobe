@@ -103,8 +103,8 @@ internal static class AppLocator
                 {
                     using var k = uninstall!.OpenSubKey(sub);
                     if (k?.GetValue("DisplayName") is not string display || !Plain(display).Contains(wanted, StringComparison.Ordinal)) continue;
-                    var icon = (k.GetValue("DisplayIcon") as string)?.Split(',')[0];
-                    Add(icon, $"installed program \"{display}\"");
+                    // "C:\Program Files\MyApp\MyApp.exe,0": the number of the icon goes, a comma in the path stays.
+                    Add(k.GetValue("DisplayIcon") is string icon ? System.Text.RegularExpressions.Regex.Replace(icon, @"\s*,\s*-?[0-9]+\s*$", "") : null, $"installed program \"{display}\"");
                     if (k.GetValue("InstallLocation") is string location && location.Length > 2 && Directory.Exists(location.Trim('"')))
                     {
                         foreach (var exe in Directory.EnumerateFiles(location.Trim('"'), "*.exe").Where(e => Plain(Path.GetFileNameWithoutExtension(e)).Contains(wanted, StringComparison.Ordinal)).Take(2))

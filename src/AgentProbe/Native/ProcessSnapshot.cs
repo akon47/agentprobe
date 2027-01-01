@@ -462,7 +462,7 @@ internal static unsafe partial class ProcessDetails
     }
 
     [LibraryImport("kernel32.dll", EntryPoint = "K32GetMappedFileNameW")]
-    private static partial uint GetMappedFileName(nint process, nint address, char* name, uint size);
+    internal static partial uint GetMappedFileName(nint process, nint address, char* name, uint size);
 
     public static string ExitCodeName(uint code) => code switch
     {

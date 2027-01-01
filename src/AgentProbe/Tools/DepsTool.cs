@@ -52,16 +52,35 @@ internal static partial class DepsTool
         public List<(string dll, List<string> functions)> Imports = [];
         public List<string> DelayImports = [];
         public HashSet<string>? Exports;
+        public string? CutShort; // the file ends before its own sections do
     }
 
-    private static Image? Load(string path, bool wantExports)
+    /// <param name="why">Null, or why there is no image: a file that cannot be opened is not one that is no program.</param>
+    private static Image? Load(string path, bool wantExports, out string? why)
     {
+        why = null;
         try
         {
             using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             using var pe = new PEReader(fs);
             var h = pe.PEHeaders;
-            if (h.PEHeader == null) return null;
+            if (h.PEHeader == null)
+            {
+                why = "not a valid image";
+                return null;
+            }
+
+            // Of a section only what the file has to hold of it: the padding behind it may be left out.
+            var needed = h.SectionHeaders.Select(s => s.SizeOfRawData == 0 ? 0L : (uint)s.PointerToRawData + (long)Math.Min((uint)s.SizeOfRawData, s.VirtualSize == 0 ? uint.MaxValue : (uint)s.VirtualSize)).DefaultIfEmpty(0).Max();
+            if (needed > fs.Length)
+            {
+                return new Image
+                {
+                    Path = path, Machine = h.CoffHeader.Machine, Exports = wantExports ? [] : null,
+                    CutShort = $"it is cut short: {fs.Length} bytes are there, and its own headers say {needed} at least (an unfinished copy or download?)",
+                };
+            }
+
             var image = new Image { Path = path, Machine = h.CoffHeader.Machine, Managed = h.CorHeader != null, Description = FileTools.DescribePe(path) ?? "" };
             var is64 = h.PEHeader.Magic == PEMagic.PE32Plus;
 
@@ -145,8 +164,14 @@ internal static partial class DepsTool
 
             return image;
         }
-        catch (Exception ex) when (ex is BadImageFormatException or IOException or UnauthorizedAccessException or InvalidOperationException)
+        catch (Exception ex) when (ex is BadImageFormatException or InvalidOperationException)
         {
+            why = "not a valid image";
+            return null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            why = $"it cannot be read: {(ex is UnauthorizedAccessException ? "access denied" : ex.HResult == unchecked((int)0x80070020) ? "another program has it open for itself alone" : ex.Message.ReplaceLineEndings(" "))}";
             return null;
         }
     }
@@ -254,8 +279,14 @@ internal static partial class DepsTool
         if (a.Positionals.Count == 0) return Task.FromResult(ctx.Fail("deps: which file?"));
         var path = ctx.Runtime.ResolvePath(a.Positionals[0]);
         if (!File.Exists(path)) return Task.FromResult(ctx.Fail($"deps: {path} does not exist."));
-        var root = Load(path, false);
-        if (root == null) return Task.FromResult(ctx.Fail($"deps: {path} is not a Windows executable image."));
+        var root = Load(path, false, out var notRead);
+        if (root == null) return Task.FromResult(ctx.Fail(notRead == "not a valid image" ? $"deps: {path} is not a Windows executable image." : $"deps: {path}: {notRead}. Nothing was checked."));
+        if (root.CutShort != null)
+        {
+            ctx.Out.WriteLine($"{path}\nCUT SHORT   {root.CutShort}. Windows does not start it; nothing else was checked.\n1 problem(s)");
+            return Task.FromResult(1);
+        }
+
         if (a.Flag("run")) return RunWithHostTraceAsync(ctx, a, path);
 
         var o = ctx.Out;
@@ -264,7 +295,9 @@ internal static partial class DepsTool
         var tree = new StringBuilder();
 
         // A framework-dependent .NET app starts through a small native host (MyApp.exe) next to MyApp.runtimeconfig.json.
-        if (root.Managed || File.Exists(Path.ChangeExtension(path, ".runtimeconfig.json"))) CheckDotnet(path, root, problems, o);
+        string? notChecked = null; // said in the "ok" line: what could not be looked at
+        if (ReadBundle(path) is { } bundle) notChecked = CheckBundle(path, bundle, root, problems, o);
+        else if (root.Managed || File.Exists(Path.ChangeExtension(path, ".runtimeconfig.json"))) CheckDotnet(path, root, problems, o);
         else if (HostIsBoundTo(path, Path.GetFileNameWithoutExtension(path) + ".dll") && IsLooseAppHost(path) && !File.Exists(Path.Combine(Path.GetDirectoryName(path)!, "hostpolicy.dll"))) // with a runtime of its own next to it nothing is claimed
             problems.Add($"NO CONFIG   {Path.GetFileNameWithoutExtension(path)}.runtimeconfig.json is not next to the exe: it is only the .NET host for {Path.GetFileNameWithoutExtension(path)}.dll and does not start without it (copied without the rest of its folder?)");
 
@@ -283,16 +316,48 @@ internal static partial class DepsTool
         var notes = new List<string>(); // said, not counted as problems
         var arm64X = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-        string? Resolve(string dll)
+        // Windows on ARM64 gives an x64 program its system DLLs as ARM64X files, and loads their x64 side.
+        // The export list read here is the ARM64 side's, so it is not compared for them. This rule is
+        // written from the file format; it has not been tried on a PC with Windows on ARM64.
+        bool FitsHybrid(Image dep) => dep.Arm64X && root.Machine == Machine.Amd64 && System.Runtime.InteropServices.RuntimeInformation.OSArchitecture == System.Runtime.InteropServices.Architecture.Arm64;
+        bool FitsArch(Image dep) => dep.Machine == root.Machine || FitsHybrid(dep) || (dep.Managed && dep.Machine == Machine.I386);
+        var knownDlls = KnownDlls();
+        var broken = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase); // a file that is no usable image: why
+
+        // As the loader does it: one of the DLLs Windows keeps loaded comes from its own folder, whatever lies next to
+        // the program. Else the first folder that has it, but a sound DLL for the other bitness is passed over (tried
+        // with Windows 11). A file that is no sound DLL at all is not: it stops the search, and the program.
+        string? Resolve(string dll, out List<string> passed)
         {
+            passed = [];
+            if (knownDlls.Contains(dll) && File.Exists(Path.Combine(systemDir, dll))) return Path.Combine(systemDir, dll);
             foreach (var dir in searchDirs)
             {
-                var candidate = Path.Combine(dir, dll);
-                if (File.Exists(candidate)) return candidate;
+                string candidate;
+                try
+                {
+                    candidate = Path.GetFullPath(Path.Combine(dir, dll));
+                }
+                catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+                {
+                    continue; // an entry of PATH that is no folder
+                }
+
+                if (!File.Exists(candidate)) continue;
+                if (!cache.TryGetValue(candidate, out var dep))
+                {
+                    cache[candidate] = dep = Load(candidate, true, out var why);
+                    if (why != null) broken[candidate] = why;
+                }
+
+                if (dep == null || dep.CutShort != null || FitsArch(dep)) return candidate;
+                if (!passed.Contains(candidate, StringComparer.OrdinalIgnoreCase)) passed.Add(candidate);
             }
 
             return null;
         }
+
+        static string Arch(Image image) => image.Description.Split(' ')[0];
 
         void Walk(Image image, string chain, int depth)
         {
@@ -305,7 +370,16 @@ internal static partial class DepsTool
                     continue; // API sets are resolved by Windows itself, not by a file on disk
                 }
 
-                var found = Resolve(dll);
+                var found = Resolve(dll, out var passed);
+                if (found == null && passed.Count > 0)
+                {
+                    // Only for the other bitness: what it lacks or needs says nothing about this program.
+                    var wrong = cache[passed[0]]!;
+                    problems.Add($"WRONG ARCH  {string.Join(" and ", passed)} {(passed.Count == 1 ? "is" : "are")} {(wrong.Arm64X && root.Machine == Machine.Amd64 ? "ARM64X (ARM64 and x64 code in one file, which only Windows on ARM64 loads into an x64 program)" : Arch(wrong))} but {Path.GetFileName(root.Path)} is {Arch(root)}, and no {dll} that fits was found (fails with 0xC000007B)  needed by {chain}");
+                    tree.Append(indent).Append(dll).Append("  ").Append(passed[0]).Append("  WRONG ARCH\n");
+                    continue;
+                }
+
                 if (found == null)
                 {
                     var hint = Hint(dll, root.Machine);
@@ -340,27 +414,31 @@ internal static partial class DepsTool
                 }
 
                 resolved++;
-                if (!cache.TryGetValue(found, out var dep)) cache[found] = dep = Load(found, true);
+                if (!cache.TryGetValue(found, out var dep))
+                {
+                    cache[found] = dep = Load(found, true, out var why); // one of Windows' own (see Resolve)
+                    if (why != null) broken[found] = why;
+                }
+
                 var system = found.StartsWith(windir, StringComparison.OrdinalIgnoreCase);
                 tree.Append(indent).Append(dll).Append("  ").Append(found).Append('\n');
-                if (dep == null)
+                if (passed.Count > 0) notes.Add($"passed over: {string.Join(" and ", passed)} {(passed.Count == 1 ? "is" : "are")} {Arch(cache[passed[0]]!)}, so Windows goes on looking and takes {found}");
+                if (dep == null || dep.CutShort != null)
                 {
-                    problems.Add($"UNREADABLE  {found}  needed by {chain} (not a valid image, or access denied)");
+                    problems.Add($"UNREADABLE  {found}  needed by {chain} ({dep?.CutShort ?? broken.GetValueOrDefault(found, "not a valid image")})");
                     continue;
                 }
 
-                // Windows on ARM64 gives an x64 program its system DLLs as ARM64X files, and loads their x64 side.
-                // The export list read here is the ARM64 side's, so it is not compared for them. This rule is
-                // written from the file format; it has not been tried on a PC with Windows on ARM64.
-                var hybrid = dep.Arm64X && root.Machine == Machine.Amd64;
-                var fitsHybrid = hybrid && System.Runtime.InteropServices.RuntimeInformation.OSArchitecture == System.Runtime.InteropServices.Architecture.Arm64;
+                var fitsHybrid = FitsHybrid(dep);
                 if (fitsHybrid) arm64X.Add(found);
-                if (dep.Machine != root.Machine && !fitsHybrid && !(dep.Managed && dep.Machine == Machine.I386))
-                    problems.Add($"WRONG ARCH  {found} is {(hybrid ? "ARM64X (ARM64 and x64 code in one file, which only Windows on ARM64 loads into an x64 program)" : dep.Description.Split(' ')[0])} but {Path.GetFileName(root.Path)} is {root.Description.Split(' ')[0]} (fails with 0xC000007B)  needed by {chain}");
 
                 // Common controls, GDI+ and the VC++ 2005/2008 runtimes are picked from WinSxS by the app's manifest,
                 // not from the folder searched here, so their export lists cannot be judged from this copy.
-                if (dep.Exports != null && dep.Exports.Count > 0 && !SideBySide(dll) && !fitsHybrid)
+                if (dep.Exports is { Count: 0 } && functions.Any(f => f.Length > 0) && !SideBySide(dll) && !fitsHybrid)
+                {
+                    problems.Add($"NO EXPORT   {found} exports nothing at all, and {functions.Count} function{(functions.Count == 1 ? " is" : "s are")} taken from it: it is another file of that name ({(dep.Managed ? "a .NET assembly" : "a DLL of resources only?")}; 0xC000007B)  needed by {chain}");
+                }
+                else if (dep.Exports is { Count: > 0 } && !SideBySide(dll) && !fitsHybrid)
                 {
                     var missing = functions.Where(f => f.Length > 0 && !dep.Exports.Contains(f)).ToList();
                     if (missing.Count > 0)
@@ -374,7 +452,7 @@ internal static partial class DepsTool
 
         Walk(root, Path.GetFileName(path), 0);
 
-        var optionalMissing = root.DelayImports.Where(d => !d.StartsWith("api-ms-", StringComparison.OrdinalIgnoreCase) && !d.StartsWith("ext-ms-", StringComparison.OrdinalIgnoreCase) && Resolve(d) == null).ToList();
+        var optionalMissing = root.DelayImports.Where(d => !d.StartsWith("api-ms-", StringComparison.OrdinalIgnoreCase) && !d.StartsWith("ext-ms-", StringComparison.OrdinalIgnoreCase) && Resolve(d, out _) == null).ToList();
 
         if (a.Flag("tree"))
         {
@@ -387,10 +465,101 @@ internal static partial class DepsTool
         if (arm64X.Count > 0) o.WriteLine($"{arm64X.Count} of the DLLs are ARM64X files (ARM64 and x64 code in one file): taken as fitting this x64 program, as Windows on ARM64 loads their x64 side; the functions that side exports were not compared");
         if (optionalMissing.Count > 0) o.WriteLine($"delay-loaded, missing (fails only when that feature is used): {string.Join(", ", optionalMissing)}");
         o.WriteLine(problems.Count == 0
-            ? $"ok: {resolved} imports resolved{(apiSets > 0 ? $", {apiSets} API-set imports left to Windows" : "")}; searched {Path.GetDirectoryName(path)}, {systemDir}, PATH"
-            : $"{problems.Distinct().Count()} problem(s). DLLs searched in: app folder, {systemDir}, {windir}, PATH");
+            ? $"ok: {resolved} imports resolved{(apiSets > 0 ? $", {apiSets} API-set imports left to Windows" : "")}; searched {Path.GetDirectoryName(path)}, {systemDir}, PATH{(notChecked != null ? $". NOT checked: {notChecked}" : "")}"
+            : $"{problems.Distinct().Count()} problem(s). DLLs searched in: app folder, {systemDir}, {windir}, PATH{(notChecked != null ? $". NOT checked: {notChecked}" : "")}");
         if (root.Imports.Count == 0 && !root.Managed) o.WriteLine("(no import table: packed/protected executable, or a resource-only DLL)");
         return Task.FromResult(problems.Count == 0 ? 0 : 1);
+    }
+
+    /// <summary>The DLLs Windows keeps loaded and gives every program from there, by file name.</summary>
+    private static HashSet<string> KnownDlls()
+    {
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            using var key = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Session Manager\KnownDLLs");
+            foreach (var value in key?.GetValueNames() ?? [])
+                if (key!.GetValue(value) is string name && name.EndsWith(".dll", StringComparison.OrdinalIgnoreCase)) names.Add(name);
+        }
+        catch (Exception ex) when (ex is System.Security.SecurityException or UnauthorizedAccessException or IOException)
+        {
+            // then they are looked for like the others
+        }
+
+        return names;
+    }
+
+    // ------------------------------------------------------------------ .NET apps packed into one file
+
+    /// <param name="Config">The .runtimeconfig.json in it, or null when it has none or the place it names is not in the file.</param>
+    private sealed record Bundle(uint Major, byte[]? Config);
+
+    /// <summary>
+    /// The header of a .NET app packed into its exe (PublishSingleFile): where it is stands right before the mark every
+    /// app host has in it. Null for anything else, also for an app host whose app lies next to it.
+    /// </summary>
+    private static Bundle? ReadBundle(string exe)
+    {
+        uint major = 0;
+        var packed = false;
+        try
+        {
+            using var fs = new FileStream(exe, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            var head = new byte[Math.Min(fs.Length, 64 << 20)]; // the host itself, which is first in the file
+            fs.ReadExactly(head);
+            var at = head.AsSpan().IndexOf(BundleMark);
+            var offset = at < 8 ? 0 : BitConverter.ToInt64(head, at - 8);
+            if (offset <= 0 || offset >= fs.Length) return null;
+            packed = true;
+            fs.Position = offset;
+            using var r = new BinaryReader(fs, Encoding.UTF8);
+            major = r.ReadUInt32();
+            _ = r.ReadUInt32(); // minor
+            _ = r.ReadInt32();  // files
+            _ = r.ReadString(); // the bundle's id
+            if (major < 2) return new Bundle(major, null); // .NET Core 3: the header does not say where the configuration is
+            _ = r.ReadInt64();  // .deps.json: offset, size
+            _ = r.ReadInt64();
+            var (configAt, size) = (r.ReadInt64(), r.ReadInt64());
+            if (configAt <= 0 || size is <= 0 or > 1 << 20 || configAt + size > fs.Length) return new Bundle(major, null);
+            var config = new byte[size];
+            fs.Position = configAt;
+            fs.ReadExactly(config);
+            return new Bundle(major, config);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or FormatException or ArgumentException)
+        {
+            return packed ? new Bundle(major, null) : null;
+        }
+    }
+
+    /// <summary>A packed app needs the runtime it was built for as any other does. Returns what could not be checked, or null.</summary>
+    private static string? CheckBundle(string path, Bundle bundle, Image root, List<string> problems, TextWriter o)
+    {
+        if (bundle.Config == null)
+        {
+            o.WriteLine(".NET app packed into one file; the configuration in it could not be read");
+            return "which .NET runtime it needs and whether that is installed (`deps <exe> --run` starts it and tells)";
+        }
+
+        var source = $"the .runtimeconfig.json in {Path.GetFileName(path)}";
+        try
+        {
+            using var doc = HostJson(bundle.Config);
+            var wanted = WantedFrameworks(doc.RootElement, out var options);
+            if (wanted.Count == 0) o.WriteLine(".NET app packed into one file, self-contained (brings its own runtime)");
+            else
+            {
+                o.WriteLine(".NET app packed into one file, framework-dependent");
+                CheckRuntimes(wanted, options, root, problems, o);
+            }
+        }
+        catch (Exception ex) when (ex is System.Text.Json.JsonException or InvalidDataException)
+        {
+            problems.Add($"BAD CONFIG  {source}: {Format.Clip(ex.Message, 160)}: the .NET host does not start the app with it");
+        }
+
+        return null;
     }
 
     /// <summary>Managed apps fail before any DLL import matters: check that the runtime they ask for exists.</summary>
@@ -419,14 +588,8 @@ internal static partial class DepsTool
         var appName = Path.GetFileNameWithoutExtension(path);
         try
         {
-            using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(config), HostJson);
-            var wanted = new List<(string name, string version)>();
-            if (doc.RootElement.TryGetProperty("runtimeOptions", out var options))
-            {
-                if (options.TryGetProperty("framework", out var single)) wanted.Add((single.GetProperty("name").GetString()!, single.GetProperty("version").GetString()!));
-                if (options.TryGetProperty("frameworks", out var many))
-                    foreach (var f in many.EnumerateArray()) wanted.Add((f.GetProperty("name").GetString()!, f.GetProperty("version").GetString()!));
-            }
+            using var doc = HostJson(File.ReadAllBytes(config));
+            var wanted = WantedFrameworks(doc.RootElement, out var options);
 
             // The app's own DLL. The exe is a small native host with the DLL's name written into it; only when
             // that name is found there is its absence called a problem.
@@ -473,50 +636,105 @@ internal static partial class DepsTool
             }
 
             o.WriteLine($".NET app, framework-dependent; {depsNote}" + (ownRuntime ? $"; the folder also has hostfxr.dll and coreclr.dll of its own (host {hostVersion})" : ""));
-            var is32 = root.Description.StartsWith("x86", StringComparison.Ordinal) || root.Description.Contains("32-bit preferred", StringComparison.Ordinal);
-            var arch = is32 ? "x86" : root.Machine == Machine.Arm64 ? "arm64" : "x64";
-
-            // Where the host looks, and how far it rolls forward, depends on the environment the program starts
-            // in (DOTNET_ROOT, DOTNET_ROLL_FORWARD). A program started on this PC (Start menu, Explorer, a
-            // shortcut) gets the user's and the PC's variables, and that decides whether there is a problem. One
-            // that agentprobe starts gets agentprobe's own, which a shell may have changed: said when it differs.
-            var configured = ConfiguredRollForward(options);
-            var here = HostView.Of(arch, is32, configured, n => Environment.GetEnvironmentVariable(n, EnvironmentVariableTarget.User) is { Length: > 0 } user ? user : Environment.GetEnvironmentVariable(n, EnvironmentVariableTarget.Machine), "the user's or the PC's environment");
-            var own = HostView.Of(arch, is32, configured, Environment.GetEnvironmentVariable, "agentprobe's own environment");
-            var differs = !own.Root.Equals(here.Root, StringComparison.OrdinalIgnoreCase) || own.Roll != here.Roll;
-            foreach (var (name, version) in wanted)
-            {
-                var installed = here.Installed(name);
-                var kind = name.Contains("WindowsDesktop", StringComparison.Ordinal) ? "Desktop " : name.Contains("AspNetCore", StringComparison.Ordinal) ? "ASP.NET Core " : "";
-                o.WriteLine($".NET app needs {name} {version} ({arch}{(here.Roll != "minor" ? ", rollForward " + here.RollName : "")}); in {here.Root} ({here.Why}): {(installed.Count > 0 ? string.Join(", ", installed) : "none")}");
-                var fits = installed.Any(v => Fits(v, version, here.Roll));
-                var ownInstalled = differs ? own.Installed(name) : installed;
-                var ownFits = differs ? ownInstalled.Where(v => Fits(v, version, own.Roll)).ToList() : [];
-                if (!fits)
-                {
-                    problems.Add($"NO RUNTIME  {Wanted(name, version, here.Roll)} ({arch}) was not found in {Path.Combine(here.Root, "shared", name)}, where the .NET host looks for a program started on this PC ({here.Why})\n" +
-                                 $"            -> install the .NET {version.Split('.')[0]} {kind}Runtime ({arch})" +
-                                 (!differs ? "" : ownFits.Count > 0
-                                     ? $"\n            -> a program that agentprobe starts (start, exec, deps --run) finds {string.Join(", ", ownFits)} in {own.Root} ({own.Why}); one started from the Start menu or Explorer does not"
-                                     : $"\n            -> nor in {own.Root}, where it looks for a program that agentprobe starts ({own.Why})"));
-                }
-                else if (differs && ownFits.Count == 0)
-                {
-                    // Not a problem of the app on this PC, but of starting it from here: said, not counted.
-                    o.WriteLine($"! a program that agentprobe starts (start, exec, deps --run) gets {own.Why}: the .NET host then looks in {own.Root} only, where {Wanted(name, version, own.Roll)} was not found ({(ownInstalled.Count > 0 ? "there: " + string.Join(", ", ownInstalled) : "none there")}), and ends with 0x80008096");
-                }
-            }
+            CheckRuntimes(wanted, options, root, problems, o);
         }
-        catch (Exception ex) when (ex is System.Text.Json.JsonException or IOException or KeyNotFoundException or InvalidOperationException or UnauthorizedAccessException)
+        catch (Exception ex) when (ex is System.Text.Json.JsonException or InvalidDataException)
         {
-            o.WriteLine($".NET app; could not read {Path.GetFileName(config)}: {ex.Message}");
-            if (ex is System.Text.Json.JsonException)
-                problems.Add($"BAD CONFIG  {Path.GetFileName(config)} is not valid JSON ({Format.Clip(ex.Message, 120)}): the .NET host cannot read it either");
+            o.WriteLine($".NET app; {Path.GetFileName(config)} cannot be used");
+            problems.Add($"BAD CONFIG  {Path.GetFileName(config)}: {Format.Clip(ex.Message, 160)}: the .NET host does not start the app with it");
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            problems.Add($"UNREADABLE  {Path.GetFileName(config)} could not be read, so which .NET runtime the app needs is not known: {Format.Clip(ex.Message, 160)}");
         }
     }
 
-    /// <summary>The .NET host reads its JSON files with comments allowed; a file is only called unreadable when the host would say so too.</summary>
-    private static readonly System.Text.Json.JsonDocumentOptions HostJson = new() { CommentHandling = System.Text.Json.JsonCommentHandling.Skip };
+    /// <summary>The frameworks a .runtimeconfig.json asks for; none when the app brings its own.</summary>
+    /// <exception cref="InvalidDataException">It is JSON, but not of the shape the .NET host takes: it was seen to end or crash with each of these.</exception>
+    private static List<(string name, string version)> WantedFrameworks(System.Text.Json.JsonElement config, out System.Text.Json.JsonElement options)
+    {
+        options = default;
+        if (config.ValueKind != System.Text.Json.JsonValueKind.Object) throw new InvalidDataException("it is not a JSON object");
+        if (!config.TryGetProperty("runtimeOptions", out options)) return [];
+        if (options.ValueKind != System.Text.Json.JsonValueKind.Object) throw new InvalidDataException("runtimeOptions is not an object");
+        var wanted = new List<(string, string)>();
+        static (string, string) One(System.Text.Json.JsonElement f)
+        {
+            if (f.ValueKind != System.Text.Json.JsonValueKind.Object) throw new InvalidDataException("a framework in it is not an object");
+            string Text(string what) => f.TryGetProperty(what, out var v) && v.ValueKind == System.Text.Json.JsonValueKind.String && v.GetString() is { Length: > 0 } text ? text
+                : throw new InvalidDataException($"a framework in it has no {what} (a text is expected there)");
+            return (Text("name"), Text("version"));
+        }
+
+        if (options.TryGetProperty("framework", out var single)) wanted.Add(One(single));
+        if (options.TryGetProperty("frameworks", out var many))
+        {
+            if (many.ValueKind != System.Text.Json.JsonValueKind.Array) throw new InvalidDataException("frameworks is not a list");
+            foreach (var f in many.EnumerateArray()) wanted.Add(One(f));
+        }
+
+        return wanted;
+    }
+
+    /// <summary>Is each framework the app asks for where the .NET host looks for it, in a version it takes?</summary>
+    private static void CheckRuntimes(List<(string name, string version)> wanted, System.Text.Json.JsonElement options, Image root, List<string> problems, TextWriter o)
+    {
+        var is32 = root.Description.StartsWith("x86", StringComparison.Ordinal) || root.Description.Contains("32-bit preferred", StringComparison.Ordinal);
+        var arch = is32 ? "x86" : root.Machine == Machine.Arm64 ? "arm64" : "x64";
+
+        // Where the host looks, and how far it rolls forward, depends on the environment the program starts
+        // in (DOTNET_ROOT, DOTNET_ROLL_FORWARD). A program started on this PC (Start menu, Explorer, a
+        // shortcut) gets the user's and the PC's variables, and that decides whether there is a problem. One
+        // that agentprobe starts gets agentprobe's own, which a shell may have changed: said when it differs.
+        var configured = ConfiguredRollForward(options);
+        var here = HostView.Of(arch, is32, configured, n => Environment.GetEnvironmentVariable(n, EnvironmentVariableTarget.User) is { Length: > 0 } user ? user : Environment.GetEnvironmentVariable(n, EnvironmentVariableTarget.Machine), "the user's or the PC's environment");
+        var own = HostView.Of(arch, is32, configured, Environment.GetEnvironmentVariable, "agentprobe's own environment");
+        var differs = !own.Root.Equals(here.Root, StringComparison.OrdinalIgnoreCase) || own.Roll != here.Roll;
+        foreach (var (name, version) in wanted)
+        {
+            var installed = here.Installed(name);
+            var kind = name.Contains("WindowsDesktop", StringComparison.Ordinal) ? "Desktop " : name.Contains("AspNetCore", StringComparison.Ordinal) ? "ASP.NET Core " : "";
+            o.WriteLine($".NET app needs {name} {version} ({arch}{(here.Roll != "minor" ? ", rollForward " + here.RollName : "")}); in {here.Root} ({here.Why}): {(installed.Count > 0 ? string.Join(", ", installed) : "none")}");
+            var fits = installed.Any(v => Fits(v, version, here.Roll));
+            var ownInstalled = differs ? own.Installed(name) : installed;
+            var ownFits = differs ? ownInstalled.Where(v => Fits(v, version, own.Roll)).ToList() : [];
+            if (!fits)
+            {
+                problems.Add($"NO RUNTIME  {Wanted(name, version, here.Roll)} ({arch}) was not found in {Path.Combine(here.Root, "shared", name)}, where the .NET host looks for a program started on this PC ({here.Why})\n" +
+                             $"            -> install the .NET {version.Split('.')[0]} {kind}Runtime ({arch})" +
+                             (!differs ? "" : ownFits.Count > 0
+                                 ? $"\n            -> a program that agentprobe starts (start, exec, deps --run) finds {string.Join(", ", ownFits)} in {own.Root} ({own.Why}); one started from the Start menu or Explorer does not"
+                                 : $"\n            -> nor in {own.Root}, where it looks for a program that agentprobe starts ({own.Why})"));
+            }
+            else if (differs && ownFits.Count == 0)
+            {
+                // Not a problem of the app on this PC, but of starting it from here: said, not counted.
+                o.WriteLine($"! a program that agentprobe starts (start, exec, deps --run) gets {own.Why}: the .NET host then looks in {own.Root} only, where {Wanted(name, version, own.Roll)} was not found ({(ownInstalled.Count > 0 ? "there: " + string.Join(", ", ownInstalled) : "none there")}), and ends with 0x80008096");
+            }
+        }
+    }
+
+    /// <summary>
+    /// A JSON file as the .NET host reads it, so that one is only called unreadable when the host would say so too: UTF-8
+    /// with or without its mark and nothing else, comments allowed, and only the first value: what follows is not looked at.
+    /// </summary>
+    /// <exception cref="System.Text.Json.JsonException">The host cannot read it.</exception>
+    private static System.Text.Json.JsonDocument HostJson(byte[] file)
+    {
+        ReadOnlySpan<byte> text = file;
+        if (text.StartsWith((ReadOnlySpan<byte>)[0xFF, 0xFE]) || text.StartsWith((ReadOnlySpan<byte>)[0xFE, 0xFF]))
+            throw new System.Text.Json.JsonException("it is UTF-16, and only UTF-8 is read (Windows PowerShell's Out-File and > write UTF-16)");
+        if (text.StartsWith((ReadOnlySpan<byte>)[0xEF, 0xBB, 0xBF])) text = text[3..];
+        var reader = new System.Text.Json.Utf8JsonReader(text, new System.Text.Json.JsonReaderOptions { CommentHandling = System.Text.Json.JsonCommentHandling.Skip });
+        try
+        {
+            return System.Text.Json.JsonDocument.ParseValue(ref reader);
+        }
+        catch (System.Text.Json.JsonException ex)
+        {
+            throw new System.Text.Json.JsonException($"not valid JSON ({ex.Message})");
+        }
+    }
 
     /// <summary>
     /// What the .NET host of a framework-dependent app goes by in one environment: the folder it takes for the .NET
@@ -647,11 +865,7 @@ internal static partial class DepsTool
         try
         {
             var bytes = File.ReadAllBytes(exe);
-            var at = bytes.AsSpan().IndexOf((ReadOnlySpan<byte>)
-            [
-                0x8B, 0x12, 0x02, 0xB9, 0x6A, 0x61, 0x20, 0x38, 0x72, 0x7B, 0x93, 0x02, 0x14, 0xD7, 0xA0, 0x32,
-                0x13, 0xF5, 0xB9, 0xE6, 0xEF, 0xAE, 0x33, 0x18, 0xEE, 0x3B, 0x2D, 0xCE, 0x24, 0xB3, 0x6A, 0xAE,
-            ]);
+            var at = bytes.AsSpan().IndexOf(BundleMark);
             return at >= 8 && BitConverter.ToInt64(bytes, at - 8) == 0;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -659,6 +873,12 @@ internal static partial class DepsTool
             return false;
         }
     }
+
+    private static ReadOnlySpan<byte> BundleMark =>
+    [
+        0x8B, 0x12, 0x02, 0xB9, 0x6A, 0x61, 0x20, 0x38, 0x72, 0x7B, 0x93, 0x02, 0x14, 0xD7, 0xA0, 0x32,
+        0x13, 0xF5, 0xB9, 0xE6, 0xEF, 0xAE, 0x33, 0x18, 0xEE, 0x3B, 0x2D, 0xCE, 0x24, 0xB3, 0x6A, 0xAE,
+    ];
 
     /// <summary>True when the exe is a .NET app host that has <paramref name="dllName"/> written into it as the DLL to run.</summary>
     private static bool HostIsBoundTo(string exe, string dllName)
@@ -691,7 +911,7 @@ internal static partial class DepsTool
         var file = Path.GetFileName(depsFile);
         try
         {
-            using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(depsFile), HostJson);
+            using var doc = HostJson(File.ReadAllBytes(depsFile));
             var rootElement = doc.RootElement;
             if (!rootElement.TryGetProperty("runtimeTarget", out var rt) || !rt.TryGetProperty("name", out var targetName) ||
                 !rootElement.TryGetProperty("targets", out var targets) || !targets.TryGetProperty(targetName.GetString() ?? "", out var target))
@@ -730,7 +950,7 @@ internal static partial class DepsTool
         catch (Exception ex) when (ex is System.Text.Json.JsonException or IOException or UnauthorizedAccessException or InvalidOperationException)
         {
             if (ex is System.Text.Json.JsonException)
-                problems.Add($"BAD DEPS    {file} is not valid JSON ({Format.Clip(ex.Message, 120)}): the .NET host cannot read it either");
+                problems.Add($"BAD DEPS    {file}: {Format.Clip(ex.Message, 160)}: the .NET host cannot read it either");
             return $"{file} could not be read ({Format.Clip(ex.Message, 80)})";
         }
     }

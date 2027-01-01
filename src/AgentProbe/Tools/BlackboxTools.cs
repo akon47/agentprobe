@@ -133,6 +133,9 @@ internal sealed class Blackbox : IDisposable
             if (p.Pid is 0 or 4) continue;
             var key = (p.Pid, p.CreateTime);
             seen.Add(key);
+            // No thread: a copy of a program's memory (`heap` reads one), or a program that is not running yet. A handle
+            // to such a copy would keep it there, as if the program still ran.
+            if (p.Threads == 0 && !_processes.ContainsKey(key)) continue;
             var bytes = p.ReadBytes + p.WriteBytes;
             var isNamed = IsNamed(p);
             if (_processes.TryGetValue(key, out var known))
@@ -157,7 +160,7 @@ internal sealed class Blackbox : IDisposable
             var (code, crashed) = ("", false);
             if (p.handle != 0)
             {
-                if (Win32.GetExitCodeProcess(p.handle, out var exit) && exit != Win32.STILL_ACTIVE)
+                if (Win32.HasEnded(p.handle, out var exit))
                 {
                     code = " code " + ProcessDetails.ExitCodeName(exit);
                     crashed = Watcher.IsCrashCode(exit);

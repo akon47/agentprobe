@@ -768,7 +768,7 @@ internal static partial class FileTools
     /// in pieces). Each line is decoded on its own (strict UTF-8, else the ANSI code page) and a piece is cut between two
     /// characters, so a multi-byte character is never cut and a file that mixes encodings still reads correctly.
     /// </summary>
-    private static IEnumerable<(string text, long end, bool complete, bool more)> Pieces(FileStream fs, long start, Encoding? utf16)
+    internal static IEnumerable<(string text, long end, bool complete, bool more)> Pieces(FileStream fs, long start, Encoding? utf16)
     {
         const int maxLine = 1 << 20; // a "line" longer than 1 MB is binary data or a minified blob: hand it out in pieces
 
@@ -863,6 +863,8 @@ internal static partial class FileTools
     {
         var a = ArgParser.Parse(args, "hashes");
         if (a.Positionals.Count == 0) return Task.FromResult(ctx.Fail("stat: which file?"));
+        if (new[] { "strings", "min", "max" }.FirstOrDefault(o => a.Has(o) && (a.Flag("hashes") || !a.Has("strings"))) is { } unused)
+            return Task.FromResult(ctx.Fail($"stat: --{unused} {(unused == "strings" ? "does not go with --hashes" : a.Flag("hashes") ? "goes with --strings, not with --hashes" : "goes with --strings REGEX")}. Nothing was read."));
         if (a.Flag("hashes"))
         {
             var folder = ctx.Runtime.ResolvePath(a.Positionals[0]);
@@ -923,8 +925,8 @@ internal static partial class FileTools
             ctx.Out.WriteLine($"  size      {fi.Length} ({Format.Bytes(fi.Length)})");
             ctx.Out.WriteLine($"  modified  {Format.Dated(fi.LastWriteTimeUtc)}   created {Format.Dated(fi.CreationTimeUtc)}   attrs {fi.Attributes}");
             var vi = FileVersionInfo.GetVersionInfo(path);
-            if (!string.IsNullOrEmpty(vi.FileVersion))
-                ctx.Out.WriteLine($"  version   file {vi.FileVersion}  product {vi.ProductVersion}  \"{Format.Clip(vi.FileDescription, 60)}\"  {Format.Clip(vi.CompanyName, 40)}");
+            if (FileVersions.WithText(vi) is { Length: > 0 } version)
+                ctx.Out.WriteLine($"  version   file {version}  product {FileVersions.Product(vi)}  \"{Format.Clip(vi.FileDescription, 60)}\"  {Format.Clip(vi.CompanyName, 40)}");
             if (DescribePe(path) is { } pe) ctx.Out.WriteLine($"  image     {pe}");
             if (path.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase))
             {

@@ -23,7 +23,10 @@ internal static partial class InspectTools
               function itself (SELF) and with what it called (WITHIN), the program's own functions behind a hot
               library call, and the stack seen most. .NET Core 3 and later: sampled by the runtime itself, about every
               millisecond, .NET methods only (--native looks at the native stacks instead). No administrator rights.
-              Suspends each thread for an instant, walks its stack and resumes it; the process keeps running.
+              Counted by the processor cycles each thread used, so one that only wakes up now and then does not look busy;
+              the first line says how much of all the process used could not be given to a function.
+              Suspends each thread for an instant, walks its stack and resumes it; the process keeps running. Also when
+              agentprobe is killed in that instant (on Windows 11; on an older Windows what was stopped then stays so).
               Each call is written to the activity log on the target, with whose threads were stopped.
               Threads with the same stack are printed once. The thread that owns the windows is marked "UI thread".
               Function names come from PDB files when they sit next to the module (or _NT_SYMBOL_PATH is set on the
@@ -97,6 +100,7 @@ internal static partial class InspectTools
             if (a.GetDuration("sample") is { } sample)
             {
                 if (ownModules != null || windowsModules != null) return Task.FromResult(ctx.Fail("stacks: --sample does not take --symbols or --ms-symbols."));
+                if (a.Has("frames")) return Task.FromResult(ctx.Fail("stacks: --frames does not go with --sample, which counts whole stacks (--top: how many functions). Nothing was looked at."));
                 return Task.FromResult(Sample(ctx, p, process, sample, a.Has("tid") ? a.GetInt("tid", 0) : 0, Math.Clamp(a.GetInt("top", 15), 3, 60), a.Flag("native"), wow));
             }
 
@@ -119,13 +123,14 @@ internal static partial class InspectTools
             if (readNet) ManagedThreads.Warm(p.Pid); // loads what reading needs, before the process is paused
             ctx.Runtime.Audit.Write($"stacks of {p.Name} ({p.Pid}) read: {(readNet ? "the process paused for a moment" : "each thread stopped for an instant")}");
 
-            var stacks = new List<(ThreadEntry thread, List<string> frames)>();
+            var stacks = new List<(ThreadEntry thread, List<string> frames, bool cut)>();
             var hasPdb = false;
+            var labels = ModuleLabels(modules);
             var pausedFor = TimeSpan.Zero;
             Dictionary<int, ThreadWait> waits;
             var stoodStill = new HashSet<int>(); // threads with a wait chain that did not run while the chains were read
             var fromSection = new HashSet<int>(); // threads whose wait was read from a critical section, during the walk
-            var suspender = readNet ? Win32.OpenProcess(PROCESS_SUSPEND_RESUME, false, p.Pid) : 0;
+            var suspender = readNet ? OpenToPause(p.Pid) : 0;
             try
             {
                 // dbghelp's lock before anything is paused: a `stacks --sample` or a dump holds it for minutes, and the
@@ -145,6 +150,7 @@ internal static partial class InspectTools
                     if (threads.Count == 0) return Task.FromResult(ctx.Fail($"stacks: thread {onlyTid} of {p.Name} has ended before it could be looked at."));
                     loaderPaths.Clear();
                     modules = ProcessDetails.Modules(process, loaderPaths).OrderBy(m => (long)m.baseAddr).ToList();
+                    labels = ModuleLabels(modules);
                     waits = WaitChains.Read(running.Where(t => t.State == 5).Select(t => t.Tid), p.Pid, pid => names.GetValueOrDefault(pid, "?"));
 
                     // Each chain is true for the moment it was read at, and they are read one after the other. One
@@ -161,7 +167,7 @@ internal static partial class InspectTools
                     var paused = false;
                     if (readNet)
                     {
-                        if (suspender != 0 && PauseProcess(suspender)) paused = true;
+                        if (suspender != 0 && PauseProcess(suspender, p.Pid)) paused = true;
                         else managedProblem = "the process could not be paused to read them";
                     }
 
@@ -188,8 +194,11 @@ internal static partial class InspectTools
                             foreach (var t in threads)
                             {
                                 var candidates = new List<(ulong value, int frame)>();
-                                var frames = WalkThread(process, t.Tid, modules, maxFrames, functionTable, moduleBase, ref hasPdb, managedModules, wow ? null : candidates, ownModules, wow, windowsModules);
-                                if (frames != null) stacks.Add((t, frames));
+                                // One frame more than is shown: without it a stack that is cut and one that ends there look the same.
+                                var frames = WalkThread(process, t.Tid, modules, labels, maxFrames + 1, functionTable, moduleBase, ref hasPdb, managedModules, wow ? null : candidates, ownModules, wow, windowsModules);
+                                var cut = frames?.Count > maxFrames && !frames[maxFrames].StartsWith('[');
+                                if (cut) frames!.RemoveRange(maxFrames, frames.Count - maxFrames);
+                                if (frames != null) stacks.Add((t, frames, cut));
 
                                 // Windows' wait chain says nothing about critical sections on some builds (26100: Windows 11
                                 // 24H2, Server 2025), nor about one made without debug information. The critical section
@@ -208,7 +217,7 @@ internal static partial class InspectTools
                     }
                     finally
                     {
-                        if (paused) ResumeProcess(suspender);
+                        if (paused) ResumeProcess(suspender, p.Pid);
                         pausedFor = pause.Elapsed;
                     }
                 }
@@ -223,13 +232,12 @@ internal static partial class InspectTools
             // Each thread: its frames (native down to the first JIT frame, then the .NET ones) and what it waits for.
             var rows = stacks.Select(s =>
             {
-                var cut = s.frames.Count >= maxFrames;
-                var frames = Fold(s.frames, windowsModules == null ? ownModules : [.. ownModules ?? [], .. windowsModules]);
+                var frames = Fold(s.frames, s.cut, (ownModules ?? []).Concat(windowsModules ?? []).Select(path => labels.GetValueOrDefault(path, "")).ToHashSet(StringComparer.OrdinalIgnoreCase));
                 var handover = frames.Count > 0 && (frames[^1] == NetMarker || frames[^1].StartsWith("[managed/JIT", StringComparison.Ordinal));
+                if (s.cut) frames.Add("… more native frames (--frames)");
                 if (managed != null && managed.Frames.TryGetValue(s.thread.Tid, out var net))
                 {
                     if (handover) frames.RemoveAt(frames.Count - 1);
-                    else if (cut) frames.Add("… more native frames (--frames)");
                     frames.AddRange(net);
                 }
                 else if (handover && managed != null)
@@ -301,7 +309,7 @@ internal static partial class InspectTools
                 try
                 {
                     using var pe = new System.Reflection.PortableExecutable.PEReader(new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete));
-                    ctx.Out.WriteLine($"#module|{Path.GetFileNameWithoutExtension(path)}|{Path.GetFileName(path)}|{(uint)pe.PEHeaders.CoffHeader.TimeDateStamp:X}|{(uint)pe.PEHeaders.PEHeader!.SizeOfImage:X}");
+                    ctx.Out.WriteLine($"#module|{labels.GetValueOrDefault(path, Path.GetFileNameWithoutExtension(path))}|{Path.GetFileName(path)}|{(uint)pe.PEHeaders.CoffHeader.TimeDateStamp:X}|{(uint)pe.PEHeaders.PEHeader!.SizeOfImage:X}");
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or BadImageFormatException)
                 {
@@ -310,7 +318,7 @@ internal static partial class InspectTools
             }
 
             foreach (var path in windowsModules ?? [])
-                if (PdbOf(path) is { } pdb) ctx.Out.WriteLine($"#pdb|{Path.GetFileNameWithoutExtension(path)}|{Path.GetFileName(path)}|{pdb.name}|{pdb.id}|{pdb.size:X}");
+                if (PdbOf(path) is { } pdb) ctx.Out.WriteLine($"#pdb|{labels.GetValueOrDefault(path, Path.GetFileNameWithoutExtension(path))}|{Path.GetFileName(path)}|{pdb.name}|{pdb.id}|{pdb.size:X}");
             if (windowsModules != null) ctx.Out.WriteLine("#pdbs"); // an older agentprobe does not know the option and says nothing
             return Task.FromResult(0);
         }
@@ -379,24 +387,46 @@ internal static partial class InspectTools
     private static string Key(List<string> frames, List<string> notes) => string.Join('\n', notes) + "\n--\n" + string.Join('\n', frames);
 
     /// <summary>
-    /// Runs of three or more internal frames of the same module (a runtime's own plumbing, without names) become the
-    /// first of them and a line that says how many followed.
+    /// What each module of a process (by path) is called in a frame: its file name without the extension, as long as
+    /// no other module of the process would be called the same. "engine.dll" and "engine.exe", or two files of one
+    /// name from two folders, are told apart, or the functions of one would be looked up in the other.
     /// </summary>
-    private static List<string> Fold(List<string> frames, HashSet<string>? keep = null)
+    private static Dictionary<string, string> ModuleLabels(List<(nint baseAddr, uint size, string path)> modules)
     {
-        // Frames the developer PC is going to name from its PDBs are not folded away.
-        var kept = keep?.Select(Path.GetFileNameWithoutExtension).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var labels = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var paths = modules.Select(m => m.path).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        void Name(List<string> same, params Func<string, string>[] ways)
+        {
+            foreach (var group in same.GroupBy(ways[0], StringComparer.OrdinalIgnoreCase))
+            {
+                var list = group.ToList();
+                if (list.Count > 1 && ways.Length > 1) Name(list, ways[1..]);
+                else foreach (var path in list) labels[path] = ways[0](path);
+            }
+        }
+
+        Name(paths, p => Path.GetFileNameWithoutExtension(p), p => Path.GetFileName(p), p => Path.Combine(Path.GetFileName(Path.GetDirectoryName(p)) ?? "", Path.GetFileName(p)), p => p);
+        return labels;
+    }
+
+    /// <summary>
+    /// Runs of three or more internal frames of the same module (a runtime's own plumbing, without names) become the
+    /// first of them and a line that says how many followed (at least, when the stack was cut inside the run).
+    /// </summary>
+    /// <param name="kept">The modules whose frames the developer PC is going to name from its PDBs: those are not folded away.</param>
+    private static List<string> Fold(List<string> frames, bool cut, HashSet<string> kept)
+    {
         var result = new List<string>();
         for (var i = 0; i < frames.Count; i++)
         {
             var module = InternalModule(frames[i]);
-            if (module != null && kept?.Contains(module) == true) module = null;
+            if (module != null && kept.Contains(module)) module = null;
             var j = i + 1;
             while (module != null && j < frames.Count && InternalModule(frames[j]) == module) j++;
             result.Add(frames[i]);
             if (module != null && j - i >= 3)
             {
-                result.Add($"… {j - i - 1} more frames inside {module}");
+                result.Add($"… {(cut && j == frames.Count ? "at least " : "")}{j - i - 1} more frames inside {module}");
                 i = j - 1;
             }
         }
@@ -492,9 +522,10 @@ internal static partial class InspectTools
     [return: MarshalAs(UnmanagedType.Bool)]
     private static unsafe partial bool Wow64GetThreadContext(nint thread, byte* context);
 
-    private static unsafe List<string>? WalkThread(nint process, int tid, List<(nint baseAddr, uint size, string path)> modules, int maxFrames, nint functionTable, nint moduleBase, ref bool hasPdb, HashSet<string>? managedModules = null, List<(ulong value, int frame)>? registers = null, HashSet<string>? ownModules = null, bool wow = false, HashSet<string>? windowsModules = null)
+    private static unsafe List<string>? WalkThread(nint process, int tid, List<(nint baseAddr, uint size, string path)> modules, Dictionary<string, string> labels, int maxFrames, nint functionTable, nint moduleBase, ref bool hasPdb, HashSet<string>? managedModules = null, List<(ulong value, int frame)>? registers = null, HashSet<string>? ownModules = null, bool wow = false, HashSet<string>? windowsModules = null)
     {
-        var thread = OpenThread(0x0002 | 0x0008 | 0x0040, 0, (uint)tid); // SUSPEND_RESUME | GET_CONTEXT | QUERY_INFORMATION
+        var thread = OpenThread(0x0002 | 0x0008 | 0x0040 | 0x0020, 0, (uint)tid); // SUSPEND_RESUME | GET_CONTEXT | QUERY_INFORMATION | SET_INFORMATION (see PauseThread)
+        if (thread == 0) thread = OpenThread(0x0002 | 0x0008 | 0x0040, 0, (uint)tid);
         if (thread == 0) return null;
         var context = (byte*)NativeMemory.AlignedAlloc(1232, 16);
         var frame = stackalloc byte[264];
@@ -553,7 +584,7 @@ internal static partial class InspectTools
                     jit = 0;
                 }
 
-                var name = Path.GetFileNameWithoutExtension(module.path);
+                var name = labels.GetValueOrDefault(module.path, Path.GetFileNameWithoutExtension(module.path));
                 var offset = pc - (ulong)module.baseAddr;
                 if (collecting && frames.Count > 0 && frames[^1].Contains("RtlEnterCriticalSection", StringComparison.Ordinal)) collecting = false;
                 if (ownModules != null && !module.path.StartsWith(WindowsFolder, StringComparison.OrdinalIgnoreCase))
@@ -639,14 +670,15 @@ internal static partial class InspectTools
     private static unsafe MemoryMap? Map(nint process)
     {
         var map = new MemoryMap();
-        var regions = new List<(long allocationBase, long size, uint state, uint protect, uint type)>();
+        var regions = new List<(long address, long allocationBase, long size, uint state, uint protect, uint type)>();
         var info = stackalloc byte[48];
+        var name = stackalloc char[1024];
         nuint address = 0;
         while (VirtualQueryEx(process, address, info, 48) == 48)
         {
             var size = *(long*)(info + 24);
             if (size <= 0) break;
-            regions.Add((*(long*)(info + 8), size, *(uint*)(info + 32), *(uint*)(info + 36), *(uint*)(info + 40)));
+            regions.Add((*(long*)info, *(long*)(info + 8), size, *(uint*)(info + 32), *(uint*)(info + 36), *(uint*)(info + 40)));
             address = (nuint)(*(long*)info + size);
             if (address >= 0x7FFFFFFF0000) break;
         }
@@ -670,7 +702,9 @@ internal static partial class InspectTools
                     map.Images += r.size;
                     break;
                 case 0x40000:
-                    map.Mapped += r.size;
+                    // Code that is mapped and comes from no file was generated: .NET 7 and later keep theirs that way.
+                    if ((r.protect & 0xF0) != 0 && ProcessDetails.GetMappedFileName(process, (nint)r.address, name, 1024) == 0) map.JitCode += r.size;
+                    else map.Mapped += r.size;
                     break;
                 default:
                     if (stackAllocations.Contains(r.allocationBase)) map.Stacks += r.size;
@@ -776,10 +810,124 @@ internal static partial class InspectTools
         const long MaxBytes = 4L << 30;
         var limit = TimeSpan.FromSeconds(30);
         var clock = System.Diagnostics.Stopwatch.StartNew();
-        var found = new Dictionary<string, (int count, long address, string kind)>(StringComparer.Ordinal);
-        long searched = 0, unreadable = 0, total = 0;
+        const int MaxDistinct = 100_000, ChunkSize = 4 << 20, LongRun = 1 << 20;
+        var found = new Dictionary<(string shown, int length, int hash), (int count, long address, string kind)>();
+        long searched = 0, unreadable = 0, total = 0, times = 0, passedOver = 0, notListed = 0;
         var cut = "";
-        var chunk = new byte[4 << 20];
+        bool Stop()
+        {
+            if (cut.Length > 0) return true;
+            if (searched < MaxBytes && clock.Elapsed <= limit && !ctx.Ct.IsCancellationRequested) return false;
+            cut = searched >= MaxBytes ? $"stopped after {Format.Bytes(MaxBytes)}" : $"stopped after {Format.Duration(clock.Elapsed)}";
+            return true;
+        }
+
+        // Every match in the text, each with a little of the text around it: a run can be a whole JSON document.
+        // `from`: matches that begin before it are known already. `until`: the ones from there on come with the next part.
+        // Returns where the last one counted ends.
+        int Search(string text, string kind, long at, int from, int until)
+        {
+            var last = 0;
+            try
+            {
+                for (var m = re.Match(text); m.Success; m = m.NextMatch())
+                {
+                    if (m.Index >= until || Stop()) break;
+                    if (m.Index < from) continue;
+                    times++;
+                    last = m.Index + m.Length;
+                    var (left, right) = (Math.Max(0, m.Index - 40), Math.Min(text.Length, last + 40));
+                    var around = text.AsSpan(left, right - left);
+                    var shown = (left > 0 ? "…" : "") + (around.Length > 400 ? $"{around[..400]}…" : around.ToString()) + (right < text.Length && around.Length <= 400 ? "…" : "");
+                    var key = (shown, around.Length, around.Length > 400 ? string.GetHashCode(around) : 0);
+                    if (found.TryGetValue(key, out var f)) found[key] = (f.count + 1, f.address, f.kind);
+                    else if (found.Count >= MaxDistinct) notListed++;
+                    else found[key] = (1, at + (kind == "utf16" ? 2L * m.Index : System.Text.Encoding.UTF8.GetByteCount(text.AsSpan(0, m.Index))), kind);
+                    if (m.Length == 0) break; // a pattern that matches nothing matches everywhere: once is enough
+                }
+            }
+            catch (System.Text.RegularExpressions.RegexMatchTimeoutException)
+            {
+                passedOver++;
+            }
+
+            return last;
+        }
+
+        // Memory is read in parts, and a text may lie across two of them: one that reaches the end of a part is not
+        // searched yet but carried to the next, which begins with it. Only its last MB when it is longer than that.
+        void SearchRegion(long regionBase, long size)
+        {
+            byte[] carried = [];
+            long carriedAt = regionBase, before = long.MinValue; // `before`: what ended before it was searched with the part before
+            var resume = new Dictionary<(string kind, long parity), long>(); // a text longer than that: where its last match ended
+            for (long offset = 0; offset < size; offset += ChunkSize)
+            {
+                if (Stop()) return;
+                var want = (int)Math.Min(ChunkSize, size - offset);
+                var buffer = new byte[carried.Length + want];
+                carried.CopyTo(buffer, 0);
+                nuint read;
+                fixed (byte* b = buffer)
+                {
+                    if (!ReadProcessMemory(process, (nint)(regionBase + offset), b + carried.Length, (nuint)want, out read)) read = 0;
+                }
+
+                if (read < (nuint)want)
+                {
+                    unreadable += want - (long)read;
+                    Array.Resize(ref buffer, carried.Length + (int)read);
+                }
+
+                searched += (long)read;
+                var start = regionBase + offset - carried.Length;
+                var isLast = offset + want >= size || read < (nuint)want;
+                var open = buffer.Length - 4; // a run that ends from here on may go on in the next part
+                long keep = Math.Max(0, buffer.Length - 64);
+                var longOnes = new List<(long at, string kind, string text)>();
+                foreach (var (at, end, kind, text) in BinaryStrings.Runs(buffer, 4))
+                {
+                    if (Stop()) return;
+                    if (start + end < before) continue;
+                    if (!isLast && end >= open)
+                    {
+                        if (buffer.Length - at > LongRun) longOnes.Add((at, kind, text));
+                        else keep = Math.Min(keep, at);
+                        continue;
+                    }
+
+                    Search(text, kind, start + at, From(at, kind, text), int.MaxValue);
+                }
+
+                if (longOnes.Count > 0) keep = Math.Min(keep, buffer.Length - LongRun);
+                var next = new Dictionary<(string, long), long>();
+                foreach (var (at, kind, text) in longOnes)
+                {
+                    var from = From(at, kind, text);
+                    var last = Math.Max(from, Search(text, kind, start + at, from, CharAt(text, kind, keep - at)));
+                    next[Which(kind, start + at)] = start + at + (kind == "utf16" ? 2L * last : System.Text.Encoding.UTF8.GetByteCount(text.AsSpan(0, last)));
+                }
+
+                // The same text as one that was cut: of its kind, at the very start, and for UTF-16 at an even or odd address as before.
+                static (string, long) Which(string kind, long address) => (kind, kind == "utf16" ? address & 1 : 0);
+                int From(long at, string kind, string text) => at <= 3 && resume.TryGetValue(Which(kind, start + at), out var known) ? CharAt(text, kind, known - start - at) : 0;
+
+                resume = next;
+                before = start + open;
+                carried = isLast ? [] : buffer[(int)keep..];
+                if (isLast) (before, resume) = (long.MinValue, []);
+            }
+        }
+
+        static int CharAt(string text, string kind, long bytes)
+        {
+            if (bytes <= 0) return 0;
+            if (kind == "utf16") return (int)Math.Min(text.Length, (bytes + 1) / 2);
+            var i = 0;
+            for (long n = 0; i < text.Length && n < bytes; i++) n += text[i] < 0x80 ? 1 : text[i] < 0x800 || char.IsSurrogate(text[i]) ? 2 : 3;
+            return i;
+        }
+
         try
         {
             var info = stackalloc byte[48];
@@ -794,49 +942,11 @@ internal static partial class InspectTools
                 if (state != 0x1000 || (protect & 0x101) != 0 || protect == 0) continue; // committed, not NOACCESS/GUARD
                 if (type == 0x1000000 && !a.Flag("images")) continue;
                 total += size;
-                if (cut.Length > 0) continue;
-                for (long offset = 0; offset < size; offset += chunk.Length)
-                {
-                    if (searched >= MaxBytes || clock.Elapsed > limit || ctx.Ct.IsCancellationRequested)
-                    {
-                        cut = searched >= MaxBytes ? $"stopped after {Format.Bytes(MaxBytes)}" : $"stopped after {Format.Duration(clock.Elapsed)}";
-                        break;
-                    }
-
-                    var want = (int)Math.Min(chunk.Length, size - offset);
-                    nuint read;
-                    fixed (byte* b = chunk)
-                    {
-                        if (!ReadProcessMemory(process, (nint)(regionBase + offset), b, (nuint)want, out read) || read == 0)
-                        {
-                            unreadable += want;
-                            continue;
-                        }
-                    }
-
-                    searched += (long)read;
-                    var buffer = read == (nuint)chunk.Length ? chunk : chunk.AsSpan(0, (int)read).ToArray();
-                    foreach (var (at, kind, text) in BinaryStrings.Runs(buffer, 4))
-                    {
-                        System.Text.RegularExpressions.Match m;
-                        try
-                        {
-                            m = re.Match(text);
-                        }
-                        catch (System.Text.RegularExpressions.RegexMatchTimeoutException)
-                        {
-                            continue;
-                        }
-
-                        if (!m.Success) continue;
-                        // The match with a little of the text around it: a run can be a whole JSON document.
-                        var from = Math.Max(0, m.Index - 40);
-                        var to = Math.Min(text.Length, m.Index + m.Length + 40);
-                        var shown = (from > 0 ? "…" : "") + text[from..to] + (to < text.Length ? "…" : "");
-                        found[shown] = found.TryGetValue(shown, out var f) ? (f.count + 1, f.address, f.kind) : (1, regionBase + offset + at, kind);
-                    }
-                }
+                if (cut.Length == 0) SearchRegion(regionBase, size);
             }
+
+            if (Win32.GetProcessTimes(process, out _, out var exit, out _, out _) && exit != 0)
+                cut = $"INCOMPLETE: the process ended at {Format.Time(DateTime.FromFileTimeUtc(exit))}, during the search" + (cut.Length > 0 ? ", which was " + cut : "");
         }
         finally
         {
@@ -845,11 +955,12 @@ internal static partial class InspectTools
 
         ctx.Out.WriteLine($"{p.Name} ({p.Pid}): searched {Format.Bytes(searched)} of {Format.Bytes(total)} committed {(a.Flag("images") ? "memory" : "private and mapped memory (EXE/DLL images left out: --images)")}" +
                           (cut.Length > 0 ? $"; {cut}: NOT all of it was searched" : "") + (unreadable > 0 ? $"; {Format.Bytes(unreadable)} could not be read" : "") +
-                          $"; {found.Count} distinct texts match, {found.Values.Sum(v => v.count)} times");
+                          (passedOver > 0 ? $"; {passedOver} text{(passedOver == 1 ? " was" : "s were")} NOT searched to the end: the pattern takes too long on {(passedOver == 1 ? "it" : "them")}" : "") +
+                          (times == 0 ? "; no text matches" : $"; {times} match{(times == 1 ? "" : "es")} in {found.Count} distinct text{(found.Count == 1 ? "" : "s")}{(notListed > 0 ? $" (and {notListed} in others, which were too many to keep)" : "")}"));
         var top = a.GetInt("top", 30);
         if (found.Count == 0) return 1;
         var t = new Table(">COUNT", "ADDRESS", "KIND", "TEXT");
-        foreach (var (text, f) in found.OrderByDescending(kv => kv.Value.count).ThenBy(kv => kv.Value.address).Take(top)) t.Add(f.count, $"0x{f.address:X}", f.kind, Format.Clip(text.ReplaceLineEndings(" "), 200));
+        foreach (var (text, f) in found.OrderByDescending(kv => kv.Value.count).ThenBy(kv => kv.Value.address).Take(top)) t.Add(f.count, $"0x{f.address:X}", f.kind, Format.Clip(text.shown.ReplaceLineEndings(" "), 200));
         ctx.Out.Write(t.ToString());
         if (found.Count > top) ctx.Out.WriteLine($"… {found.Count - top} more distinct texts (--top, or a narrower pattern)");
         return 0;
@@ -861,8 +972,9 @@ internal static partial class InspectTools
     // with Environment.Exit (the share window closed, `end`, an update). So whatever is paused here is written down
     // first, and ResumeAllPaused lets all of it go on.
     private static readonly object PausedGate = new();
-    private static readonly HashSet<nint> PausedProcesses = []; // handles with PROCESS_SUSPEND_RESUME
-    private static readonly HashSet<nint> PausedThreads = [];   // handles with THREAD_SUSPEND_RESUME
+    private static readonly Dictionary<nint, nint> PausedProcesses = []; // handles with PROCESS_SUSPEND_RESUME, and how each was paused (see StateChange)
+    private static readonly Dictionary<nint, nint> PausedThreads = [];   // the same for handles with THREAD_SUSPEND_RESUME
+    private static readonly Dictionary<int, long> Stopped = [];         // processes stopped here as a whole: long.MaxValue while it lasts, then when it ended
     private static Dictionary<int, uint>? _dumpBefore;          // a dump is being written: its threads' suspend counts before dbghelp stopped them
     private static int _dumpPid;
     private static bool _ending, _exitHooked;
@@ -878,10 +990,11 @@ internal static partial class InspectTools
         lock (PausedGate)
         {
             _ending |= ending;
-            foreach (var thread in PausedThreads) ResumeThread(thread);
-            foreach (var process in PausedProcesses) NtResumeProcess(process);
+            foreach (var (thread, change) in PausedThreads) LetThreadGo(thread, change);
+            foreach (var (process, change) in PausedProcesses) LetProcessGo(process, change);
             PausedThreads.Clear();
             PausedProcesses.Clear();
+            foreach (var pid in Stopped.Where(s => s.Value == long.MaxValue && (ending || _dumpBefore == null || s.Key != _dumpPid)).Select(s => s.Key).ToList()) Stopped[pid] = Environment.TickCount64;
         }
 
         if (!ending) return;
@@ -891,10 +1004,10 @@ internal static partial class InspectTools
         // (a thread that `freeze` or the program itself suspended before stays that way).
         for (var i = 0; i < 10 && Volatile.Read(ref _dumpBefore) != null; i++) Thread.Sleep(50);
         Dictionary<int, uint>? before;
-        int pid;
-        lock (PausedGate) (before, pid) = (_dumpBefore, _dumpPid);
+        int dumped;
+        lock (PausedGate) (before, dumped) = (_dumpBefore, _dumpPid);
         if (before == null) return;
-        foreach (var (tid, now) in SuspendCounts(pid))
+        foreach (var (tid, now) in SuspendCounts(dumped))
         {
             var thread = OpenThread(0x0002, 0, (uint)tid); // SUSPEND_RESUME
             if (thread == 0) continue;
@@ -903,31 +1016,87 @@ internal static partial class InspectTools
         }
     }
 
-    /// <summary>Pauses a whole process (a handle with PROCESS_SUSPEND_RESUME). False when Windows refused, or agentprobe is ending.</summary>
-    internal static bool PauseProcess(nint process)
+    /// <summary>A handle for <see cref="PauseProcess"/>, or 0.</summary>
+    internal static nint OpenToPause(int pid)
+    {
+        var h = Win32.OpenProcess(PROCESS_SUSPEND_RESUME | 0x0200, false, pid); // and PROCESS_SET_INFORMATION, which the way of Windows 11 wants
+        return h != 0 ? h : Win32.OpenProcess(PROCESS_SUSPEND_RESUME, false, pid);
+    }
+
+    /// <summary>Pauses a whole process (a handle of <see cref="OpenToPause"/>). False when Windows refused, or agentprobe is ending.</summary>
+    internal static bool PauseProcess(nint process, int pid)
     {
         lock (PausedGate)
         {
-            if (_ending || NtSuspendProcess(process) < 0) return false;
-            PausedProcesses.Add(process);
+            if (_ending) return false;
+            var change = StateChange(thread: false, process);
+            if (change == 0 && NtSuspendProcess(process) < 0) return false;
+            PausedProcesses[process] = change;
+            Stopped[pid] = long.MaxValue;
             HookExit();
             return true;
         }
     }
 
+    /// <summary>Has agentprobe itself stopped this whole process, now or within the last two seconds (it may not have caught up yet)?</summary>
+    internal static bool StoppedHere(int pid)
+    {
+        lock (PausedGate) return Stopped.TryGetValue(pid, out var until) && (until == long.MaxValue || Environment.TickCount64 - until < 2000);
+    }
+
+    /// <summary>
+    /// Stops a process or a thread in the way Windows 11 has for it: what was stopped goes on by itself when the handle
+    /// returned here is closed, and Windows closes it also when agentprobe is killed in the middle. 0 on an older
+    /// Windows, or when it is refused: then the old way is left, where a program stays stopped if that happens.
+    /// </summary>
+    private static nint StateChange(bool thread, nint target)
+    {
+        nint change = 0;
+        try
+        {
+            if ((thread ? NtCreateThreadStateChange(out change, 1, 0, target, 0) : NtCreateProcessStateChange(out change, 1, 0, target, 0)) < 0) return 0;
+            if ((thread ? NtChangeThreadState(change, target, 0, 0, 0, 0) : NtChangeProcessState(change, target, 0, 0, 0, 0)) >= 0) return change; // 0: suspend
+        }
+        catch (EntryPointNotFoundException)
+        {
+            return 0; // before Windows 11
+        }
+
+        Win32.CloseHandle(change);
+        return 0;
+    }
+
+    private static void LetThreadGo(nint thread, nint change)
+    {
+        if (change == 0) ResumeThread(thread);
+        else Win32.CloseHandle(change);
+    }
+
+    private static void LetProcessGo(nint process, nint change)
+    {
+        if (change == 0) NtResumeProcess(process);
+        else Win32.CloseHandle(change);
+    }
+
     /// <summary>Lets a process that <see cref="PauseProcess"/> paused go on, unless <see cref="ResumeAllPaused"/> already has.</summary>
-    internal static void ResumeProcess(nint process)
+    internal static void ResumeProcess(nint process, int pid)
     {
         lock (PausedGate)
-            if (PausedProcesses.Remove(process)) NtResumeProcess(process);
+        {
+            if (!PausedProcesses.Remove(process, out var change)) return;
+            LetProcessGo(process, change);
+            Stopped[pid] = Environment.TickCount64;
+        }
     }
 
     private static bool PauseThread(nint thread, bool wow)
     {
         lock (PausedGate)
         {
-            if (_ending || (wow ? Wow64SuspendThread(thread) : SuspendThread(thread)) == uint.MaxValue) return false;
-            PausedThreads.Add(thread);
+            if (_ending) return false;
+            var change = StateChange(thread: true, thread);
+            if (change == 0 && (wow ? Wow64SuspendThread(thread) : SuspendThread(thread)) == uint.MaxValue) return false;
+            PausedThreads[thread] = change;
             HookExit();
             return true;
         }
@@ -936,7 +1105,7 @@ internal static partial class InspectTools
     private static void ResumePausedThread(nint thread)
     {
         lock (PausedGate)
-            if (PausedThreads.Remove(thread)) ResumeThread(thread);
+            if (PausedThreads.Remove(thread, out var change)) LetThreadGo(thread, change);
     }
 
     /// <summary>
@@ -957,6 +1126,7 @@ internal static partial class InspectTools
                 }
 
                 (_dumpPid, _dumpBefore) = (pid, before);
+                Stopped[pid] = long.MaxValue;
                 HookExit();
             }
 
@@ -968,7 +1138,7 @@ internal static partial class InspectTools
             }
             finally
             {
-                lock (PausedGate) _dumpBefore = null;
+                lock (PausedGate) (_dumpBefore, Stopped[pid]) = (null, Environment.TickCount64);
             }
         }
     }
@@ -1004,6 +1174,18 @@ internal static partial class InspectTools
     private static unsafe partial int NtQueryInformationThread(nint thread, int infoClass, void* buffer, uint length, out uint returnLength);
 
     private const uint PROCESS_SUSPEND_RESUME = 0x0800;
+
+    [LibraryImport("ntdll.dll")]
+    private static partial int NtCreateProcessStateChange(out nint change, uint access, nint attributes, nint process, ulong reserved);
+
+    [LibraryImport("ntdll.dll")]
+    private static partial int NtChangeProcessState(nint change, nint process, int action, nint information, nuint length, ulong reserved);
+
+    [LibraryImport("ntdll.dll")]
+    private static partial int NtCreateThreadStateChange(out nint change, uint access, nint attributes, nint thread, ulong reserved);
+
+    [LibraryImport("ntdll.dll")]
+    private static partial int NtChangeThreadState(nint change, nint thread, int action, nint information, nuint length, ulong reserved);
 
     [LibraryImport("ntdll.dll")]
     private static partial int NtSuspendProcess(nint process);

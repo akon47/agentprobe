@@ -47,6 +47,13 @@ internal static unsafe partial class Win32
     [return: MarshalAs(UnmanagedType.Bool)]
     public static partial bool GetProcessTimes(nint h, out long creation, out long exit, out long kernel, out long user);
 
+    /// <summary>
+    /// Whether the process of a handle has ended, and its exit code. By the time it ended, not by the code alone: a
+    /// program may end with 259, which is also what Windows says of one that still runs.
+    /// </summary>
+    public static bool HasEnded(nint process, out uint code) =>
+        GetExitCodeProcess(process, out code) && (code != STILL_ACTIVE || (GetProcessTimes(process, out _, out var exit, out _, out _) && exit != 0));
+
     [LibraryImport("kernel32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
     public static partial bool GetProcessHandleCount(nint h, out uint count);

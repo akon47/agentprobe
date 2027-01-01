@@ -67,6 +67,11 @@ internal static class BundleTools
                 {
                     code = await ToolRegistry.Find(tool)!.Run(inner, options);
                 }
+                catch (System.Text.RegularExpressions.RegexMatchTimeoutException ex)
+                {
+                    output.WriteLine(Patterns.Unfinished(ex));
+                    code = 2;
+                }
                 catch (Exception ex) when (ex is UsageException or IOException or InvalidOperationException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
                 {
                     output.WriteLine(ex.Message);
