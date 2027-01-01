@@ -181,7 +181,7 @@ If agentprobe itself is killed, `freeze` and `limit` have no chance to be put ba
 - **`threads`**: CPU per thread, wait reason, name, creation time, start module; threads per name
 - **`stacks`**: call stacks of a live process, identical ones grouped; .NET frames read from the runtime; who waits for whom, from Windows' wait chains and the .NET locks, and a DEADLOCK line when threads wait for each other; `--sample 10s`: the share of CPU time of each function
 - **`hangs`**: takes the stacks and a dump the moment a window stops responding
-- **`blackbox`**: a flight recorder: load, windows, starts, exits and errors of the last minutes, kept by itself when something crashes or hangs
+- **`blackbox`**: a flight recorder: load, windows, starts, exits and errors of the last minutes, kept by itself when something crashes or hangs; `blackbox show --at 14:03` shows what was around that time
 - **`modules`**: loaded DLLs, versions, paths; `--diff <other pid>`: what two processes do not have in common
 - **`handles`**: by type, and what grew; `--names` what they refer to: files, registry keys, named objects, pipes, sockets, ended child processes still held; `--gdi` GDI objects by kind
 - **`vmmap`**: which kind of memory grows: heaps, stacks, images, mapped files; `--strings` the text in a process's memory that matches a pattern
@@ -235,7 +235,7 @@ If agentprobe itself is killed, `freeze` and `limit` have no chance to be put ba
 
 - **`ui`**: a window's controls as text with their state: selected, checked, expanded, scroll position, slider value; click, tap, read and fill them by name, scrolling a control into view first when the mouse has to reach it, and each action says what changed on the screen; `--diff` for what changed since the last look, `--pos` for coordinates; `ui --at @x,y` for what is at a point; a control without a name by kind and number, `Edit:1`, or by position
 - **`windows`**: also windows without a title, such as a WPF dialog or login screen, by their class; `--grep` and `--pid` to filter; flags a Windows prompt waiting for the person: firewall, UAC, credentials; open menus; full-screen windows; the display scale, and windows that Windows enlarges for it
-- **`fps`**: how many pictures a second a window really shows, and each time it stood still
+- **`fps`**: how many pictures a second a window really shows, and each time it stood still; it says when the window moved away meanwhile
 - **`audio`**: which program plays a sound, how loud, and every break in it
 - **`display`**: `display set` changes resolution or scale for a test and puts it back; each display's monitor by its EDID name and connection, refresh rate, HDR; a PC without a monitor; whether screen capture gets frames; what the full-screen window in front does
 - **`screenshot`**: screen, display, or one window drawn by itself so that nothing in front hides it, scaled; one control or a region; only what changed; or numbers instead of a picture
