@@ -63,6 +63,9 @@ internal sealed unsafe partial class Learner : IDisposable
     private uint _hookThread;
     private nint _mouse, _keyboard;
     private Input? _down, _lastClick; // the worker's
+    private UiaTools.Field? _lastPassword, _lastUnseen; // the reader's: what a # line was last written about
+    private int _menu; // the reader's: 1: a menu was opened on an edit field and has the focus until it closes; 2: and something was chosen in it
+    private long _movedAt; // the reader's: when the focus was last likely to move (Tab, a click), as a tick count; 0: seen since
     private volatile bool _stopping;
 
     public Learner(string program, string name)
@@ -178,7 +181,8 @@ internal sealed unsafe partial class Learner : IDisposable
                 UiaTools.Field? field = null;
                 while (!_stopping)
                 {
-                    if (!_inputs.TryTake(out var input, 200))
+                    // After Tab or a click the next field is looked at soon: what was in it before the person types.
+                    if (!_inputs.TryTake(out var input, Environment.TickCount64 - _movedAt < 200 ? 30 : 200))
                     {
                         // Nothing is pressed: which field has the focus, and what it holds.
                         var idle = new Input();
@@ -187,6 +191,7 @@ internal sealed unsafe partial class Learner : IDisposable
                         continue;
                     }
 
+                    if (input.Message != 0x100 || input.Key == 0x09) _movedAt = Environment.TickCount64;
                     if (input.Message != 0x202)
                     {
                         try
@@ -241,10 +246,17 @@ internal sealed unsafe partial class Learner : IDisposable
         var front = Ours(Win32.GetForegroundWindow());
         input.Ours = key ? front : Ours(input.Root); // a key goes to the window in front, a click to the one under it
         if (!input.Ours) return field;
-        if (field != null)
+        var now = front ? UiaTools.Focused(automation) : null;
+        if (now != null && !input.Passed && (field == null || !now.SameControl(field)))
         {
-            var now = front ? UiaTools.Focused(automation) : null;
-
+            // A field that was never looked at: reached and filled in faster than that. What it held before is not known.
+            Left(field == null ? null : field with { Unsure = true }, input.Before);
+            now = now with { Late = true };
+            if (now.Password) Followed(now);
+            field = now;
+        }
+        else if (field != null)
+        {
             // A read counts only when the hook still held the input when it was done: after that the input may have
             // changed the field already (Enter empties many a field). Then the text of the last look is kept, and
             // marked as maybe too old unless the field still holds just that.
@@ -254,30 +266,77 @@ internal sealed unsafe partial class Learner : IDisposable
             else if (!same || now!.Now != field.Now) field = field with { Unsure = true };
         }
 
-        if (!(key && input.Key == 0x09)) field = Left(field, input.Before); // what was entered before this click or key comes before it
-        if (key) return field;
+        // What was entered before this click or key comes before it. A key that edits the text leaves the person in the
+        // field: it goes on from the text of this moment, so that what is pasted is a change of it.
+        var entered = field;
+        if (!(key && input.Key == 0x09)) field = Left(field, input.Before);
+        if (entered is { Password: false }) entered = entered with { Before = entered.Now, Unsure = false, Late = false };
+        if (key)
+        {
+            var edits = input.Mods is "ctrl+" or "ctrl+shift+" && input.Key is 0x41 or 0x43 or 0x56 or 0x58 or 0x59 or 0x5A or 0x2E; // A C V X Y Z Delete
+            _menu = _menu != 0 && input.Key is 0x0D or 0x1B ? 2 : 0;
+            return edits || _menu != 0 ? entered : field;
+        }
+
         input.Hit = UiaTools.HitAt(automation, input.X, input.Y);
         input.Late = input.Passed;
         input.Moved = input.Late && UiTools.RootAt(input.X, input.Y) != input.Root;
-        return field;
+
+        // The same through a menu: a right click in the field, then "Paste" (an entry, or a button of a flyout).
+        _menu = input.Message == 0x204 && input.Hit is { Type: 50004 or 50003 or 50030 } ? 1
+            : _menu != 0 && input.Message == 0x201 && input.Hit is { Type: 50011 or 50000 } ? 2 : 0;
+        return _menu != 0 ? entered : field;
     }
 
     /// <summary>The edit field that has the focus: remembered with what it held when it got it.</summary>
     private UiaTools.Field? Follow(nint automation, UiaTools.Field? field, List<Step> into)
     {
         if (!Ours(Win32.GetForegroundWindow())) return field;
+        var asked = Environment.TickCount64;
         var now = UiaTools.Focused(automation);
         if (now != null && field != null && now.Same(field)) return field with { Now = now.Now, Unsure = false };
+        if (now == null && _menu != 0) return field; // its menu is open
         Left(field, into);
-        if (now is { Password: true }) Passwords++;
+        if (now == null) return null;
+
+        // Seen long after the key or click that led to it, or only after "Paste" in its menu: it may have been filled in by then.
+        if (!now.SameControl(field) && (_menu == 2 || (_movedAt != 0 && asked - _movedAt is > 100 and < 1000))) now = now with { Late = true };
+        _movedAt = 0;
+        Followed(now);
         return now;
     }
 
-    /// <summary>The person left a field: what they entered is a step.</summary>
-    private static UiaTools.Field? Left(UiaTools.Field? field, List<Step> into)
+    private void Followed(UiaTools.Field field)
     {
-        if (field is not { Password: false, Now: { } text } || text == field.Before) return null;
+        if (field.Password && (_lastPassword == null || !field.SameControl(_lastPassword))) Passwords++;
+    }
+
+    /// <summary>The person left a field: what they entered is a step.</summary>
+    private UiaTools.Field? Left(UiaTools.Field? field, List<Step> into)
+    {
+        if (field == null) return null;
         var at = DateTime.UtcNow;
+        if (field.Password)
+        {
+            // Once for a field, also when it is left several times in a row (Enter, a click in it).
+            if (_lastPassword == null || !field.SameControl(_lastPassword))
+                into.Add(new Step(at, $"# a password field had the focus here; what was entered is not known: {field.Step("...") ?? $"the field {field.Spec} in {field.Window}"}"));
+            _lastPassword = field;
+            return null;
+        }
+
+        _lastPassword = null;
+        if (field.Now is not { } text) return null;
+        if (text == field.Before)
+        {
+            if (!field.Late || text.Length == 0 || (field.SameControl(_lastUnseen) && _lastUnseen!.Now == text)) return null;
+            _lastUnseen = field;
+            into.Add(new Step(at, $"# the field {field.Spec} could not be read before it may have been filled in: when it was left it held {Format.Clip(text, 200)}" +
+                                  (field.Step(text) is { Length: < 400 } ready ? $" (if that was entered here: {ready})" : "")));
+            return null;
+        }
+
+        _lastUnseen = field;
         if (text.Contains('\n') || text.Contains('\r'))
             into.Add(new Step(at, $"# {field.Step("...") ?? $"the field {field.Spec} in {field.Window}"}: several lines, which a step cannot hold"));
         else if (field.Step(text) is { } line)
@@ -320,7 +379,9 @@ internal sealed unsafe partial class Learner : IDisposable
                 }
                 else if (input.Message == 0x100)
                 {
-                    if (input.Ours && input.Key != 0x09) Add(new Step(input.At, $"key {input.Mods}{KeyName(input.Key)}"));
+                    if (input.Ours && input.Key != 0x09)
+                        Add(new Step(input.At, $"key {input.Mods}{KeyName(input.Key)}", null, input.Key == 0x56 && input.Mods.StartsWith("ctrl+", StringComparison.Ordinal)
+                            ? "this pastes what the clipboard holds when the steps are run; what the field held afterwards follows as `ui set` when it could be read" : null));
                 }
                 else if (input.Message == 0x202)
                 {
@@ -436,10 +497,14 @@ internal static partial class UiaTools
     /// <summary>
     /// An edit field with the focus. Now: what it holds (null for a password field, which is never read).
     /// Unsure: Now could not be read again when the field was left, and is as old as the last look at it.
+    /// Late: Before was read when the person may have typed already.
     /// </summary>
-    internal sealed record Field(string Spec, string Window, string Place, bool Password, string? Before, string? Now, bool Unsure = false)
+    internal sealed record Field(string Spec, string Window, string Place, bool Password, string? Before, string? Now, bool Unsure = false, bool Late = false)
     {
-        public bool Same(Field other) => Place == other.Place && Spec == other.Spec && Window == other.Window;
+        public bool Same(Field other) => SameControl(other) && Window == other.Window;
+
+        /// <summary>The same but for the window's title, which can change while the person types ("Form *").</summary>
+        public bool SameControl(Field? other) => other != null && Place == other.Place && Spec == other.Spec;
 
         /// <summary>The step that enters that text again, or null when a step line cannot hold it (see <see cref="Word"/>).</summary>
         public string? Step(string text)
@@ -492,14 +557,20 @@ internal static partial class UiaTools
         }
     }
 
-    /// <summary>A window as a step names it: its title, its class when it has none, its handle when it is gone.</summary>
+    /// <summary>
+    /// A window as a step names it: its title, its class when it has none, its handle when it is gone. The class of a
+    /// WPF window ends in an id that is another one each time the program runs (HwndWrapper[MyApp;;9f6c…]): without it.
+    /// </summary>
+    internal static string WindowName(string title, string cls)
+        => title.Length > 0 ? title : cls.StartsWith("HwndWrapper[", StringComparison.Ordinal) && cls.LastIndexOf(';') is > 0 and var end ? cls[..(end + 1)] : cls;
+
     private static unsafe string WindowSpec(nint root)
     {
         // Asked of that one window (not looked up in the list of all windows): this is read while a hook holds an input back.
         if (!Win32.IsWindow(root)) return $"0x{(long)root:X}";
         var buf = stackalloc char[512];
         var title = new string(buf, 0, Math.Max(0, Win32.GetWindowText(root, buf, 512)));
-        return title.Length > 0 ? title : UiTools.ClassOf(root);
+        return WindowName(title, title.Length > 0 ? "" : UiTools.ClassOf(root));
     }
 
     /// <summary>
@@ -588,13 +659,15 @@ internal static partial class UiaTools
         // Which of several, as `ui click` counts them. A click that closed the window leaves nothing to count.
         var nth = "";
         var note = late ? "the PC was busy: the control of the next step was read after the click, not before it; check that it is the one that was clicked" : null;
+        void Check(string what) => note = note == null ? what : note + "; " + what;
+        if (window.Length > 0 && window == WindowName("", UiTools.ClassOf(root))) Check("the window of the next step has no title (a popup, a menu) and is named by its class, which other windows of the program can share");
         var top = Out(automation, 6, root); // ElementFromHandle
         if (top != 0)
         {
             const int most = 3000;
-            var nodes = Walk(automation, top, 40, most, false, out _, System.Diagnostics.Stopwatch.GetTimestamp() + System.Diagnostics.Stopwatch.Frequency);
+            var nodes = Walk(automation, top, 40, most, true, out _, System.Diagnostics.Stopwatch.GetTimestamp() + System.Diagnostics.Stopwatch.Frequency);
             var partly = _walkTimedOut || _walkFailed != 0 || nodes.Count >= most;
-            var same = FindAll(nodes, spec);
+            var same = FindAll(nodes, spec, out var unseen);
             var place = same.FindIndex(n => n.Rect.Left == hit.Rect.Left && n.Rect.Top == hit.Rect.Top && n.Type == hit.Type);
             if (same.Count > 1 && place > 0) nth = $" --nth {place + 1}";
 
@@ -602,13 +675,31 @@ internal static partial class UiaTools
             var unsure = partly ? "the window has more controls than were counted in a second, so which of several with that name the next step means (--nth) may be off"
                 : same.Count > 1 && place < 0 ? $"{same.Count} controls have that name, and which of them was clicked could not be told: the next step takes the first, check --nth"
                 : null;
-            if (unsure != null) note = note == null ? unsure : note + "; " + unsure;
+            if (unsure != null) Check(unsure);
+
+            // Scrolling is not a step, and --nth counts what is in sight.
+            if (place >= 0 && same.Count + unseen > 1 && ScrolledTo(nodes, same[place]) is > 0 and var percent)
+                Check($"several controls have that name, and the next step means the one it was with the list scrolled to {percent:0}%: scrolling is not noted, so scroll there first or name the row by its text");
             foreach (var n in nodes) Release(n.Element);
             if (nodes.Count == 0) Release(top);
         }
 
         // A name that begins with - would be read as an option: after a lone -- nothing is.
         return new(at, spec.StartsWith('-') ? $"ui {verb} {windowArg}{nth} -- {name}" : $"ui {verb} {name} {windowArg}{nth}", window, note);
+    }
+
+    /// <summary>How far down the nearest scrolled thing around a control is, in percent; 0 when nothing around it is.</summary>
+    private static double ScrolledTo(List<Node> nodes, Node control)
+    {
+        var depth = control.Depth;
+        for (var i = nodes.IndexOf(control); i >= 0 && depth > 0; i--)
+        {
+            if (nodes[i].Depth >= depth) continue;
+            depth = nodes[i].Depth;
+            if (NumberProperty(nodes[i].Element, 30055) is > 0 and var percent) return percent; // ScrollVerticalScrollPercent
+        }
+
+        return 0;
     }
 
     private static bool Clickable(int type) => type is 50000 or 50002 or 50003 or 50004 or 50005 or 50007 or 50011 or 50013 or 50015 or 50016 or 50019 or 50024 or 50029 or 50030 or 50031 or 50035;
@@ -628,7 +719,9 @@ internal static class LearnTools
               `ui set` with the text the field held when they left it, and Enter, Esc, function keys and shortcuts as
               `key`. A `wait --window` is put before the first step in a window.
               Only that program is noted; clicks elsewhere are counted. Letters typed are not recorded as keys, and a
-              password field is never read: a # line says where one was filled in.
+              password field is never read: a # line says where one was. So does one for a field that was filled in
+              faster than it could be read.
+              Scrolling is not noted: a step is for what was in sight then, and a # line says when that matters.
               Read the steps before running them: a click on something without a name has a place on the screen
               instead (`click X Y --screen`), a list may look different next time, and checks (`expect`) are for you
               to add. A # line above a step says what to check about it: a control that was read late because the
@@ -637,6 +730,8 @@ internal static class LearnTools
               control are read as they were before it.
             """, (ctx, args) => Task.FromResult(Learn(ctx, args))) { Quiet = true, LoudVerbs = ["on", "off"] },
     ];
+
+    private static readonly object Starting = new();
 
     private static int Learn(ToolContext ctx, string[] args)
     {
@@ -649,15 +744,18 @@ internal static class LearnTools
                 if (a.Positionals.Count != 2) return ctx.Fail("learn on: which program? Its name or pid.");
                 var matches = ProcessTools.Find(ProcessSnapshot.Take(), a.Positionals[1]);
                 if (matches.Count == 0) return ctx.Fail($"learn on: no process matches '{a.Positionals[1]}'. Start it first.");
-                learner?.Dispose();
-                ctx.Runtime.Learner = null;
-                try
+                lock (Starting) // two at once: none goes on that nobody can end
                 {
-                    ctx.Runtime.Learner = new Learner(a.Positionals[1], matches[0].Name);
-                }
-                catch (InvalidOperationException ex)
-                {
-                    return ctx.Fail($"learn on: {ex.Message}.");
+                    ctx.Runtime.Learner?.Dispose();
+                    ctx.Runtime.Learner = null;
+                    try
+                    {
+                        ctx.Runtime.Learner = new Learner(a.Positionals[1], matches[0].Name);
+                    }
+                    catch (InvalidOperationException ex)
+                    {
+                        return ctx.Fail($"learn on: {ex.Message}.");
+                    }
                 }
 
                 var name = matches[0].Name;
@@ -690,7 +788,7 @@ internal static class LearnTools
         var steps = learner.Steps();
         output.WriteLine($"# done by a person in {learner.Name}, {learner.SinceUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm", System.Globalization.CultureInfo.InvariantCulture)}; {steps.Count} step{(steps.Count == 1 ? "" : "s")}" +
                          (learner.Elsewhere > 0 ? $"; {learner.Elsewhere} click{(learner.Elsewhere == 1 ? "" : "s")} in other programs left out" : ""));
-        if (learner.Passwords > 0) output.WriteLine($"# a password field had the focus {(learner.Passwords == 1 ? "once" : $"{learner.Passwords} times")}: what was entered is not known; add it yourself");
+        if (learner.Passwords > 0) output.WriteLine($"# a password field had the focus {(learner.Passwords == 1 ? "once" : $"{learner.Passwords} times")}: what was entered is not known; add it yourself where the # line is");
         var window = "";
         foreach (var step in steps)
         {

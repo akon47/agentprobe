@@ -246,14 +246,14 @@ internal static class WaitTool
                     return false;
                 }
 
-                reads = "it reads: " + probe.text;
+                reads = "it reads: " + (has == null ? probe.text : Format.Clip(probe.whole, 600)); // what was looked in, not a part of it
                 if (probe.offscreen)
                 {
                     reads = "it exists but is not visible on screen: " + probe.text;
                     return false;
                 }
 
-                return has == null || has.IsMatch(probe.text);
+                return has == null || has.IsMatch(probe.whole);
             }));
         }
 

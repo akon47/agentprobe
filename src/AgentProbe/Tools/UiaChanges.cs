@@ -5,8 +5,11 @@ using AgentProbe.Util;
 
 namespace AgentProbe.Tools;
 
-/// <summary>What a listing says about one control: <paramref name="Key"/> tells controls apart, <paramref name="Text"/> is its line.</summary>
-internal readonly record struct UiEntry(string Key, string Text);
+/// <summary>
+/// What a listing says about one control: <paramref name="Key"/> tells controls apart, <paramref name="Text"/> is its line.
+/// <paramref name="Long"/>: its name, id and value without the cuts, null when nothing of them is cut in the line.
+/// </summary>
+internal readonly record struct UiEntry(string Key, string Text, string? Long);
 
 /// <summary>
 /// What a `ui` listing of a window said, kept for the next <c>--diff</c>: with the options it was made with (two
@@ -28,7 +31,7 @@ internal sealed class UiWatch
     public bool ControlsCut;
     public bool ControlsUnread; // UI Automation failed in the middle of them
     public string WhyNoControls = "";
-    public string? SkipKey;
+    public nint Set; // the UI Automation element that `ui set` writes to: its new value is in the answer already
 
     // For the tools that send raw input: the thread that took this look stays connected to UI Automation until
     // it has also taken the look after (see UiaTools.Watch). Null when that thread is not there.
@@ -75,9 +78,21 @@ internal static unsafe partial class UiaTools
         return sb.ToString();
     }
 
-    /// <summary>The controls of a window as a listing has them (on screen, layout containers folded away), within a time limit.</summary>
-    private static List<UiEntry>? Snapshot(nint automation, nint hwnd, int maxNodes, out bool cut, out bool unread)
+    /// <summary>The <see cref="UiEntry.Key"/> of the entry that stands for the items a listing folded away.</summary>
+    private const string FoldedKey = "(items not listed)";
+
+    /// <summary>Are these two the same control of the same window?</summary>
+    private static bool SameElement(nint automation, nint a, nint b)
     {
+        var same = 0;
+        return ((delegate* unmanaged[Stdcall]<nint, nint, nint, int*, int>)(*(void***)automation)[3])(automation, a, b, &same) >= 0 && same != 0; // CompareElements
+    }
+
+    /// <summary>The controls of a window as a listing has them (on screen, layout containers folded away), within a time limit.</summary>
+    /// <param name="without">A control to leave out (0: none): that one, not the others that look like it.</param>
+    private static List<UiEntry>? Snapshot(nint automation, nint hwnd, int maxNodes, out bool cut, out bool unread, nint without = 0)
+    {
+        var withoutType = without != 0 ? Int(without, 21) : 0;
         cut = false;
         unread = false;
         var root = Out(automation, 6, hwnd); // ElementFromHandle
@@ -113,7 +128,8 @@ internal static unsafe partial class UiaTools
                     break;
                 }
 
-                list.Add(new UiEntry(KeyOf(n), Core(n)));
+                if (without != 0 && n.Type == withoutType && SameElement(automation, n.Element, without)) continue;
+                list.Add(EntryOf(n, out _));
             }
 
             cut |= timedOut || deeper || nodes.Count >= maxNodes;
@@ -127,10 +143,11 @@ internal static unsafe partial class UiaTools
     }
 
     /// <summary>The look before an action, on the automation thread the action runs on.</summary>
-    private static UiWatch Before(nint automation, nint hwnd)
+    /// <param name="set">The control `ui set` is about to write to, else 0.</param>
+    private static UiWatch Before(nint automation, nint hwnd, nint set = 0)
     {
         var top = Win32.GetAncestor(hwnd, 2) is var root && root != 0 ? root : hwnd; // GA_ROOT
-        var watch = new UiWatch { Hwnd = top, Windows = Noticeable() };
+        var watch = new UiWatch { Hwnd = top, Windows = Noticeable(), Set = set };
         if (top == 0) return watch;
         watch.Visible = Win32.IsWindowVisible(top);
         var buf = stackalloc char[300];
@@ -150,9 +167,10 @@ internal static unsafe partial class UiaTools
         if (UiTools.IsOwnWindow(top)) watch.WhyNoControls = "";
         else if (Win32.IsHungAppWindow(top)) watch.WhyNoControls = "its controls were not compared: the window is not responding";
         else if (automation == 0) watch.WhyNoControls = "its controls were not compared: UI Automation did not answer in time";
+        else if (InAction(watch.Pid)) watch.WhyNoControls = StillInAction;
         else
         {
-            watch.Controls = Snapshot(automation, top, WatchNodes, out watch.ControlsCut, out watch.ControlsUnread);
+            watch.Controls = Snapshot(automation, top, WatchNodes, out watch.ControlsCut, out watch.ControlsUnread, set);
             if (watch.Controls == null) watch.WhyNoControls = "its controls were not compared: UI Automation could not attach to the window (a window of a program with higher rights?)";
         }
 
@@ -232,8 +250,9 @@ internal static unsafe partial class UiaTools
     /// <summary>Waits for the screen to settle (up to 1.5 s), then says what is different from <paramref name="watch"/>.</summary>
     private static string Changes(nint automation, UiWatch watch)
     {
-        // An action that has not come back holds UI Automation for that program until it does: the windows are compared.
-        if (Volatile.Read(ref _actionsOutstanding) > 0) automation = 0;
+        // An action that has not come back holds UI Automation for that program until it does: its windows are compared,
+        // and not read. Other programs answer as ever.
+        bool Readable(int pid) => automation != 0 && !InAction(pid);
         var sw = Stopwatch.StartNew();
         var beforeSignature = Signature(watch.Windows);
         var now = watch.Windows;
@@ -254,7 +273,7 @@ internal static unsafe partial class UiaTools
                 if (appeared.ContainsKey(w.Hwnd) || watch.Windows.Any(b => b.Hwnd == w.Hwnd)) continue;
                 List<UiEntry>? early = null;
                 var earlyCut = false;
-                var tried = automation != 0 && !w.Hung && !w.Minimized && appeared.Count < 3;
+                var tried = Readable(w.Pid) && !w.Hung && !w.Minimized && appeared.Count < 3;
                 if (tried)
                 {
                     early = Snapshot(automation, w.Hwnd, 150, out earlyCut, out _);
@@ -288,13 +307,13 @@ internal static unsafe partial class UiaTools
         // looked at once more after that read: it can take a second on a busy PC, and a dialog that opened meanwhile
         // was told as new controls of its owner (UI Automation lists it there too), not as the window that opened.
         var stillThere = watch.Hwnd != 0 && Win32.IsWindowVisible(watch.Hwnd);
-        var readAfter = watch.Controls != null && stillThere && automation != 0;
+        var readAfter = watch.Controls != null && stillThere && Readable(watch.Pid);
         List<UiEntry>? after = null;
         var cutAfter = false;
         var unreadAfter = false;
         if (readAfter)
         {
-            after = Snapshot(automation, watch.Hwnd, WatchNodes, out cutAfter, out unreadAfter);
+            after = Snapshot(automation, watch.Hwnd, WatchNodes, out cutAfter, out unreadAfter, watch.Set);
             now = Noticeable();
         }
 
@@ -329,7 +348,7 @@ internal static unsafe partial class UiaTools
             bool cut;
             // Read again at the end for what it says now, unless the look has taken long already (each read has
             // a time limit of its own, and the whole answer has one too): then what it said when it opened.
-            if (gone || automation == 0 || w.Hung || w.Minimized || (seen.tried && sw.Elapsed > TimeSpan.FromSeconds(6))) (inside, cut) = (seen.inside, seen.cut);
+            if (gone || !Readable(w.Pid) || w.Hung || w.Minimized || (seen.tried && sw.Elapsed > TimeSpan.FromSeconds(6))) (inside, cut) = (seen.inside, seen.cut);
             else
             {
                 inside = Snapshot(automation, w.Hwnd, 150, out cut, out _);
@@ -390,7 +409,7 @@ internal static unsafe partial class UiaTools
                 compared = true;
                 var partial = watch.ControlsCut || cutAfter;
                 var controls = watch.Controls!; // read before, or nothing would have been read after
-                var changes = DiffEntries(controls, after, watch.SkipKey, onlyChanged: partial);
+                var changes = DiffEntries(controls, after, onlyChanged: partial);
 
                 // Said already: what an opened window holds, and that this window became disabled or enabled.
                 changes.RemoveAll(c => c.StartsWith("+ ", StringComparison.Ordinal) && inOpened.Contains(c[2..]));
@@ -402,9 +421,9 @@ internal static unsafe partial class UiaTools
                 else if (partial) note = $"the window has more controls than were compared (the first {WatchEntries}, read within 2.5s): controls that appeared or went are not reported, only ones that read differently";
             }
         }
-        else if (watch.Controls != null && automation == 0)
+        else if (watch.Controls != null && stillThere)
         {
-            note = "its controls were not compared: UI Automation did not answer in time";
+            note = automation == 0 ? "its controls were not compared: UI Automation did not answer in time" : StillInAction;
         }
 
         if (stillBusy)
@@ -423,38 +442,70 @@ internal static unsafe partial class UiaTools
     /// The difference between two looks at the same controls, as lines: "~" reads differently, "+" appeared,
     /// "-" went. Controls are told apart by <see cref="UiEntry.Key"/>; several with one key are compared as a group.
     /// </summary>
-    private static List<string> DiffEntries(List<UiEntry> before, List<UiEntry> after, string? skipKey, bool onlyChanged = false)
+    private static List<string> DiffEntries(List<UiEntry> before, List<UiEntry> after, bool onlyChanged = false)
     {
         var result = new List<string>();
-        var old = before.GroupBy(e => e.Key).ToDictionary(g => g.Key, g => g.Select(e => e.Text).ToList());
+        var old = before.GroupBy(e => e.Key).ToDictionary(g => g.Key, g => g.ToList());
         var seen = new HashSet<string>();
         foreach (var g in after.GroupBy(e => e.Key))
         {
             seen.Add(g.Key);
-            if (g.Key == skipKey) continue;
-            var removed = old.TryGetValue(g.Key, out var was) ? new List<string>(was) : [];
+            var removed = old.TryGetValue(g.Key, out var was) ? new List<UiEntry>(was) : [];
             if (onlyChanged && was == null) continue;
-            var added = new List<string>();
-            foreach (var text in g.Select(e => e.Text))
+            var added = new List<UiEntry>();
+            foreach (var entry in g)
             {
-                if (!removed.Remove(text)) added.Add(text);
+                if (!removed.Remove(entry)) added.Add(entry);
             }
 
             var pairs = Math.Min(removed.Count, added.Count);
             for (var i = 0; i < pairs; i++) result.Add("~ " + Reworded(removed[i], added[i]));
             if (onlyChanged) continue;
-            for (var i = pairs; i < added.Count; i++) result.Add("+ " + added[i]);
-            for (var i = pairs; i < removed.Count; i++) result.Add("- " + removed[i]);
+            for (var i = pairs; i < added.Count; i++) result.Add("+ " + added[i].Text);
+            for (var i = pairs; i < removed.Count; i++) result.Add("- " + removed[i].Text);
         }
 
         if (onlyChanged) return result;
         foreach (var g in before.GroupBy(e => e.Key))
         {
-            if (seen.Contains(g.Key) || g.Key == skipKey) continue;
+            if (seen.Contains(g.Key)) continue;
             foreach (var e in g) result.Add("- " + e.Text);
         }
 
         return result;
+    }
+
+    /// <summary>
+    /// <see cref="Reworded(string, string)"/>, and when what is printed of the texts is the same and the difference lies
+    /// behind the cut, the part that differs there: <c>Edit #log ="12:00 started…"  (past the cut, new: 12:01 ERROR)</c>.
+    /// </summary>
+    private static string Reworded(UiEntry was, UiEntry now)
+    {
+        static string UpToCut(string line) => line[..(line.LastIndexOf('…') + 1)];
+        var line = was.Text == now.Text ? now.Text : Reworded(was.Text, now.Text);
+        if (was.Long == null || now.Long == null || was.Long == now.Long || UpToCut(was.Text) != UpToCut(now.Text)) return line;
+        var (prefix, suffix) = Common(was.Long, now.Long);
+        static string Part(string text)
+        {
+            text = text.Trim(' ', '"');
+            return text.Length <= 200 ? text : Format.Head(text, 100) + " … " + Format.Tail(text, 100); // a log's newest line is its last
+        }
+
+        var (gone, added) = (Part(was.Long[prefix..^suffix]), Part(now.Long[prefix..^suffix]));
+        return $"{line}  (past the cut{(added.Length > 0 ? ", new: " + added : "")}{(gone.Length > 0 ? (added.Length > 0 ? "; was: " : ", no longer: ") + gone : "")})";
+    }
+
+    /// <summary>How much two texts have in common at their start and at their end, in whole words.</summary>
+    private static (int prefix, int suffix) Common(string was, string now)
+    {
+        var limit = Math.Min(was.Length, now.Length);
+        var prefix = 0;
+        while (prefix < limit && was[prefix] == now[prefix]) prefix++;
+        if (prefix < was.Length || (prefix < now.Length && now[prefix] != ' ')) while (prefix > 0 && was[prefix - 1] != ' ') prefix--; // back to the start of a word
+        var suffix = 0;
+        while (suffix < limit - prefix && was[^(suffix + 1)] == now[^(suffix + 1)]) suffix++;
+        while (suffix > 0 && was[^suffix] != ' ') suffix--; // forward to the start of a word
+        return (prefix, suffix);
     }
 
     /// <summary>The new line with the part of the old one that differed: <c>Text "Saved" #status  (was "Ready")</c>.</summary>
@@ -463,13 +514,7 @@ internal static unsafe partial class UiaTools
         // One is the other with more at its end: a state that came or went ("(disabled)", a scroll position).
         if (now.StartsWith(was + " ", StringComparison.Ordinal)) return $"{(now.Length - was.Length > 40 ? was : now)}  (new: {now[(was.Length + 1)..]})"; // a long addition (a document's text) is not printed twice
         if (was.StartsWith(now + " ", StringComparison.Ordinal)) return $"{now}  (no longer: {was[(now.Length + 1)..]})";
-        var limit = Math.Min(was.Length, now.Length);
-        var prefix = 0;
-        while (prefix < limit && was[prefix] == now[prefix]) prefix++;
-        while (prefix > 0 && was[prefix - 1] != ' ') prefix--; // back to the start of a word
-        var suffix = 0;
-        while (suffix < limit - prefix && was[^(suffix + 1)] == now[^(suffix + 1)]) suffix++;
-        while (suffix > 0 && was[^suffix] != ' ') suffix--; // forward to the start of a word
+        var (prefix, suffix) = Common(was, now);
 
         // Inside a quoted name or a bracketed state: the whole of it, not a piece with one quote or bracket ("(was 64")").
         foreach (var (open, close) in new[] { ('"', '"'), ('(', ')') })
@@ -504,7 +549,7 @@ internal static unsafe partial class UiaTools
     /// <summary>What differs between two listings of a window that were made with the same options.</summary>
     private static string DiffListing(string title, UiListing before, UiListing after)
     {
-        var changes = DiffEntries(before.Entries, after.Entries, null);
+        var changes = DiffEntries(before.Entries, after.Entries);
         var ago = Format.Duration(after.At - before.At);
 
         // A listing that left part of the window out is compared as far as it goes, and the first line says so: a
@@ -513,7 +558,7 @@ internal static unsafe partial class UiaTools
         var partly = before.LeftOut.Length + after.LeftOut.Length == 0 ? ""
             : $" [NOT THE WHOLE WINDOW: the earlier listing left out {Left(before)}, this one {Left(after)}; what changed there is not seen, and a control that crossed such a limit shows as appeared or went]";
         var head = $"window {WindowName(title)}: ";
-        if (changes.Count == 0) return head + $"nothing changed among its {after.Entries.Count} listed controls since the last `ui` of it, {ago} ago{partly}";
+        if (changes.Count == 0) return head + $"nothing changed among its {after.Entries.Count(e => e.Key != FoldedKey)} listed controls since the last `ui` of it, {ago} ago{partly}";
         const int most = 60;
         return head + $"{changes.Count} change{(changes.Count == 1 ? "" : "s")} since the last `ui` of it, {ago} ago (~ reads differently, + appeared, - went){partly}\n" +
                string.Join('\n', changes.Take(most)) + (changes.Count > most ? $"\n… {changes.Count - most} more: `ui` without --diff lists the window as it is now" : "");
@@ -545,13 +590,13 @@ internal static unsafe partial class UiaTools
     /// <summary>
     /// One control, looked up by name or #id as the actions do it. Status 0: found, with its line (no position)
     /// and where it is; 1: the window has no such control; 2: the window was not found or could not be read, or only
-    /// part of it was read and the control is not in that part (which is not "no such control").
+    /// part of it was read and the control is not in that part (which is not "no such control"). Whole is the line without
+    /// the cuts in a long name or value (for status 0).
     /// </summary>
-    public static (int status, string text, RECT rect, nint hwnd, bool offscreen) Probe(string? window, string spec, int nth = 1) => Probe(window, spec, nth, out _);
-
     /// <param name="choice">When several windows had that name: which was taken, for the answer.</param>
-    public static (int status, string text, RECT rect, nint hwnd, bool offscreen) Probe(string? window, string spec, int nth, out string? choice)
+    public static (int status, string text, RECT rect, nint hwnd, bool offscreen, string whole) Probe(string? window, string spec, int nth, out string? choice)
     {
+        var whole = "";
         string? picked = null;
         RECT rect = default;
         nint found = 0;
@@ -567,7 +612,7 @@ internal static unsafe partial class UiaTools
             var failed = _walkFailed;
             try
             {
-                var all = FindAll(nodes, spec);
+                var all = FindAll(nodes, spec, out _);
                 if (all.Count < nth)
                 {
                     var where = title.Length > 0 ? $"window \"{Format.Clip(title, 60)}\"" : $"window 0x{(long)hwnd:X} {UiTools.Describe(hwnd)}";
@@ -587,7 +632,7 @@ internal static unsafe partial class UiaTools
 
                 var node = all[nth - 1];
                 (rect, found, off) = (node.Rect, hwnd, node.Offscreen || node.Rect.Width <= 0);
-                return (0, Core(node));
+                return (0, EntryOf(node, out whole).Text);
             }
             finally
             {
@@ -595,6 +640,6 @@ internal static unsafe partial class UiaTools
             }
         }, 15);
         choice = picked;
-        return (code == 0 ? 0 : code == 1 && text.StartsWith("no control", StringComparison.Ordinal) ? 1 : 2, text, rect, found, off);
+        return (code == 0 ? 0 : code == 1 && text.StartsWith("no control", StringComparison.Ordinal) ? 1 : 2, text, rect, found, off, whole);
     }
 }

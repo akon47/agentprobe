@@ -51,7 +51,7 @@ internal static class BundleTools
                 var output = new StringWriter { NewLine = "\r\n" };
                 var inner = new ToolContext
                 {
-                    Out = output, Err = output, Ct = ctx.Ct, Runtime = ctx.Runtime,
+                    Out = output, Err = output, Ct = ctx.Ct, Runtime = ctx.Runtime, By = ToolContext.ForComparisonOnly,
                     SendFile = (sent, path, zip, delete) =>
                     {
                         var to = Path.Combine(folder, "screens");

@@ -51,6 +51,12 @@ internal sealed class Msg
     /// <summary>With <see cref="Cwd"/>: the environment variables there, for the programs the command starts.</summary>
     public Dictionary<string, string>? Env { get; set; }
 
+    /// <summary>
+    /// For <c>run</c> of a tool that refers to "your latest screenshot": the programs the command was started from on the
+    /// developer PC, outermost first and without the shells, which tells two agents apart (Controller/Caller.cs). Null from older versions.
+    /// </summary>
+    public string[]? By { get; set; }
+
     public Dictionary<string, string>? Info { get; set; }
 }
 
@@ -75,6 +81,9 @@ internal sealed class PipeMsg
 
     /// <summary>With <see cref="Cwd"/>: the environment variables there, for the programs the command starts.</summary>
     public Dictionary<string, string>? Env { get; set; }
+
+    /// <summary>See <see cref="Msg.By"/>.</summary>
+    public string[]? By { get; set; }
 
     public bool Wait { get; set; }
 

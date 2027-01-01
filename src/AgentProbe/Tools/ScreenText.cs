@@ -104,7 +104,8 @@ internal static class ScreenText
         var header = rows.FirstOrDefault(r => r.StartsWith("LANG ", StringComparison.Ordinal));
         if (code != 0 || header == null)
         {
-            problem("Windows' text recognition did not answer: " + Format.Clip((errors.Length > 0 ? errors : output).ReplaceLineEndings(" ").Trim(), 300));
+            var said = PsErrors.ToPlainText(errors).Trim();
+            problem("Windows' text recognition did not answer: " + (said.Length > 0 || output.Trim().Length > 0 ? Format.Clip((said.Length > 0 ? said : output).ReplaceLineEndings(" ").Trim(), 300) : $"Windows PowerShell ended with exit code {code} and said nothing"));
             return null;
         }
 
