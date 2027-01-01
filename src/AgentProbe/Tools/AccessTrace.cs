@@ -1060,6 +1060,8 @@ internal static class AccessTraceTools
                 if (a.Flag("stacks") && !(everything || a.Flag("exceptions"))) return ctx.Fail("trace: --stacks is about .NET exceptions: it goes with --exceptions (or with tracing everything).");
                 if (a.Flag("ports") && !a.Flag("exceptions")) return ctx.Fail("trace: --ports is about .NET exceptions: it goes with --exceptions.");
 
+                foreach (var name in a.Positionals.Skip(1)) ProcessTools.NeedName(name);
+
                 // Only now, with nothing left to refuse: there is one trace at a time, so the running one ends here.
                 if (tracer != null)
                 {

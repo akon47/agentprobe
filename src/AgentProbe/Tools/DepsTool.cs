@@ -783,7 +783,7 @@ internal static partial class DepsTool
         }
 
         // A moment more: an app that dies right after the hand-over should be reported as dead, not as running.
-        if (launched && !job.Process.HasExited) await Task.WhenAny(job.Process.WaitForExitAsync(ctx.Ct), Task.Delay(1200, ctx.Ct));
+        if (launched && !job.Process.HasExited) await Task.WhenAny(job.Exited, Task.Delay(1200, ctx.Ct));
         var ended = job.Process.HasExited;
         var took = sw.Elapsed;
         if (ended) lines = ReadTrace(trace);

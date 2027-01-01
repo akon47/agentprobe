@@ -1,4 +1,8 @@
 using System.Reflection;
+using System.Runtime.InteropServices;
+
+// Windows' own DLLs only from System32, never one of that name beside the exe.
+[assembly: DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
 
 namespace AgentProbe;
 
@@ -12,6 +16,14 @@ internal static class AppInfo
     public static string Version { get; } =
         typeof(AppInfo).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion.Split('+')[0]
         ?? "0.0.0";
+
+    /// <summary>
+    /// The full path of a program (or DLL) of Windows. By its bare name Windows takes one that lies beside this exe first, and
+    /// this exe is often run from a downloads folder, with administrator rights.
+    /// </summary>
+    public static string WindowsProgram(string file) => file.Equals("powershell.exe", StringComparison.OrdinalIgnoreCase)
+        ? Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", file)
+        : Path.Combine(Environment.SystemDirectory, file);
 
     /// <summary>
     /// Where this exe was started from. Read once: an update moves the running file aside and puts the new one

@@ -78,14 +78,33 @@ internal static partial class ProcessTools
             """, HandlesAsync) { Quiet = true },
     ];
 
+    /// <summary>
+    /// A program's name without its .exe. Null when nothing is left of it: a script whose variable was empty sends ""
+    /// or ".exe", which every process matches (and `kill --name` would have ended each of them).
+    /// </summary>
+    public static string? BareName(string spec)
+    {
+        spec = spec.Trim();
+        var bare = spec.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? spec[..^4].TrimEnd() : spec;
+        return bare.Length > 0 ? bare : null;
+    }
+
+    /// <summary><see cref="BareName"/> of a name given to a command, which is refused when it names nothing.</summary>
+    public static string NeedName(string spec) => BareName(spec) ?? throw new UsageException($"'{spec}' names no program (an empty variable?), and every process would match it. Nothing was done.");
+
+    /// <summary>The processes whose program file has exactly this name (with or without .exe): none for an empty one.</summary>
+    public static List<ProcessEntry> Named(List<ProcessEntry> all, string spec) => Exactly(all, p => p.Name, spec);
+
+    private static List<T> Exactly<T>(IEnumerable<T> all, Func<T, string> name, string spec) => BareName(spec) is not { } bare ? []
+        : all.Where(x => name(x).Equals(spec.Trim(), StringComparison.OrdinalIgnoreCase) || name(x).Equals(bare + ".exe", StringComparison.OrdinalIgnoreCase)).ToList();
+
+    /// <summary>What has that name, or, when nothing has, what has it as a part of its name. Nothing for an empty name.</summary>
+    public static List<T> ByName<T>(IReadOnlyCollection<T> all, Func<T, string> name, string spec)
+        => BareName(spec) is not { } bare ? [] : Exactly(all, name, spec) is { Count: > 0 } exact ? exact : all.Where(x => name(x).Contains(bare, StringComparison.OrdinalIgnoreCase)).ToList();
+
     /// <summary>Resolves "1234" or "name" / "name.exe" to snapshot entries (several when the name matches more than one).</summary>
     public static List<ProcessEntry> Find(List<ProcessEntry> all, string spec)
-    {
-        if (int.TryParse(spec, out var pid)) return all.Where(p => p.Pid == pid).ToList();
-        var bare = spec.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? spec[..^4] : spec;
-        var exact = all.Where(p => p.Name.Equals(spec, StringComparison.OrdinalIgnoreCase) || p.Name.Equals(bare + ".exe", StringComparison.OrdinalIgnoreCase)).ToList();
-        return exact.Count > 0 ? exact : all.Where(p => p.Name.Contains(bare, StringComparison.OrdinalIgnoreCase)).ToList();
-    }
+        => int.TryParse(spec, out var pid) ? all.Where(p => p.Pid == pid).ToList() : ByName(all, p => p.Name, spec);
 
     /// <summary>Why OpenProcess failed: the process is gone, or it is protected / belongs to someone else. Never guess "access denied" for a process that exited.</summary>
     public static string WhyNotOpen(string tool, string name, int pid)

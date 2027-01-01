@@ -169,7 +169,7 @@ internal static class FirewallTools
         // A block for the same program beats the new rule: switch it off for the session.
         foreach (var r in rules.Where(r => r.block && r.enabled))
         {
-            var id = r.name.Replace("'", "''");
+            var id = Shell.PsEscape(r.name);
             var (off, why) = await RunAsync(ctx, "powershell.exe", $"-NoProfile -NonInteractive -Command \"Disable-NetFirewallRule -Name '{id}'\"");
             if (off != 0)
             {
@@ -375,7 +375,7 @@ internal static class FirewallTools
         // pattern (-Name reads [ ] * ? as wildcards).
         const string script = "$ProgressPreference='SilentlyContinue'; $failed = 0; foreach ($id in ($env:AGENTPROBE_RULE_IDS -split \"`n\")) { if ($id.Length -eq 0) { continue }; " +
                               "try { Remove-NetFirewallRule -Name ([System.Management.Automation.WildcardPattern]::Escape($id)) -ErrorAction Stop } catch { $failed++; 'FAILED|' + $_.Exception.Message } }; 'DONE|' + $failed; exit 0";
-        var psi = new ProcessStartInfo("powershell.exe", "-NoProfile -NonInteractive -EncodedCommand " + Convert.ToBase64String(Encoding.Unicode.GetBytes(script)))
+        var psi = new ProcessStartInfo(AppInfo.WindowsProgram("powershell.exe"), "-NoProfile -NonInteractive -EncodedCommand " + Convert.ToBase64String(Encoding.Unicode.GetBytes(script)))
         {
             UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,
         };
@@ -493,7 +493,7 @@ internal static class FirewallTools
     {
         // "No rule for that program" is an ordinary answer, not a failure: only the DONE line at the end says that
         // the rules were really read.
-        var script = "$ProgressPreference='SilentlyContinue'; $filters = @(Get-NetFirewallApplicationFilter -Program '" + path.Replace("'", "''") + "' -ErrorAction SilentlyContinue); " +
+        var script = "$ProgressPreference='SilentlyContinue'; $filters = @(Get-NetFirewallApplicationFilter -Program " + Shell.PsLiteral(path) + " -ErrorAction SilentlyContinue); " +
                      "foreach ($f in $filters) { $r = $f | Get-NetFirewallRule; if ($r.Direction -eq 'Inbound') { 'RULE|' + $r.Name + '|' + $r.Action + '|' + $r.Enabled + '|' + $r.DisplayName } }; 'DONE'; exit 0";
         var (code, text, errors) = await RunBothAsync(ctx, "powershell.exe", "-NoProfile -NonInteractive -EncodedCommand " + Convert.ToBase64String(Encoding.Unicode.GetBytes(script)));
         var rules = new List<(string, string, bool, bool)>();
@@ -523,7 +523,7 @@ internal static class FirewallTools
     /// <summary>Output and errors apart: PowerShell writes progress records to the error stream, which must not be read as an answer.</summary>
     private static async Task<(int code, string output, string errors)> RunBothAsync(ToolContext ctx, string file, string arguments)
     {
-        var psi = new ProcessStartInfo(file, arguments) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true };
+        var psi = new ProcessStartInfo(AppInfo.WindowsProgram(file), arguments) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true };
         var (output, errors) = (new StringBuilder(), new StringBuilder());
         try
         {
@@ -549,7 +549,7 @@ internal static class FirewallTools
         }
         catch (InvalidOperationException)
         {
-            using var show = Process.Start(new ProcessStartInfo("netsh.exe", $"advfirewall firewall show rule name=\"{name}\"") { UseShellExecute = false, CreateNoWindow = true });
+            using var show = Process.Start(new ProcessStartInfo(AppInfo.WindowsProgram("netsh.exe"), $"advfirewall firewall show rule name=\"{name}\"") { UseShellExecute = false, CreateNoWindow = true });
             if (show == null || !show.WaitForExit(30000) || show.ExitCode != 1) throw; // 1: no rule of that name
         }
     }
@@ -557,7 +557,7 @@ internal static class FirewallTools
     /// <summary>For an undo step, which runs when the session ends and has nobody to report to.</summary>
     private static void RunBlocking(string file, string arguments)
     {
-        using var p = Process.Start(new ProcessStartInfo(file, arguments) { UseShellExecute = false, CreateNoWindow = true });
+        using var p = Process.Start(new ProcessStartInfo(AppInfo.WindowsProgram(file), arguments) { UseShellExecute = false, CreateNoWindow = true });
         if (p == null || !p.WaitForExit(30000) || p.ExitCode != 0) throw new InvalidOperationException($"{file} did not succeed");
     }
 }

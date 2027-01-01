@@ -338,7 +338,7 @@ internal static partial class Updater
         try
         {
             var pattern = AppInfo.ExePath + ".old-*";
-            Process.Start(new ProcessStartInfo("cmd.exe", $"/d /c ping -n 3 127.0.0.1 >nul & del /f /q \"{pattern}\"") { UseShellExecute = false, CreateNoWindow = true })?.Dispose();
+            Process.Start(new ProcessStartInfo(AppInfo.WindowsProgram("cmd.exe"), $"/d /c ping -n 3 127.0.0.1 >nul & del /f /q \"{pattern}\"") { UseShellExecute = false, CreateNoWindow = true })?.Dispose();
         }
         catch (System.ComponentModel.Win32Exception)
         {
