@@ -62,8 +62,16 @@ internal static class Format
     {
         if (string.IsNullOrEmpty(s)) return "";
         s = s.Replace('\r', ' ').Replace('\n', ' ').Replace('\t', ' ');
-        return s.Length <= max ? s : s[..(max - 1)] + "…";
+        return s.Length <= max ? s : Head(s, max - 1) + "…";
     }
+
+    /// <summary>The first <paramref name="count"/> characters, one fewer when the cut would go through the middle of an emoji (half of one is not text).</summary>
+    public static string Head(string s, int count) =>
+        count >= s.Length ? s : count > 0 && char.IsHighSurrogate(s[count - 1]) && char.IsLowSurrogate(s[count]) ? s[..(count - 1)] : s[..Math.Max(0, count)];
+
+    /// <summary>The last <paramref name="count"/> characters, likewise.</summary>
+    public static string Tail(string s, int count) =>
+        count >= s.Length ? s : count > 0 && char.IsLowSurrogate(s[^count]) && char.IsHighSurrogate(s[^(count + 1)]) ? s[^(count - 1)..] : s[^Math.Max(0, count)..];
 
     public static string Hex(long v) => "0x" + v.ToString("X", CultureInfo.InvariantCulture);
 }

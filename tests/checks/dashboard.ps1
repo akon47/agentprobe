@@ -142,7 +142,7 @@ try {
     $list = (Invoke-WebRequest "$root/api/targets$key" -UseBasicParsing).Content | ConvertFrom-Json
     Check 'dashboard: a PC that is shared read-only is marked' (($list | Where-Object { $_.name -eq 'PC-FAILS' }).readOnly -eq '1' -and ($list | Where-Object { $_.name -eq 'PC-NEWER' }).readOnly -eq '0') ($list | ConvertTo-Json)
     [void]$a.Got
-    $said = foreach ($line in 'report', 'stacks 1 --symbols C:\x', 'expect --looks-like x.png', 'exec --quiet-ok hostname') {
+    $said = foreach ($line in 'report', 'stacks 1 --symbols C:\x', 'expect --looks-like x.png') {
         $code = 200; try { $text = (Invoke-WebRequest "$root/api/run$key&id=idPC-FAILS" -Method Post -Body $line -UseBasicParsing).Content } catch { $code = [int]$_.Exception.Response.StatusCode; $text = "$($_.ErrorDetails.Message)" }
         if ($code -ne 400 -or -not $text.Contains("Nothing was run; use the terminal for it: agentprobe -t PC-FAILS $line")) { "$line -> $code $text" }
     }

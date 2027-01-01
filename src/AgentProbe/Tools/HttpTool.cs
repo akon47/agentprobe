@@ -366,7 +366,7 @@ internal static class HttpTools
                 else
                 {
                     var cut = decoded.Length > max;
-                    ctx.Out.WriteLine((cut ? decoded[..max] : decoded).TrimEnd('\r', '\n'));
+                    ctx.Out.WriteLine(Format.Head(decoded, max).TrimEnd('\r', '\n'));
                     if (cut) ctx.Out.WriteLine($"[the first {max} of {decoded.Length} characters; --max N or --save PATH for the rest]");
                 }
             }

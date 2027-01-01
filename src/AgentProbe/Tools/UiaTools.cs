@@ -492,7 +492,7 @@ internal static unsafe partial class UiaTools
         {
             // Whole, up to a limit that a document's text can pass: a control can hold megabytes.
             if (whole) return text.Length <= 4000 ? text.Replace('\r', ' ').Replace('\n', ' ').Replace('\t', ' ')
-                : text[..4000].Replace('\r', ' ').Replace('\n', ' ').Replace('\t', ' ') + $"…[cut: it holds {text.Length} characters; `ui set` and the app's own files have the rest]";
+                : Format.Head(text, 4000).Replace('\r', ' ').Replace('\n', ' ').Replace('\t', ' ') + $"…[cut: it holds {text.Length} characters; `ui set` and the app's own files have the rest]";
             if (text.Length > max) _clipped = true;
             return Format.Clip(text, max);
         }

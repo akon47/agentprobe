@@ -31,7 +31,8 @@ internal static partial class InspectTools
               module. 64-bit processes only.
               --symbols DIR (or the environment variable AGENTPROBE_SYMBOLS on the developer PC): the folder with
               your build output, where the PDBs are. The frames of the app's own modules then come back with the
-              function's name and its source file and line, looked up on the developer PC: nothing is pushed.
+              function's name and its source file and line, looked up on the developer PC: nothing is pushed. Native code
+              only: .NET methods have their names from the runtime, and no source line.
               Only for a file that is the very build the target runs; the last line says which modules were named.
               --ms-symbols: the frames inside Windows' own files with the names from Microsoft's PDBs, instead of the
               nearest export. The developer PC fetches them from msdl.microsoft.com, which so learns the file name and build

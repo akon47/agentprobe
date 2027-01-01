@@ -29,10 +29,28 @@ internal static class MsSymbols
     /// <summary>A name that is only a file name, and an id that is only one: both come from the other PC and become a path here.</summary>
     public static bool Sane(string pdb, string id) => pdb.Length is > 4 and < 100 && pdb.EndsWith(".pdb", StringComparison.OrdinalIgnoreCase) && pdb.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '-' or '_') && !pdb.Contains("..", StringComparison.Ordinal) && id.Length is > 32 and <= 40 && id.All(char.IsAsciiHexDigit);
 
+    private static ReadOnlySpan<byte> Magic => "Microsoft C/C++ MSF "u8;
+
+    /// <summary>Is a kept PDB as long as it says it is? One that was cut short or never reached the disk (power lost right after the download) is fetched again.</summary>
+    private static bool Whole(string path)
+    {
+        try
+        {
+            using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            Span<byte> head = stackalloc byte[44]; // the signature (32 bytes), the size of a block, which map is valid, how many blocks
+            return file.ReadAtLeast(head, 44, throwOnEndOfStream: false) == 44 && head.StartsWith(Magic) &&
+                   (long)BitConverter.ToUInt32(head[32..]) * BitConverter.ToUInt32(head[40..]) <= file.Length;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return true; // it is there and could not be looked at: loading it will say why
+        }
+    }
+
     private static async Task<(string?, string?, long)> OneAsync(HttpClient client, string pdb, string id)
     {
         var path = Path.Combine(Folder, pdb, id, pdb);
-        if (File.Exists(path)) return (path, null, 0);
+        if (File.Exists(path) && Whole(path)) return (path, null, 0);
         var part = $"{path}.{Environment.ProcessId}.part";
         try
         {
@@ -49,7 +67,7 @@ internal static class MsSymbols
                 int n;
                 while ((n = await Updater.ReadAsync(from, buffer, CancellationToken.None)) > 0)
                 {
-                    if (size == 0 && !Encoding.ASCII.GetString(buffer, 0, Math.Min(n, 20)).StartsWith("Microsoft C/C++ MSF ", StringComparison.Ordinal)) return (null, "its PDB is in a form Windows' symbol library cannot read", 0);
+                    if (size == 0 && !buffer.AsSpan(0, n).StartsWith(Magic)) return (null, "its PDB is in a form Windows' symbol library cannot read", 0);
                     size += n;
                     if (size > MaxBytes) return (null, "its PDB is too large", 0);
                     await to.WriteAsync(buffer.AsMemory(0, n));

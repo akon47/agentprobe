@@ -63,7 +63,7 @@ This is the short guide. Topics to read when you need them are listed at the end
 | Somebody else has to look at it, or later | `bundle MyApp --logs <folder> --since 2h` (specs, crashes, logs, dumps, stacks, screens in one zip) |
 | It needs administrator rights | `elevate --why "..."` (the person there is asked; the session goes on elevated) |
 | Which files did that write? | `changes on "%LOCALAPPDATA%\MyApp"`, do it, `changes` |
-| Which function and line of MY code is that? | `stacks <pid> --symbols <your build output folder>` (names from the PDBs on this PC; nothing is pushed); inside Windows' own files: `--ms-symbols` |
+| Which function and line of MY code is that? | `stacks <pid> --symbols <your build output folder>` (native code: names and lines from the PDBs on this PC; nothing is pushed. .NET methods come by name, without a line); inside Windows' own files: `--ms-symbols` |
 | .NET: starved thread pool, too much garbage collection, exceptions all the time? | `counters <name> --for 5s` (.NET Core 3 and later; what the process reports itself) |
 | Which function uses the processor? | `stacks <pid> --sample 10s` (share of each function; .NET and native, no administrator rights) |
 | Is it leaking memory / handles / GDI objects? | `watch start <name>` ... run scenario for 2+ minutes ... `watch`; `handles <pid> --names --interval 30s` (which file, key or object); `handles <pid> --gdi` (which GDI kind); `vmmap <pid> --interval 30s` |
@@ -120,9 +120,9 @@ agentprobe kill app            # by force
 - agentprobe's own options go BEFORE the command (`exec --timeout 5m '<command>'`). Quote the command with single
   quotes. When it holds double quotes too, pipe it in as a script: `@'<newline>...<newline>'@ | agentprobe exec -f -`
   (`start -f -` for a job). Windows PowerShell 5.1 drops double quotes inside a single-quoted argument; agentprobe
-  sees that and refuses the command (exit 2) instead of running it without them.
-- An option a command does not take is refused (exit 2) with the ones it takes, never ignored, and so is a value that is
-  missing, or not a number or a length of time where one is wanted: `agentprobe help <command>` explains the options.
+  sees that and refuses the command (exit 2), whichever it is, instead of running it without them.
+- An option a command does not take is refused (exit 2) with the ones it takes, never ignored, and so is one given twice
+  and a value that is missing, or not a number or a length of time where one is wanted: `agentprobe help <command>` explains the options.
 - Notes agentprobe adds to an answer (a crash, a followed log, a window that hangs, a system dialog) come on stdout,
   in [brackets] after the output; stderr carries errors and warnings. Windows PowerShell 5.1 turns each stderr line into an error record
   (`agentprobe.exe : ...`, `NativeCommandError`): the text after `agentprobe.exe :` is the message.
@@ -154,7 +154,7 @@ again: one turn each time instead of eight. `try` in front of a step lets it fai
 For a bug that comes now and then: `run steps.txt --repeat 200` (or `--for 2h`) stops at the first round that fails,
 with the evidence of that moment; `--keep-going` counts how often; `--watch MyApp` adds whether it leaks.
 `--on LAB-PC01,LAB-PC02` runs it on several PCs at once and puts their answers side by side.
-`agentprobe run --help` has the rest.
+In a step a quote inside quotes is doubled (`'it''s'`). `agentprobe run --help` has the rest.
 
 ## Exit codes
 
@@ -165,7 +165,7 @@ none named; `4` held back because something is running, or `update` would put an
 refused, by the person at the target (ask the user); `6` refused: the PC is shared read-only; `7` `http` got no answer; `75` connection
 lost (the command may still be running: see `history`; `exec --reattach 5m` waits for it instead); `124` timeout; `130` cancelled. Crash codes are decoded,
 e.g. `0xC0000005 access violation`, `0xC0000135 DLL not found`, `0xE0434352 .NET exception`; `0x80008081` to
-`0x800080A7` come from the .NET host (`deps <exe>` says why).
+`0x800080A7` come from the .NET host (`deps <exe>` says why). Several PCs (`-t a,b`): the highest of their codes, so `0` means all of them.
 
 Full option lists: `agentprobe help <command>`.
 
@@ -313,7 +313,7 @@ agentprobe wait --idle MyApp --below 25                              # "finished
 - Windows PowerShell 5.1 passes a single-quoted argument that contains double quotes to a program without them
   (`'Get-ChildItem "C:\My App"'` arrives as `Get-ChildItem C:\My App`; PowerShell 7.3 and later do not do this).
   agentprobe sees it in its own command line and refuses the command (exit 2, nothing run) instead of sending it
-  without them. Piping a script in Windows PowerShell 5.1 sends `$OutputEncoding`, which is ASCII there: a script
+  without them; so for every command (`--grep '"level":"error"'`), where `\"` keeps them: `'\"level\":\"error\"'`. Piping a script in Windows PowerShell 5.1 sends `$OutputEncoding`, which is ASCII there: a script
   with Korean or other non-ASCII text arrives with `?` in their place. Set
   `$OutputEncoding = [Text.UTF8Encoding]::new($false)` first, or save the script as UTF-8 and use `-f <file>`.
 - Save a script you send with `-f` as UTF-8. On the target it is stored with a byte-order mark, so Windows PowerShell
@@ -583,8 +583,8 @@ enums as numbers. `threads` shows a thread's name only when the app set one that
 native code); .NET Framework names stay empty. `read --between` goes by the time of day at the start of each line
 and knows nothing about dates; so does `read --since 07:40` (from that time of day on), and `read --since 10m` counts
 back from the target's clock (a log written in UTC is then off by the time zone). `stacks` names internal functions
-as module+offset unless a PDB is present, and cannot walk managed/JIT frames. `stacks --symbols <folder>` names the app's own frames from the PDBs on the
-developer PC, and only from a file that is the very build the target runs (same link time stamp and size): for
+as module+offset unless a PDB is present. `stacks --symbols <folder>` names the app's own native frames from the PDBs on the
+developer PC (.NET methods have their names from the runtime, and no source line), and only from a file that is the very build the target runs (same link time stamp and size): for
 another build it names nothing and its last line says so. Without a PDB a frame in a Windows file carries the nearest
 exported name, which can be another function than the real one: `stacks --ms-symbols` gives the real one, from Microsoft's
 PDB for exactly that build. This PC fetches it from msdl.microsoft.com (file name and build id of the Windows file are sent,
@@ -610,7 +610,7 @@ fewer runs, the BURSTS (throws within 0.1 s of a burst's first count once), an e
 
 The hang line added to an answer is Windows' own verdict (the window has not taken a message for 5 seconds), told
 once per window. A UI thread that waits inside a .NET `lock` still pumps messages and is never called hung: `stacks`
-shows it. `expect --looks-like` compares pixels (a color channel may be off by `--tolerance`, default 8): a title
+shows it. `expect --looks-like` takes no other condition (give that an `expect` of its own) and one PC at a time. It compares pixels (a color channel may be off by `--tolerance`, default 8): a title
 bar is drawn differently when the window is not in front, so compare `--control` or a region when that matters, and
 a picture of another size is "DIFFERENT SIZE", never compared. `record` looks every `--interval` (default 250 ms):
 something shorter than that can be missed, and its times are exact to one interval. `screenshot --text` is Windows'
@@ -712,7 +712,8 @@ version than this PC (`agentprobe -t <name> update`: sends this PC's exe; the ta
 session, approval and workspace carry over; settings this session changed are put back and captures stop, as with
 `elevate`). When the target has the newer version, or is shared read-only, the line says what to do instead. Tell the user instead of updating on your own: an update restarts
 agentprobe's background process, and a command you are waiting for ends with exit 75 (fetch it with `result <#>`).
-Both commands hold back with exit 4 and an explanation while commands are running; `--force` is the user's call.
+Both commands hold back with exit 4 and an explanation while commands are running, also for one that was started during the
+download; `--force` is the user's call. With several PCs a failed update counts before one that was held back.
 `update --check` (with or without `-t`) only reports. If your shell is a pseudo-terminal on a Korean Windows and
 agentprobe's own messages come out in Korean, set `AGENTPROBE_LANG=en`.
 

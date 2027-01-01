@@ -1189,7 +1189,11 @@ internal static partial class SystemTools
 
         var sb = new StringBuilder();
         if (cut.Count > 0) ctx.Err.WriteLine($"! this snapshot is incomplete: {string.Join(", ", cut)}"); // not on stdout, which holds facts only (`compare` reads them)
-        foreach (var (k, v) in snap) sb.Append(k).Append('=').Append(v).Append('\n');
+
+        // For `compare`: a name can hold a = (a file, a registry value), so there a tab ends it, and the first line says so.
+        var tabs = a.Has("tabs");
+        if (tabs) sb.Append("#tabs\n");
+        foreach (var (k, v) in snap) sb.Append(tabs ? k.Replace('\t', ' ') : k).Append(tabs ? '\t' : '=').Append(v).Append('\n');
         ctx.Out.Write(TextFilter.Apply(sb.ToString(), a.Get("grep"), null, null, ctx.Err));
         return Task.FromResult(0);
     }

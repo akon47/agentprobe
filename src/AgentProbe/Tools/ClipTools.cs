@@ -58,7 +58,7 @@ internal static unsafe partial class ClipTools
                 var limit = a.Flag("full") ? int.MaxValue : 2000;
                 ctx.Out.WriteLine($"clipboard: {text.Length} characters of text" + (text.Length > limit ? $", the first {limit} shown (--full for all)" : "") +
                                   (formats.Any(f => f is "Bitmap" or "Files") ? $"; also {string.Join(", ", formats.Where(f => f is "Bitmap" or "Files"))}" : ""));
-                ctx.Out.WriteLine(text.Length > limit ? text[..limit] : text);
+                ctx.Out.WriteLine(Format.Head(text, limit));
                 return Task.FromResult(0);
             }
 

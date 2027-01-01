@@ -31,6 +31,13 @@ internal static partial class Program
             // this PC, and `mcp --help` must not sit waiting for a protocol on stdin.
             if (args[0].ToLowerInvariant() is "share" or "daemon" or "mcp" && args.Skip(1).Any(x => x is "--help" or "-h" or "/?"))
                 return await Cli.RunAsync(["help", args[0]]);
+            if (args[0].Equals("mcp", StringComparison.OrdinalIgnoreCase) && args.Length > 1)
+            {
+                // `mcp -t LAB-PC01` would serve, and its commands go to whatever PC is connected.
+                Console.Error.WriteLine($"mcp takes no options ('{args[1]}'). Nothing was started. To have its commands run on one PC, set the environment variable AGENTPROBE_TARGET to that PC's name.");
+                return 2;
+            }
+
             return args[0].ToLowerInvariant() switch
             {
                 "share" => await ShareOrHomeAsync(args[1..]),
