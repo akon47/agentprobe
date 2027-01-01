@@ -23,7 +23,10 @@ internal static partial class InspectTools
               function itself (SELF) and with what it called (WITHIN), the program's own functions behind a hot
               library call, and the stack seen most. .NET Core 3 and later: sampled by the runtime itself, about every
               millisecond, .NET methods only (--native looks at the native stacks instead). No administrator rights.
-              Suspends each thread for an instant, walks its stack and resumes it; the process keeps running.
+              Counted by the processor cycles each thread used, so one that only wakes up now and then does not look busy;
+              the first line says how much of all the process used could not be given to a function.
+              Suspends each thread for an instant, walks its stack and resumes it; the process keeps running. Also when
+              agentprobe is killed in that instant (on Windows 11; on an older Windows what was stopped then stays so).
               Each call is written to the activity log on the target, with whose threads were stopped.
               Threads with the same stack are printed once. The thread that owns the windows is marked "UI thread".
               Function names come from PDB files when they sit next to the module (or _NT_SYMBOL_PATH is set on the
@@ -96,6 +99,7 @@ internal static partial class InspectTools
             if (a.GetDuration("sample") is { } sample)
             {
                 if (ownModules != null || windowsModules != null) return Task.FromResult(ctx.Fail("stacks: --sample does not take --symbols or --ms-symbols."));
+                if (a.Has("frames")) return Task.FromResult(ctx.Fail("stacks: --frames does not go with --sample, which counts whole stacks (--top: how many functions). Nothing was looked at."));
                 return Task.FromResult(Sample(ctx, p, process, sample, a.Has("tid") ? a.GetInt("tid", 0) : 0, Math.Clamp(a.GetInt("top", 15), 3, 60), a.Flag("native"), wow));
             }
 
@@ -118,13 +122,14 @@ internal static partial class InspectTools
             if (readNet) ManagedThreads.Warm(p.Pid); // loads what reading needs, before the process is paused
             ctx.Runtime.Audit.Write($"stacks of {p.Name} ({p.Pid}) read: {(readNet ? "the process paused for a moment" : "each thread stopped for an instant")}");
 
-            var stacks = new List<(ThreadEntry thread, List<string> frames)>();
+            var stacks = new List<(ThreadEntry thread, List<string> frames, bool cut)>();
             var hasPdb = false;
+            var labels = ModuleLabels(modules);
             var pausedFor = TimeSpan.Zero;
             Dictionary<int, ThreadWait> waits;
             var stoodStill = new HashSet<int>(); // threads with a wait chain that did not run while the chains were read
             var fromSection = new HashSet<int>(); // threads whose wait was read from a critical section, during the walk
-            var suspender = readNet ? Win32.OpenProcess(PROCESS_SUSPEND_RESUME, false, p.Pid) : 0;
+            var suspender = readNet ? OpenToPause(p.Pid) : 0;
             try
             {
                 // dbghelp's lock before anything is paused: a `stacks --sample` or a dump holds it for minutes, and the
@@ -144,6 +149,7 @@ internal static partial class InspectTools
                     if (threads.Count == 0) return Task.FromResult(ctx.Fail($"stacks: thread {onlyTid} of {p.Name} has ended before it could be looked at."));
                     loaderPaths.Clear();
                     modules = ProcessDetails.Modules(process, loaderPaths).OrderBy(m => (long)m.baseAddr).ToList();
+                    labels = ModuleLabels(modules);
                     waits = WaitChains.Read(running.Where(t => t.State == 5).Select(t => t.Tid), p.Pid, pid => names.GetValueOrDefault(pid, "?"));
 
                     // Each chain is true for the moment it was read at, and they are read one after the other. One
@@ -187,8 +193,11 @@ internal static partial class InspectTools
                             foreach (var t in threads)
                             {
                                 var candidates = new List<(ulong value, int frame)>();
-                                var frames = WalkThread(process, t.Tid, modules, maxFrames, functionTable, moduleBase, ref hasPdb, managedModules, wow ? null : candidates, ownModules, wow, windowsModules);
-                                if (frames != null) stacks.Add((t, frames));
+                                // One frame more than is shown: without it a stack that is cut and one that ends there look the same.
+                                var frames = WalkThread(process, t.Tid, modules, labels, maxFrames + 1, functionTable, moduleBase, ref hasPdb, managedModules, wow ? null : candidates, ownModules, wow, windowsModules);
+                                var cut = frames?.Count > maxFrames && !frames[maxFrames].StartsWith('[');
+                                if (cut) frames!.RemoveRange(maxFrames, frames.Count - maxFrames);
+                                if (frames != null) stacks.Add((t, frames, cut));
 
                                 // Windows' wait chain says nothing about critical sections on some builds (26100: Windows 11
                                 // 24H2, Server 2025), nor about one made without debug information. The critical section
@@ -222,13 +231,12 @@ internal static partial class InspectTools
             // Each thread: its frames (native down to the first JIT frame, then the .NET ones) and what it waits for.
             var rows = stacks.Select(s =>
             {
-                var cut = s.frames.Count >= maxFrames;
-                var frames = Fold(s.frames, windowsModules == null ? ownModules : [.. ownModules ?? [], .. windowsModules]);
+                var frames = Fold(s.frames, s.cut, (ownModules ?? []).Concat(windowsModules ?? []).Select(path => labels.GetValueOrDefault(path, "")).ToHashSet(StringComparer.OrdinalIgnoreCase));
                 var handover = frames.Count > 0 && (frames[^1] == NetMarker || frames[^1].StartsWith("[managed/JIT", StringComparison.Ordinal));
+                if (s.cut) frames.Add("… more native frames (--frames)");
                 if (managed != null && managed.Frames.TryGetValue(s.thread.Tid, out var net))
                 {
                     if (handover) frames.RemoveAt(frames.Count - 1);
-                    else if (cut) frames.Add("… more native frames (--frames)");
                     frames.AddRange(net);
                 }
                 else if (handover && managed != null)
@@ -300,7 +308,7 @@ internal static partial class InspectTools
                 try
                 {
                     using var pe = new System.Reflection.PortableExecutable.PEReader(new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete));
-                    ctx.Out.WriteLine($"#module|{Path.GetFileNameWithoutExtension(path)}|{Path.GetFileName(path)}|{(uint)pe.PEHeaders.CoffHeader.TimeDateStamp:X}|{(uint)pe.PEHeaders.PEHeader!.SizeOfImage:X}");
+                    ctx.Out.WriteLine($"#module|{labels.GetValueOrDefault(path, Path.GetFileNameWithoutExtension(path))}|{Path.GetFileName(path)}|{(uint)pe.PEHeaders.CoffHeader.TimeDateStamp:X}|{(uint)pe.PEHeaders.PEHeader!.SizeOfImage:X}");
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or BadImageFormatException)
                 {
@@ -309,7 +317,7 @@ internal static partial class InspectTools
             }
 
             foreach (var path in windowsModules ?? [])
-                if (PdbOf(path) is { } pdb) ctx.Out.WriteLine($"#pdb|{Path.GetFileNameWithoutExtension(path)}|{Path.GetFileName(path)}|{pdb.name}|{pdb.id}|{pdb.size:X}");
+                if (PdbOf(path) is { } pdb) ctx.Out.WriteLine($"#pdb|{labels.GetValueOrDefault(path, Path.GetFileNameWithoutExtension(path))}|{Path.GetFileName(path)}|{pdb.name}|{pdb.id}|{pdb.size:X}");
             if (windowsModules != null) ctx.Out.WriteLine("#pdbs"); // an older agentprobe does not know the option and says nothing
             return Task.FromResult(0);
         }
@@ -378,24 +386,46 @@ internal static partial class InspectTools
     private static string Key(List<string> frames, List<string> notes) => string.Join('\n', notes) + "\n--\n" + string.Join('\n', frames);
 
     /// <summary>
-    /// Runs of three or more internal frames of the same module (a runtime's own plumbing, without names) become the
-    /// first of them and a line that says how many followed.
+    /// What each module of a process (by path) is called in a frame: its file name without the extension, as long as
+    /// no other module of the process would be called the same. "engine.dll" and "engine.exe", or two files of one
+    /// name from two folders, are told apart, or the functions of one would be looked up in the other.
     /// </summary>
-    private static List<string> Fold(List<string> frames, HashSet<string>? keep = null)
+    private static Dictionary<string, string> ModuleLabels(List<(nint baseAddr, uint size, string path)> modules)
     {
-        // Frames the developer PC is going to name from its PDBs are not folded away.
-        var kept = keep?.Select(Path.GetFileNameWithoutExtension).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var labels = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var paths = modules.Select(m => m.path).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        void Name(List<string> same, params Func<string, string>[] ways)
+        {
+            foreach (var group in same.GroupBy(ways[0], StringComparer.OrdinalIgnoreCase))
+            {
+                var list = group.ToList();
+                if (list.Count > 1 && ways.Length > 1) Name(list, ways[1..]);
+                else foreach (var path in list) labels[path] = ways[0](path);
+            }
+        }
+
+        Name(paths, p => Path.GetFileNameWithoutExtension(p), p => Path.GetFileName(p), p => Path.Combine(Path.GetFileName(Path.GetDirectoryName(p)) ?? "", Path.GetFileName(p)), p => p);
+        return labels;
+    }
+
+    /// <summary>
+    /// Runs of three or more internal frames of the same module (a runtime's own plumbing, without names) become the
+    /// first of them and a line that says how many followed (at least, when the stack was cut inside the run).
+    /// </summary>
+    /// <param name="kept">The modules whose frames the developer PC is going to name from its PDBs: those are not folded away.</param>
+    private static List<string> Fold(List<string> frames, bool cut, HashSet<string> kept)
+    {
         var result = new List<string>();
         for (var i = 0; i < frames.Count; i++)
         {
             var module = InternalModule(frames[i]);
-            if (module != null && kept?.Contains(module) == true) module = null;
+            if (module != null && kept.Contains(module)) module = null;
             var j = i + 1;
             while (module != null && j < frames.Count && InternalModule(frames[j]) == module) j++;
             result.Add(frames[i]);
             if (module != null && j - i >= 3)
             {
-                result.Add($"… {j - i - 1} more frames inside {module}");
+                result.Add($"… {(cut && j == frames.Count ? "at least " : "")}{j - i - 1} more frames inside {module}");
                 i = j - 1;
             }
         }
@@ -491,9 +521,10 @@ internal static partial class InspectTools
     [return: MarshalAs(UnmanagedType.Bool)]
     private static unsafe partial bool Wow64GetThreadContext(nint thread, byte* context);
 
-    private static unsafe List<string>? WalkThread(nint process, int tid, List<(nint baseAddr, uint size, string path)> modules, int maxFrames, nint functionTable, nint moduleBase, ref bool hasPdb, HashSet<string>? managedModules = null, List<(ulong value, int frame)>? registers = null, HashSet<string>? ownModules = null, bool wow = false, HashSet<string>? windowsModules = null)
+    private static unsafe List<string>? WalkThread(nint process, int tid, List<(nint baseAddr, uint size, string path)> modules, Dictionary<string, string> labels, int maxFrames, nint functionTable, nint moduleBase, ref bool hasPdb, HashSet<string>? managedModules = null, List<(ulong value, int frame)>? registers = null, HashSet<string>? ownModules = null, bool wow = false, HashSet<string>? windowsModules = null)
     {
-        var thread = OpenThread(0x0002 | 0x0008 | 0x0040, 0, (uint)tid); // SUSPEND_RESUME | GET_CONTEXT | QUERY_INFORMATION
+        var thread = OpenThread(0x0002 | 0x0008 | 0x0040 | 0x0020, 0, (uint)tid); // SUSPEND_RESUME | GET_CONTEXT | QUERY_INFORMATION | SET_INFORMATION (see PauseThread)
+        if (thread == 0) thread = OpenThread(0x0002 | 0x0008 | 0x0040, 0, (uint)tid);
         if (thread == 0) return null;
         var context = (byte*)NativeMemory.AlignedAlloc(1232, 16);
         var frame = stackalloc byte[264];
@@ -552,7 +583,7 @@ internal static partial class InspectTools
                     jit = 0;
                 }
 
-                var name = Path.GetFileNameWithoutExtension(module.path);
+                var name = labels.GetValueOrDefault(module.path, Path.GetFileNameWithoutExtension(module.path));
                 var offset = pc - (ulong)module.baseAddr;
                 if (collecting && frames.Count > 0 && frames[^1].Contains("RtlEnterCriticalSection", StringComparison.Ordinal)) collecting = false;
                 if (ownModules != null && !module.path.StartsWith(WindowsFolder, StringComparison.OrdinalIgnoreCase))
@@ -638,14 +669,15 @@ internal static partial class InspectTools
     private static unsafe MemoryMap? Map(nint process)
     {
         var map = new MemoryMap();
-        var regions = new List<(long allocationBase, long size, uint state, uint protect, uint type)>();
+        var regions = new List<(long address, long allocationBase, long size, uint state, uint protect, uint type)>();
         var info = stackalloc byte[48];
+        var name = stackalloc char[1024];
         nuint address = 0;
         while (VirtualQueryEx(process, address, info, 48) == 48)
         {
             var size = *(long*)(info + 24);
             if (size <= 0) break;
-            regions.Add((*(long*)(info + 8), size, *(uint*)(info + 32), *(uint*)(info + 36), *(uint*)(info + 40)));
+            regions.Add((*(long*)info, *(long*)(info + 8), size, *(uint*)(info + 32), *(uint*)(info + 36), *(uint*)(info + 40)));
             address = (nuint)(*(long*)info + size);
             if (address >= 0x7FFFFFFF0000) break;
         }
@@ -669,7 +701,9 @@ internal static partial class InspectTools
                     map.Images += r.size;
                     break;
                 case 0x40000:
-                    map.Mapped += r.size;
+                    // Code that is mapped and comes from no file was generated: .NET 7 and later keep theirs that way.
+                    if ((r.protect & 0xF0) != 0 && ProcessDetails.GetMappedFileName(process, (nint)r.address, name, 1024) == 0) map.JitCode += r.size;
+                    else map.Mapped += r.size;
                     break;
                 default:
                     if (stackAllocations.Contains(r.allocationBase)) map.Stacks += r.size;
@@ -937,8 +971,8 @@ internal static partial class InspectTools
     // with Environment.Exit (the share window closed, `end`, an update). So whatever is paused here is written down
     // first, and ResumeAllPaused lets all of it go on.
     private static readonly object PausedGate = new();
-    private static readonly HashSet<nint> PausedProcesses = []; // handles with PROCESS_SUSPEND_RESUME
-    private static readonly HashSet<nint> PausedThreads = [];   // handles with THREAD_SUSPEND_RESUME
+    private static readonly Dictionary<nint, nint> PausedProcesses = []; // handles with PROCESS_SUSPEND_RESUME, and how each was paused (see StateChange)
+    private static readonly Dictionary<nint, nint> PausedThreads = [];   // the same for handles with THREAD_SUSPEND_RESUME
     private static Dictionary<int, uint>? _dumpBefore;          // a dump is being written: its threads' suspend counts before dbghelp stopped them
     private static int _dumpPid;
     private static bool _ending, _exitHooked;
@@ -954,8 +988,8 @@ internal static partial class InspectTools
         lock (PausedGate)
         {
             _ending |= ending;
-            foreach (var thread in PausedThreads) ResumeThread(thread);
-            foreach (var process in PausedProcesses) NtResumeProcess(process);
+            foreach (var (thread, change) in PausedThreads) LetThreadGo(thread, change);
+            foreach (var (process, change) in PausedProcesses) LetProcessGo(process, change);
             PausedThreads.Clear();
             PausedProcesses.Clear();
         }
@@ -979,31 +1013,76 @@ internal static partial class InspectTools
         }
     }
 
-    /// <summary>Pauses a whole process (a handle with PROCESS_SUSPEND_RESUME). False when Windows refused, or agentprobe is ending.</summary>
+    /// <summary>A handle for <see cref="PauseProcess"/>, or 0.</summary>
+    internal static nint OpenToPause(int pid)
+    {
+        var h = Win32.OpenProcess(PROCESS_SUSPEND_RESUME | 0x0200, false, pid); // and PROCESS_SET_INFORMATION, which the way of Windows 11 wants
+        return h != 0 ? h : Win32.OpenProcess(PROCESS_SUSPEND_RESUME, false, pid);
+    }
+
+    /// <summary>Pauses a whole process (a handle of <see cref="OpenToPause"/>). False when Windows refused, or agentprobe is ending.</summary>
     internal static bool PauseProcess(nint process)
     {
         lock (PausedGate)
         {
-            if (_ending || NtSuspendProcess(process) < 0) return false;
-            PausedProcesses.Add(process);
+            if (_ending) return false;
+            var change = StateChange(thread: false, process);
+            if (change == 0 && NtSuspendProcess(process) < 0) return false;
+            PausedProcesses[process] = change;
             HookExit();
             return true;
         }
+    }
+
+    /// <summary>
+    /// Stops a process or a thread in the way Windows 11 has for it: what was stopped goes on by itself when the handle
+    /// returned here is closed, and Windows closes it also when agentprobe is killed in the middle. 0 on an older
+    /// Windows, or when it is refused: then the old way is left, where a program stays stopped if that happens.
+    /// </summary>
+    private static nint StateChange(bool thread, nint target)
+    {
+        nint change = 0;
+        try
+        {
+            if ((thread ? NtCreateThreadStateChange(out change, 1, 0, target, 0) : NtCreateProcessStateChange(out change, 1, 0, target, 0)) < 0) return 0;
+            if ((thread ? NtChangeThreadState(change, target, 0, 0, 0, 0) : NtChangeProcessState(change, target, 0, 0, 0, 0)) >= 0) return change; // 0: suspend
+        }
+        catch (EntryPointNotFoundException)
+        {
+            return 0; // before Windows 11
+        }
+
+        Win32.CloseHandle(change);
+        return 0;
+    }
+
+    private static void LetThreadGo(nint thread, nint change)
+    {
+        if (change == 0) ResumeThread(thread);
+        else Win32.CloseHandle(change);
+    }
+
+    private static void LetProcessGo(nint process, nint change)
+    {
+        if (change == 0) NtResumeProcess(process);
+        else Win32.CloseHandle(change);
     }
 
     /// <summary>Lets a process that <see cref="PauseProcess"/> paused go on, unless <see cref="ResumeAllPaused"/> already has.</summary>
     internal static void ResumeProcess(nint process)
     {
         lock (PausedGate)
-            if (PausedProcesses.Remove(process)) NtResumeProcess(process);
+            if (PausedProcesses.Remove(process, out var change)) LetProcessGo(process, change);
     }
 
     private static bool PauseThread(nint thread, bool wow)
     {
         lock (PausedGate)
         {
-            if (_ending || (wow ? Wow64SuspendThread(thread) : SuspendThread(thread)) == uint.MaxValue) return false;
-            PausedThreads.Add(thread);
+            if (_ending) return false;
+            var change = StateChange(thread: true, thread);
+            if (change == 0 && (wow ? Wow64SuspendThread(thread) : SuspendThread(thread)) == uint.MaxValue) return false;
+            PausedThreads[thread] = change;
             HookExit();
             return true;
         }
@@ -1012,7 +1091,7 @@ internal static partial class InspectTools
     private static void ResumePausedThread(nint thread)
     {
         lock (PausedGate)
-            if (PausedThreads.Remove(thread)) ResumeThread(thread);
+            if (PausedThreads.Remove(thread, out var change)) LetThreadGo(thread, change);
     }
 
     /// <summary>
@@ -1080,6 +1159,18 @@ internal static partial class InspectTools
     private static unsafe partial int NtQueryInformationThread(nint thread, int infoClass, void* buffer, uint length, out uint returnLength);
 
     private const uint PROCESS_SUSPEND_RESUME = 0x0800;
+
+    [LibraryImport("ntdll.dll")]
+    private static partial int NtCreateProcessStateChange(out nint change, uint access, nint attributes, nint process, ulong reserved);
+
+    [LibraryImport("ntdll.dll")]
+    private static partial int NtChangeProcessState(nint change, nint process, int action, nint information, nuint length, ulong reserved);
+
+    [LibraryImport("ntdll.dll")]
+    private static partial int NtCreateThreadStateChange(out nint change, uint access, nint attributes, nint thread, ulong reserved);
+
+    [LibraryImport("ntdll.dll")]
+    private static partial int NtChangeThreadState(nint change, nint thread, int action, nint information, nuint length, ulong reserved);
 
     [LibraryImport("ntdll.dll")]
     private static partial int NtSuspendProcess(nint process);
