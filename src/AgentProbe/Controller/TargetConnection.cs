@@ -60,6 +60,9 @@ internal sealed class TargetConnection(SecureChannel channel, IPAddress address,
     /// <summary><see cref="KeyNote"/> has been added to an answer.</summary>
     public bool KeyNoteSaid { get; set; }
 
+    /// <summary>It was looked whether that PC runs another version, and if so, said.</summary>
+    public bool VersionNoteSaid { get; set; }
+
     /// <summary>Label set on the developer PC (wins) or given on the target with --name.</summary>
     public string? Label { get; set; }
 

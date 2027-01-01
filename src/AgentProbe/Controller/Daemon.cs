@@ -130,6 +130,7 @@ internal sealed partial class Daemon
         ReadState(patient: true);
         Updater.CleanupOld();
         TakeOverFromUpdate();
+        _ = Task.Run(Target.WorkFolders.RemoveOldTransfers);
 
         var listener = new TcpListener(IPAddress.Any, AppInfo.Port);
         listener.Start();
@@ -236,6 +237,8 @@ internal sealed partial class Daemon
                 var isLocal = channel.PeerPublicKey.AsSpan().SequenceEqual(_identity.PublicKey);
                 if (isLocal && !IPAddress.IsLoopback(remote)) throw new AuthenticationFailedException("this PC's own key, from another address");
                 if (!isLocal && hello.GetValueOrDefault("machine") == Target.LocalSession.Name) throw new InvalidDataException("a PC that calls itself the session on this PC");
+                // How this PC calls itself, before anything else and only now that both keys are proved: the banner there shows it.
+                await channel.SendAsync(new Msg { Type = "hello", Info = new() { ["name"] = Environment.MachineName, ["user"] = Environment.UserName, ["ver"] = AppInfo.Version } });
                 var conn = new TargetConnection(channel, remote, hello) { IsLocal = isLocal };
                 var record = Register(conn);
                 Log($"target connected: {record.Name} ({conn.Machine}, {remote}) key {conn.Fingerprint}");
@@ -319,12 +322,16 @@ internal sealed partial class Daemon
             // nor the commands meant for the first one go to it unseen.
             var key = machineId;
             var own = machineId + ":" + conn.Fingerprint;
-            if (_targets.Values.FirstOrDefault(r => r.MachineId == machineId && r.Connection?.Fingerprint == conn.Fingerprint) is { } mine)
+            var sameKey = _targets.Values.Where(r => r.MachineId == machineId && r.Connection?.Fingerprint == conn.Fingerprint).ToList();
+            bool SameStart(TargetRecord r) => r.Connection!.Info.GetValueOrDefault("started") == conn.Info.GetValueOrDefault("started");
+            static bool Live(TargetRecord r) => r.Connection is { Alive: true } c && DateTime.UtcNow - c.LastFrameUtc < TimeSpan.FromSeconds(15);
+            if (sameKey.Count > 0)
             {
+                // Its own record: that of this very process, else of one that is away (with clones, the one from the same address).
+                var mine = sameKey.FirstOrDefault(SameStart) ?? sameKey.Where(r => !Live(r)).OrderByDescending(r => r.Address == conn.Address.ToString()).ThenByDescending(r => r.LastSeenUtc).FirstOrDefault();
+
                 // The same key twice at the same time, from two sessions: a clone that took the key along.
-                key = mine.Connection is { Alive: true } twin && DateTime.UtcNow - twin.LastFrameUtc < TimeSpan.FromSeconds(15)
-                      && twin.Info.GetValueOrDefault("started") != conn.Info.GetValueOrDefault("started")
-                    ? own + ":" + conn.Info.GetValueOrDefault("started") : mine.Key;
+                key = mine?.Key ?? own + ":" + conn.Info.GetValueOrDefault("started");
             }
             else if (_knownKeys.TryGetValue(machineId, out var known) && known != conn.Fingerprint)
             {
@@ -1225,6 +1232,15 @@ internal sealed partial class Daemon
                     await Err(L(t.KeyNote!.Value.en, t.KeyNote.Value.ko));
                 }
 
+                foreach (var t in targets.Where(t => !t.VersionNoteSaid))
+                {
+                    t.VersionNoteSaid = true;
+                    var theirs = t.Info.GetValueOrDefault("ver", "?");
+                    if (theirs == AppInfo.Version) continue;
+                    await Err(L($"[{t.DisplayName} runs agentprobe {theirs}, this PC {AppInfo.Version}: its commands work as in that version, and what this PC's help says may not be there. Same version: agentprobe -t {t.DisplayName} update]",
+                        $"[{t.DisplayName}의 agentprobe는 {theirs}, 이 PC는 {AppInfo.Version} 버전입니다. 명령은 그쪽 버전대로 동작하며, 이 PC의 도움말에 있는 것이 거기에는 없을 수 있습니다. 버전 맞추기: agentprobe -t {t.DisplayName} update]"));
+                }
+
                 if (targets.Count == 1)
                 {
                     var sink = new RunSink(Out, Err, no => emit(new PipeMsg { Ev = "started", Code = no }), path => emit(new PipeMsg { Ev = "saved", Text = path }));
@@ -1930,17 +1946,18 @@ internal sealed partial class Daemon
             }
         }));
 
-        var worst = 0;
         foreach (var g in results.GroupBy(r => (r.code, r.text)).OrderByDescending(g => g.Count()))
         {
             var names = g.Select(r => r.DisplayName).OrderBy(n => n, StringComparer.OrdinalIgnoreCase).ToList();
             var shown = string.Join(", ", names.Take(12)) + (names.Count > 12 ? $", +{names.Count - 12} more" : "");
             await output($"== {names.Count} target{(names.Count == 1 ? "" : "s")} (exit {g.Key.code}): {shown}\n{g.Key.text}");
-            if (g.Key.code != 0) worst = g.Key.code;
         }
 
-        return worst;
+        return Worst(results.Select(r => r.code));
     }
+
+    /// <summary>One exit code for several PCs, whatever their order: 0 when all of them are 0, else the highest (a crash code, which is negative, is higher than any other).</summary>
+    private static int Worst(IEnumerable<int> codes) => codes.OrderByDescending(c => unchecked((uint)c)).FirstOrDefault();
 
     private async Task<int> WaitForRebootAsync(TargetConnection before, int timeoutSec, int delaySec, Func<string, Task> output, Func<string, Task> err, CancellationToken ct)
     {

@@ -1,0 +1,29 @@
+# dashboard.ps1 runs a copy of this, with {DIR} and {EXE} filled in, in a console without a window. It starts
+# the start screen there, types what comes in keys.txt (<esc> is that key) and keeps what the console shows in screen.txt.
+Add-Type -Namespace Ap -Name Con -MemberDefinition @'
+[DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern IntPtr CreateFileW(string n, uint a, uint s, IntPtr p, uint d, uint f, IntPtr t);
+[DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+[DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern bool ReadConsoleOutputCharacterW(IntPtr h, System.Text.StringBuilder b, uint n, uint at, out uint read);
+[DllImport("kernel32.dll")] static extern bool WriteConsoleInputW(IntPtr h, byte[] r, uint n, out uint w);
+[DllImport("kernel32.dll")] static extern bool GetConsoleScreenBufferInfo(IntPtr h, short[] info);
+static IntPtr Open(string n) { return CreateFileW(n, 0xC0000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero); }
+public static string Read() {
+  var h = Open("CONOUT$"); var i = new short[11]; GetConsoleScreenBufferInfo(h, i); var o = new System.Text.StringBuilder();
+  for (int y = i[6]; y <= i[8]; y++) { var b = new System.Text.StringBuilder(i[0] + 1); uint n; ReadConsoleOutputCharacterW(h, b, (uint)i[0], (uint)y << 16, out n); var s = b.ToString(); o.Append(s.Length > i[0] ? s.Substring(0, i[0]) : s); }
+  CloseHandle(h); return o.ToString();
+}
+public static void Key(ushort vk, char ch) {
+  var h = Open("CONIN$"); foreach (var down in new[] { 1, 0 }) { var r = new byte[20]; r[0] = 1; r[4] = (byte)down; r[8] = 1; r[10] = (byte)vk; r[14] = (byte)ch; r[15] = (byte)(ch >> 8); uint n; WriteConsoleInputW(h, r, 1, out n); } CloseHandle(h);
+}
+'@
+Set-Location '{DIR}'
+$psi = New-Object Diagnostics.ProcessStartInfo '{EXE}', 'home'; $psi.UseShellExecute = $false
+$p = [Diagnostics.Process]::Start($psi)
+do {
+    $over = $p.WaitForExit(150)
+    if (Test-Path keys.txt) {
+        $typed = "$(Get-Content keys.txt)"; Remove-Item keys.txt
+        if ($typed -eq '<esc>') { [Ap.Con]::Key(27, [char]27) } else { foreach ($c in $typed.ToCharArray()) { [Ap.Con]::Key(0, $c) }; [Ap.Con]::Key(13, [char]13) }
+    }
+    [IO.File]::WriteAllText('{DIR}\screen.new', [Ap.Con]::Read()); Move-Item screen.new screen.txt -Force
+} until ($over)

@@ -29,6 +29,22 @@ internal static class ClientSide
         return null;
     }
 
+    /// <summary>
+    /// Is part of this command done by the command line on this PC? The dashboard's console hands commands on as they
+    /// are: it refuses these, whose answer would be half of one.
+    /// </summary>
+    public static bool NeedsTerminal(Tool tool, string[] args)
+    {
+        bool Has(params string[] options) => args.TakeWhile(x => x != "--script").Any(x => options.Contains(x.Split('=', 2)[0]));
+        return tool.Name switch
+        {
+            "report" => true,
+            "expect" => Has("--looks-like"),
+            "stacks" => Has("--symbols", "--ms-symbols"),
+            _ => false,
+        };
+    }
+
     /// <summary>Runs a tool on the target and returns what it wrote; files it sends land at <paramref name="localPath"/>.</summary>
     internal static async Task<(int code, string text)> RemoteAsync(string? target, string tool, string[] args, string localPath)
     {
@@ -87,7 +103,7 @@ internal static class ClientSide
             var ended = r[3].Length > 0;
             var took = ended ? Format.Duration(Local(r[3]) - Local(r[2])) : "";
             string state, css;
-            if (r[5].StartsWith("before-", StringComparison.Ordinal)) (state, css) = (Lang.T(r[5] == "before-update" ? "before the update" : "before the reboot", r[5] == "before-update" ? "업데이트 전" : "재부팅 전") + (exit.Length > 0 ? $", exit {exit}" : ""), "old");
+            if (r[5].StartsWith("before-", StringComparison.Ordinal)) (state, css) = ((r[5] switch { "before-update" => Lang.T("before the update", "업데이트 전"), "before-elevate" => Lang.T("before it went on with administrator rights", "관리자 권한으로 바꾸기 전"), _ => Lang.T("before the reboot", "재부팅 전") }) + (exit.Length > 0 ? $", exit {exit}" : ""), "old");
             else if (!ended) (state, css) = (Lang.T("still running", "실행 중"), "run");
             else if (exit == "0") (state, css) = (isCheck ? Lang.T("passed", "통과") : "exit 0", isCheck ? "pass" : "ok");
             else if (tool is "exec" or "start") (state, css) = ($"exit {exit}", "warn"); // the program's own exit code, not agentprobe's verdict

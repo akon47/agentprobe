@@ -44,6 +44,9 @@ internal static partial class Cli
     /// </summary>
     private static readonly Dictionary<string, string[]> UnlistedOptions = new(StringComparer.OrdinalIgnoreCase)
     {
+        // Also what agentprobe sends by itself: the target refuses what is neither here nor in the usage (UnknownToTarget).
+        // A later version must not send a new one to an older target.
+        ["envsnap"] = ["tabs", "allow-missing"], // sent by `compare`
         ["screenshot"] = ["thumb"],      // the dashboard's preview
         ["trace"] = ["debug"],           // trace's own counters
         ["stacks"] = ["rva", "pdbs"],    // sent with --symbols and --ms-symbols
@@ -114,6 +117,21 @@ internal static partial class Cli
             var isOption = Util.ArgParser.IsOption(a) && (!afterOption || char.IsAsciiLetter(a.TrimStart('-').FirstOrDefault()));
             if (isOption && !known.Contains(name)) return a;
             afterOption = isOption && !a.Contains('=') && !TakesNoValue(tool, name);
+        }
+
+        return null;
+    }
+
+    /// <summary>The same as it is checked on the target, for a command that comes from a developer PC of another version. Of exec and start: the options that come before the command or the program.</summary>
+    internal static string? UnknownToTarget(Tool tool, IReadOnlyList<string> args)
+    {
+        if (!ExecLikeTools.Contains(tool.Name)) return UnknownOption(tool, args);
+        var known = OptionsOf(tool);
+        for (var i = 0; i < args.Count && args[i] is not ("--script" or "--as-file" or "--exe" or "--lnk" or "--"); i++)
+        {
+            if (!args[i].StartsWith("--", StringComparison.Ordinal)) return null; // the command itself
+            if (!known.Contains(args[i].Split('=', 2)[0])) return args[i];
+            if (args[i] is "--shell" or "--cwd" or "--timeout" or "--name" or "--env" or "--replace" or "--replace-wait") i++; // its value, which may begin with a dash
         }
 
         return null;
@@ -495,6 +513,7 @@ internal static partial class Cli
                     "stop" => ($"it ends agentprobe's background process on THIS PC, with every connection. To end the session with that PC: agentprobe -t {target} end.", $"이 PC의 agentprobe 백그라운드 프로세스와 모든 연결을 끝내는 명령입니다. 그 PC의 세션만 끝내려면: agentprobe -t {target} end"),
                     "compare" => ("name both PCs after it: agentprobe compare <target-a> <target-b>.", "두 PC의 이름을 뒤에 적습니다: agentprobe compare <대상-a> <대상-b>"),
                     "run" => ("--on names the PCs.", "PC는 --on으로 지정합니다."),
+                    "mcp" => ("it has to be the first word: agentprobe mcp. Each command it is given there names its PC.", "agentprobe 바로 다음에 써야 합니다: agentprobe mcp. PC는 거기서 받는 명령마다 지정합니다."),
                     _ => ("it is about this PC, or about all of them.", "이 PC나 연결된 모든 PC에 관한 명령입니다."),
                 };
                 return Fail(Util.Lang.P($"{command}: -t does not go with it: {en} Nothing was done.", $"{command}: -t와 함께 쓰지 않습니다. {ko} 아무것도 하지 않았습니다."));
@@ -1342,9 +1361,11 @@ internal static partial class Cli
     /// <exception cref="OperationCanceledException"><see cref="CallCancelled"/>: the connection is closed, which makes the background process cancel the command on the target.</exception>
     /// <param name="captureErrors">Where errors and warnings go when the output is captured (default: to <paramref name="capture"/>, mixed with it).</param>
     /// <param name="onSaved">Called for each file that came back and was saved.</param>
-    public static async Task<int> DaemonAsync(PipeMsg req, string tool, bool full, TextWriter? capture = null, bool quietOk = false, TextWriter? captureErrors = null, Action? onSaved = null)
+    /// <param name="start">Start the background process when there is none; otherwise 75 is returned then, without a word.</param>
+    public static async Task<int> DaemonAsync(PipeMsg req, string tool, bool full, TextWriter? capture = null, bool quietOk = false, bool start = true, TextWriter? captureErrors = null, Action? onSaved = null)
     {
-        var pipe = await ConnectOrStartAsync();
+        var pipe = start ? await ConnectOrStartAsync() : await TryConnectAsync();
+        if (pipe == null && !start) return 75;
         if (pipe == null)
         {
             return Fail(_otherRights

@@ -32,8 +32,7 @@ internal static class Resume
         var elevated = Environment.IsPrivilegedProcess;
         state.ScheduledTask = elevated && autostart;
         Directory.CreateDirectory(AppInfo.StateDir);
-        var json = JsonSerializer.SerializeToUtf8Bytes(state, JsonCtx.Default.ResumeState);
-        File.WriteAllBytes(StatePath, Dpapi.Protect(json));
+        Save(state);
         if (!autostart) return "state file only";
 
         var command = $"\"{AppInfo.ExePath}\" share --resume";
@@ -45,39 +44,119 @@ internal static class Resume
         return "one-shot RunOnce entry (runs when this user logs on)";
     }
 
-    /// <summary>Loads and consumes the resume state. Returns null when there is none or it has expired.</summary>
-    public static ResumeState? Take()
+    /// <summary>What was registered, as things are now: what came after that (a pause, more commands) goes along. Whether it could be written.</summary>
+    public static bool Update(ResumeState state)
     {
-        ResumeState? state = null;
         try
         {
-            if (File.Exists(StatePath))
-                state = JsonSerializer.Deserialize(Dpapi.Unprotect(File.ReadAllBytes(StatePath)), JsonCtx.Default.ResumeState);
+            state.ScheduledTask = Environment.IsPrivilegedProcess && state.Reason.Length == 0;
+            Save(state);
+            return true;
         }
-        catch (Exception ex) when (ex is IOException or JsonException or System.ComponentModel.Win32Exception)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
         {
-            state = null;
+            return false;
+        }
+    }
+
+    /// <summary>Written beside it and moved over it: one that fails halfway leaves the state there was.</summary>
+    private static void Save(ResumeState state)
+    {
+        var bytes = Dpapi.Protect(JsonSerializer.SerializeToUtf8Bytes(state, JsonCtx.Default.ResumeState));
+        var fresh = StatePath + ".new";
+        File.WriteAllBytes(fresh, bytes);
+        for (var attempt = 0; ; attempt++)
+        {
+            try
+            {
+                File.Move(fresh, StatePath, overwrite: true);
+                return;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException && attempt < 10)
+            {
+                Thread.Sleep(100); // another program has it open for a moment
+            }
+            catch
+            {
+                File.Delete(fresh);
+                throw;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Loads and consumes the resume state. Returns null when there is none or it has expired, and when it is there
+    /// but cannot be read: <paramref name="unreadable"/> then says why, and it is left as it is.
+    /// </summary>
+    public static ResumeState? Take(out string? unreadable)
+    {
+        unreadable = null;
+        ResumeState? state = null;
+        for (var attempt = 0; ; attempt++)
+        {
+            try
+            {
+                if (File.Exists(StatePath)) state = JsonSerializer.Deserialize(Dpapi.Unprotect(File.ReadAllBytes(StatePath)), JsonCtx.Default.ResumeState);
+                break;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                if (!File.Exists(StatePath)) break;
+                if (attempt == 50)
+                {
+                    unreadable = ex.Message.TrimEnd('.');
+                    return null;
+                }
+
+                Thread.Sleep(100); // another program (a virus scanner, a backup) has it open: nobody else brings this session back
+            }
+            catch (Exception ex) when (ex is JsonException or System.ComponentModel.Win32Exception)
+            {
+                break; // not one that this account wrote
+            }
         }
 
         Unregister();
         return state != null && state.ExpiresUtc > DateTime.UtcNow ? state : null;
     }
 
-    /// <summary>Removes the state file and any autostart entry. Safe to call when nothing is registered.</summary>
-    public static void Unregister()
+    /// <summary>Removes the state file and any autostart entry. Safe to call when nothing is registered. Returns what could not be removed, or null.</summary>
+    public static string? Unregister()
     {
+        var left = new List<string>();
+
+        // The entry first, and each on its own: without it nothing starts at the next logon, whatever becomes of the file.
         try
         {
-            if (File.Exists(StatePath)) File.Delete(StatePath);
             using var key = Registry.CurrentUser.OpenSubKey(RunOnceKey, writable: true);
             if (key?.GetValue(ValueName) != null) key.DeleteValue(ValueName, false);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or SecurityException)
         {
-            // best effort
+            left.Add($"the RunOnce entry {ValueName} ({ex.Message.TrimEnd('.')})");
+        }
+
+        for (var attempt = 0; ; attempt++)
+        {
+            try
+            {
+                if (File.Exists(StatePath)) File.Delete(StatePath);
+                break;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                if (attempt == 10)
+                {
+                    left.Add($"{StatePath} ({ex.Message.TrimEnd('.')})");
+                    break;
+                }
+
+                Thread.Sleep(100);
+            }
         }
 
         if (Environment.IsPrivilegedProcess) RunSchtasks($"/Delete /TN \"{TaskName}\" /F");
+        return left.Count > 0 ? string.Join(", ", left) : null;
     }
 
     private static bool RegisterTask()

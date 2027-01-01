@@ -196,7 +196,7 @@ namespace ApVerify
     /// <summary>A shared PC. What it does with a command is in <see cref="Does"/>, by the command's name.</summary>
     public sealed class SharedPc
     {
-        readonly int _port; readonly WireKey _key = new WireKey(true); readonly object _gate = new object();
+        readonly int _port; WireKey _key = new WireKey(true); readonly object _gate = new object();
         readonly List<string> _got = new List<string>(); Wire _wire; int _runs;
         public readonly Dictionary<string, string> Info = new Dictionary<string, string>();
 
@@ -215,6 +215,9 @@ namespace ApVerify
             Info["name"] = name; Info["machine"] = machine; Info["user"] = "tester"; Info["admin"] = "0"; Info["os"] = "Windows"; Info["kept"] = "1"; Info["resumed"] = "0";
             Restart();
         }
+
+        /// <summary>Another PC, made from a copy of this one's disk: it took the key and the machine id along.</summary>
+        public SharedPc Clone() { Thread.Sleep(20); return new SharedPc(_port, Info["name"], Info["machine"]) { _key = _key }; }
 
         /// <summary>agentprobe is started again there: another session, which counts its runs from 1.</summary>
         public void Restart() { Drop(); Info["started"] = DateTime.UtcNow.Ticks.ToString(); _runs = 0; }
@@ -252,6 +255,7 @@ namespace ApVerify
                         new Thread(() => { try { Run(w, id, (string)m["tool"]); } catch (Exception) { } }) { IsBackground = true }.Start();
                     }
                     else if (type == "stored") { Note("stored " + (m.ContainsKey("code") ? m["code"] : 0)); lock (_stored) if (_stored.ContainsKey(id)) _stored[id].Set(); }
+                    else if (type == "hello") { } // how the developer PC calls itself: no command
                     else if (type != "data") Note(type);
                     else if ((bool)m["eof"]) { Note("file arrived"); Say(w, id, "out", "stored it\n", 0); Say(w, id, "exit", null, 0); }
                 }

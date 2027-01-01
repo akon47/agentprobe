@@ -128,7 +128,7 @@ agentprobe kill app            # by force
   (`agentprobe.exe : ...`, `NativeCommandError`): the text after `agentprobe.exe :` is the message.
 - Start a GUI app with `start --exe`, not as a command. stdin is closed: pass `-Force`/`-Confirm:$false`/`/quiet`.
 - The default folder is the session workspace: `agentprobe push .\bin\Release build` puts a folder there. It is
-  deleted at `end`. One file pushed to a name without an extension goes into a folder of that name
+  deleted at `end`. A new file has the permissions of the folder it is pushed into, a replaced one keeps its own. One file pushed to a name without an extension goes into a folder of that name
   (`push .\pub\Probe.exe probe` gives `probe\Probe.exe`); the answer says where it went. A pushed `.ps1` that is
   UTF-8 with non-ASCII text and no byte-order mark gets one (Windows PowerShell 5.1 reads it wrongly without), and
   the answer says so. Rights are those of whoever started agentprobe on the target; only the person there can raise them (`elevate` asks).
@@ -165,7 +165,7 @@ none named; `4` held back because something is running, or `update` would put an
 refused, by the person at the target (ask the user); `6` refused: the PC is shared read-only; `7` `http` got no answer; `75` connection
 lost (the command may still be running: see `history`; `exec --reattach 5m` waits for it instead); `124` timeout; `130` cancelled. Crash codes are decoded,
 e.g. `0xC0000005 access violation`, `0xC0000135 DLL not found`, `0xE0434352 .NET exception`; `0x80008081` to
-`0x800080A7` come from the .NET host (`deps <exe>` says why).
+`0x800080A7` come from the .NET host (`deps <exe>` says why). Several PCs (`-t a,b`): the highest of their codes, so `0` means all of them.
 
 Full option lists: `agentprobe help <command>`.
 
@@ -345,7 +345,7 @@ agentprobe wait --idle MyApp --below 25                              # "finished
 - A command that takes minutes can outlive the connection (a VPN that changes the address, a network blip): it goes
   on there, and `exec` ends with exit 75. `exec --reattach 5m` waits that long for the target to connect again and
   for the command to end, and then answers with the rest of its output and its exit code: no `list`, `history` and
-  `result` afterwards. If agentprobe was started anew there, the output is lost with the old session and that is said. `result <#> --wait 5m` does the same for a run that is already cut off.
+  `result` afterwards. If agentprobe was started anew there, the output is lost with the old session and that is said. `result <#> --wait 5m` does the same for a run that is already cut off (exit 124: it still runs).
 - `close <app>` ends an app as its X button does, so it can save its settings, and waits for it: the answer gives
   its exit code, or what keeps it from ending (the question it asks, with its text and buttons; a window it hid
   while it runs on). An app whose window is disabled under a dialog is not asked at all: answer the dialog first.
@@ -547,7 +547,8 @@ agentprobe history                        # confirm where you were
 ```
 Unattended targets need Windows auto-logon; background jobs do not survive a reboot, the workspace does.
 Settings this session changed (`crashdumps on`, `keep`, a firewall rule) are put back before the reboot, and the
-answer names them: turn them on again afterwards if you still need them.
+answer names them: turn them on again afterwards if you still need them. With `keep` in use, commands and jobs that
+still run are ended first: they could write those settings again.
 History also survives a reboot of the target and an update of agentprobe there (those entries have no output any
 more). `orphaned` runs finished after the connection dropped; `agentprobe result <#>` returns their output.
 `history` keeps the last 300 commands (60 of them across a reboot or an update), and `result` the end of each one's
@@ -717,7 +718,8 @@ version than this PC (`agentprobe -t <name> update`: sends this PC's exe; the ta
 session, approval and workspace carry over; settings this session changed are put back and captures stop, as with
 `elevate`). When the target has the newer version, or is shared read-only, the line says what to do instead. Tell the user instead of updating on your own: an update restarts
 agentprobe's background process, and a command you are waiting for ends with exit 75 (fetch it with `result <#>`).
-Both commands hold back with exit 4 and an explanation while commands are running; `--force` is the user's call.
+Both commands hold back with exit 4 and an explanation while commands are running, also for one that was started during the
+download; `--force` is the user's call. With several PCs a failed update counts before one that was held back.
 `update --check` (with or without `-t`) only reports. If your shell is a pseudo-terminal on a Korean Windows and
 agentprobe's own messages come out in Korean, set `AGENTPROBE_LANG=en`.
 

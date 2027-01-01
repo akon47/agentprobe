@@ -102,19 +102,27 @@ internal static partial class PathLook
     }
 
     /// <summary>What tells a folder or file from another one that has its name now; null when it is not there or Windows does not say.</summary>
-    public static unsafe (uint volume, ulong index)? Id(string path)
+    public static (uint volume, ulong index)? Id(string path)
     {
         var handle = Open(path);
         if (handle == -1) return null;
         try
         {
-            var info = stackalloc uint[13]; // BY_HANDLE_FILE_INFORMATION
-            return GetFileInformationByHandle(handle, info) == 0 ? null : (info[7], ((ulong)info[11] << 32) | info[12]);
+            return Id(handle);
         }
         finally
         {
             CloseHandle(handle);
         }
+    }
+
+    /// <summary>The same of a file that is open.</summary>
+    public static (uint volume, ulong index)? Id(Microsoft.Win32.SafeHandles.SafeFileHandle handle) => Id(handle.DangerousGetHandle());
+
+    private static unsafe (uint volume, ulong index)? Id(nint handle)
+    {
+        var info = stackalloc uint[13]; // BY_HANDLE_FILE_INFORMATION
+        return GetFileInformationByHandle(handle, info) == 0 ? null : (info[7], ((ulong)info[11] << 32) | info[12]);
     }
 
     // No access is asked for, so a file that a program has open alone can be asked about too.
