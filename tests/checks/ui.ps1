@@ -47,6 +47,9 @@ if ($kind -eq 'main') {
     $many.FindName('edit').Add_Click({ $lines[13] = 'line 14 edited' })
 
     $paint = Show 'Paint' "<Grid Background='White'><TextBlock x:Name='paper' Width='500' Height='300' Background='White' Foreground='Black' FontSize='40' Text='.'/></Grid>" 700 500
+    $paper = $paint.FindName('paper'); $script:dot = 0   # drawn anew all the time: a first frame can lack the text
+    $d = New-Object Windows.Threading.DispatcherTimer; $d.Interval = [TimeSpan]::FromMilliseconds(400)
+    $d.Add_Tick({ $script:dot++; $paper.Text = '.,'[$script:dot % 2].ToString() }); $d.Start()
     $busy = Show 'Busy' "<Canvas Background='White'><Rectangle x:Name='box' Fill='Red' Width='60' Height='60'/></Canvas>" 300 200
     $box = $busy.FindName('box'); $script:n = 0
     $b = New-Object Windows.Threading.DispatcherTimer; $b.Interval = [TimeSpan]::FromMilliseconds(60)
@@ -100,7 +103,8 @@ try {
     Check 'ui: an action that has not come back in one program does not keep another one from being compared' ($r2.Out -match 'copy of xyz') "$($r.Out)`n$($r2.Out)"
 
     # ------------------------------------------------------------------ pictures, each of one window that draws itself
-    $r = AP -t local screenshot --window "Paint $uiTag" --control '#paper' --stats
+    # (looked at again when the window had not drawn its text yet)
+    for ($i = 0; $i -lt 8; $i++) { $r = AP -t local screenshot --window "Paint $uiTag" --control '#paper' --stats; if ($r.Out -match 'under 0\.1') { break }; Start-Sleep -Milliseconds 500 }
     Check 'screenshot --stats: a few dark pixels are not 0%' ($r.Code -eq 0 -and $r.Out -match 'under 0\.1' -and $r.Out -notmatch '(?<![\d.])0% ') $r.Out
     # By handle. Never an empty name, which would be the window in front.
     function Handle-Of([string]$title) { $m = [regex]::Match((AP -t local windows --hwnd $title).Out, '0x[0-9A-Fa-f]+'); if ($m.Success) { $m.Value } else { "NoSuchWindow$uiTag" } }
@@ -118,10 +122,10 @@ try {
     Check 'screenshot --diff: compares with the picture the same agent took before, not with one of another agent' ($o -match 'differ from the screenshot taken|exactly as in the screenshot taken') $o
 
     $r = AP -t local record start --window "Busy $uiTag" --interval 100ms --for 20s; $r2 = AP -t local record start --window "Busy $uiTag" --interval 100ms --for 20s
-    Start-Sleep -Milliseconds 1500; $r3 = AP -t local record; [void](AP -t local record stop)
+    Start-Sleep -Milliseconds 1500; $r3 = AP -t local record; [void](AP -t local record stop -o (Join-Path $u 'rec'))
     Check 'record: a change that has not ended yet is in the timeline' ($r3.Out -match 'still going on') "$($r.Out)`n$($r3.Out)"
     Check 'record start: says that it ended a recording that was running' ($r2.Code -eq 0 -and $r2.Out -match 'it was ended') $r2.Out
-    $r = AP -t local record start --region '-90000,-90000,200,100'; $r2 = AP -t local record start --window "Busy $uiTag" --interval '25d'; [void](AP -t local record stop)
+    $r = AP -t local record start --region '-90000,-90000,200,100'; $r2 = AP -t local record start --window "Busy $uiTag" --interval '25d'; [void](AP -t local record stop -o (Join-Path $u 'rec'))
     Check 'record start: a region outside the screen and an interval that leaves one look are refused' ($r.Code -eq 2 -and $r.Out -match 'outside the screen' -and $r2.Code -eq 2) "$($r.Out)`n$($r2.Out)"
 
     # A PNG whose header says 8 bytes instead of 13.
