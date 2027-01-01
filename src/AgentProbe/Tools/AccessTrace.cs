@@ -779,7 +779,7 @@ internal sealed unsafe partial class AccessTracer : IDisposable
         if (lost.Count > 0) why.Add($"{string.Join(" and ", lost)} were dropped under load");
         long dropped;
         lock (_portGate) dropped = _sessions.Sum(s => s.Lost);
-        if (dropped > 0) why.Add($"{dropped} exceptions were dropped by the .NET runtime that threw them, which was faster than they could be read");
+        if (dropped > 0) why.Add($"at least {dropped} exceptions were dropped by the .NET runtime that threw them, which was faster than they could be read");
         if (_unnamed > 0) why.Add($"the path of {_unnamed} failed file opens could not be read");
         if (Full) why.Add($"counting stopped at {_failures.Count} distinct places or messages");
         return why.Count > 0 ? $"; ! INCOMPLETE: {string.Join(", and ", why)}, so failures may be missing below (trace one process, or fewer kinds)" : "";

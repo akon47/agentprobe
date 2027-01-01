@@ -3722,7 +3722,7 @@ $f.Controls.AddRange(@($t, $p, $b, $l, $s)); [void]$f.ShowDialog()
                         Set-Content "$work\throw-go.txt" 1
                         Wait-Until { (AP -t verify trace).Out -match 'EXCEPTION THROWN x[7-9]' } 30
                         $r = AP -t verify trace stop
-                        Check 'trace --exceptions --ports: every throw is counted, with its message and the method that threw' ($r.Out -match '(?m)^EXCEPTION THROWN\s+7\s+(7\s+)?ApThrower\.exe\s.*System\.InvalidOperationException: the order A-17 has no customer' -and $r.Out -notmatch 'no exceptions can be seen' -and $r.Out -match '(?m)^\s+at Shop\.Place\(System\.String\)') $r.Out
+                        Check 'trace --exceptions --ports: every throw is counted, with its message and the method that threw' ($r.Out -match '(?m)^EXCEPTION THROWN\s+7\s+(7\s+)?ApThrower\.exe\s.*System\.InvalidOperationException: the order A-17 has no customer' -and $r.Out -notmatch 'no exceptions can be seen|INCOMPLETE' -and $r.Out -match '(?m)^\s+at Shop\.Place\(System\.String\)') $r.Out
                         Stop-Process -Id $thrower.Id -Force -ErrorAction SilentlyContinue
 
                         # The same program, burning: three parts of its time in Heavy, one in Light, and it keeps one more Order each round.

@@ -130,7 +130,7 @@ try {
     Check 'trace start: names each process that gives no exceptions, with its own reason' ($r.Out -match "\($($q[1].Id)\): it does not answer" -and $r.Out -match "\($($q[2].Id)\): the runtime refused the session \(0x80004005\)" -and $r.Out -match "\($($q[3].Id)\): what answers there is not a \.NET runtime" -and $r.Out -match "none from PING\.EXE \($($q[4].Id)\), which has no such port") $r.Out
     Wait-Until { $script:tr = AP -t local trace; $script:tr.Out -match 'no connection' } 20; $r = $script:tr
     Check 'trace: only a process without the port is called one that is not .NET Core 3' ($r.Out -match "no exceptions can be seen of PING\.EXE \($($q[4].Id)\): it offers no \.NET diagnostics port" -and $r.Out -match "no exceptions are received from .*\($($q[2].Id)\): the runtime refused" -and $r.Out -notmatch "\($($q[2].Id)\) none yet") $r.Out
-    Check 'trace: exceptions that the runtime dropped are said, with how many' ($r.Out -match '(?m)^tracing .*! INCOMPLETE: 10 exceptions were dropped') $r.Out
+    Check 'trace: exceptions that the runtime dropped are said, with how many' ($r.Out -match '(?m)^tracing .*! INCOMPLETE: at least 10 exceptions were dropped') $r.Out
     Check 'trace: messages that differ only in numbers are one line, which says so' ($r.Out -match '(?m)^tracing .*5 failures in 2 distinct' -and $r.Out -match '(?m)^EXCEPTION THROWN\s+4\s.*order 1 has no customer.*and 3 more messages that differ only in numbers') $r.Out
     $r = AP -t local trace --grep 'order 14'
     Check 'trace --grep: finds the one message among those' ($r.Out -match '(?m)^EXCEPTION THROWN\s+1\s.*order 14 has no customer') $r.Out

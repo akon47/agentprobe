@@ -46,7 +46,7 @@ internal sealed class EventPipe : IDisposable
     // Any program can make a pipe of this name: it learns who asks, and cannot act in their name.
     private static NamedPipeClientStream Open(int pid) => new(".", $"dotnet-diagnostic-{pid}", PipeDirection.InOut, PipeOptions.Asynchronous, TokenImpersonationLevel.Identification);
 
-    /// <summary>Events the runtime dropped because they came faster than they were read (from the gaps in their numbers).</summary>
+    /// <summary>Events the runtime dropped because they came faster than they were read: at least so many, as a gap in their numbers shows only when a later one comes.</summary>
     public long Lost => Interlocked.Read(ref _lost);
 
     /// <summary>The processes that offer the port now (a pipe named after the pid).</summary>
@@ -361,7 +361,7 @@ internal sealed class EventPipe : IDisposable
                 if ((flags & 1) != 0) kind = (int)Var();
                 if ((flags & 2) != 0)
                 {
-                    sequence += (int)Var();
+                    sequence += (int)Var() + 1; // what is written is how many numbers were skipped
                     writer = (long)Var(); // the thread that wrote it
                     Var(); // processor
                 }
