@@ -29,6 +29,23 @@ internal static class ClientSide
         return null;
     }
 
+    /// <summary>
+    /// Is part of this command done by the command line on this PC? The dashboard's console hands commands on as they
+    /// are: it refuses these, whose answer would be half of one.
+    /// </summary>
+    public static bool NeedsTerminal(Tool tool, string[] args)
+    {
+        bool Has(params string[] options) => args.TakeWhile(x => x != "--script").Any(x => options.Contains(x.Split('=', 2)[0]));
+        return tool.Name switch
+        {
+            "report" => true,
+            "expect" => Has("--looks-like"),
+            "stacks" => Has("--symbols", "--ms-symbols"),
+            "exec" => Has("--quiet-ok", "--reattach"),
+            _ => false,
+        };
+    }
+
     /// <summary>Runs a tool on the target and returns what it wrote; files it sends land at <paramref name="localPath"/>.</summary>
     internal static async Task<(int code, string text)> RemoteAsync(string? target, string tool, string[] args, string localPath)
     {
