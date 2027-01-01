@@ -79,6 +79,28 @@ internal static unsafe class ProcessSnapshot
         }
     }
 
+    /// <summary>
+    /// The processes that <paramref name="pid"/> started, and what those started, as far as parent ids lead: one whose
+    /// own parent has ended meanwhile cannot be found this way. Only those created at or after
+    /// <paramref name="since"/>: a pid is used again, and an older process with that parent id is somebody else's child.
+    /// </summary>
+    /// <param name="until">When the pid belongs to another process by now, the creation time of that one: what is younger is its child.</param>
+    public static List<ProcessEntry> Descendants(List<ProcessEntry> all, int pid, long since, long until = long.MaxValue)
+    {
+        var found = new List<ProcessEntry>();
+        var parents = new Queue<(int pid, long since, long until)>([(pid, since, until)]);
+        while (parents.TryDequeue(out var parent))
+        {
+            foreach (var p in all.Where(p => p.ParentPid == parent.pid && p.Pid != parent.pid && p.CreateTime >= parent.since && p.CreateTime < parent.until))
+            {
+                found.Add(p);
+                parents.Enqueue((p.Pid, p.CreateTime, long.MaxValue));
+            }
+        }
+
+        return found;
+    }
+
     private static List<ProcessEntry> Parse(byte* p, bool includeThreads)
     {
         var list = new List<ProcessEntry>(400);

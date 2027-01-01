@@ -284,7 +284,7 @@ internal static class SessionTools
             }
 
             var putBack = reverted.Count > 0 ? string.Join(", ", reverted) : null;
-            using var p = Process.Start(new ProcessStartInfo("shutdown.exe", $"/r /t {delay} /c \"agentprobe: reboot requested by the debugging session\"")
+            using var p = Process.Start(new ProcessStartInfo(AppInfo.WindowsProgram("shutdown.exe"), $"/r /t {delay} /c \"agentprobe: reboot requested by the debugging session\"")
             {
                 UseShellExecute = false,
                 CreateNoWindow = true,

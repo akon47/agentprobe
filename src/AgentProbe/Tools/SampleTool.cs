@@ -143,7 +143,7 @@ internal static partial class InspectTools
             if (!OpenSymbols(process, modules, wow)) return "its module list could not be read (it may be just starting or ending). No thread was looked at.";
             try
             {
-                var dbghelp = NativeLibrary.Load("dbghelp.dll");
+                var dbghelp = NativeLibrary.Load(AppInfo.WindowsProgram("dbghelp.dll"));
                 var functionTable = NativeLibrary.GetExport(dbghelp, "SymFunctionTableAccess64");
                 var moduleBase = NativeLibrary.GetExport(dbghelp, "SymGetModuleBase64");
                 var sw = Stopwatch.StartNew();

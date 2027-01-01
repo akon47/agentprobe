@@ -25,6 +25,14 @@ internal static class Shell
         if (shell.ToLowerInvariant() is not ("cmd" or "powershell" or "ps" or "pwsh" or "ps32" or "powershell32"))
             throw new ArgumentException($"Unknown shell '{shell}'. Use powershell, pwsh, ps32 or cmd.");
 
+        // cmd.exe stops reading at the first line break of a command line: the rest was not run, and nothing said so.
+        if (fileArgs == null && shell.Equals("cmd", StringComparison.OrdinalIgnoreCase))
+        {
+            command = command.Trim('\r', '\n');
+            if (command.Contains('\n'))
+                throw new ArgumentException("cmd runs only the first line of a command. Send several lines as a script: `--shell cmd -f <file>`, or `-f -` with the text on stdin (a batch file: `@echo off` first, and %%i for %i), or join them with &. Nothing was run.");
+        }
+
         if (fileArgs != null)
         {
             var cmd = shell.Equals("cmd", StringComparison.OrdinalIgnoreCase);
@@ -33,12 +41,16 @@ internal static class Shell
 
             // A PowerShell script ends with the same exit-code rule an inline command gets, so a script whose last
             // step failed does not come back as 0 (it follows the script's own text: the param block stays first and
-            // its line numbers stay its own). cmd reads a batch file in the console's OEM code page.
-            if (cmd) File.WriteAllText(file, command, LineDecoder.OemEncoding);
+            // its line numbers stay its own). cmd reads a batch file in the console's OEM code page. A letter that is
+            // not in it would become another one (a ? among them, which is a wildcard: `del` then takes other files),
+            // so a script with one is UTF-8, and its console is switched to that before it is read.
+            var oem = LineDecoder.OemEncoding;
+            var utf8 = cmd && oem.GetString(oem.GetBytes(command)) != command;
+            if (cmd) File.WriteAllText(file, command, utf8 ? new UTF8Encoding(false) : oem);
             else File.WriteAllText(file, WithExitRule(command), new UTF8Encoding(true));
             command = cmd
-                ? "\"" + file + "\"" + string.Concat(fileArgs.Select(x => " \"" + x.Replace("\"", "\"\"") + "\""))
-                : "& '" + file.Replace("'", "''") + "'" + string.Concat(fileArgs.Select(x => " " + PsArgument(x)));
+                ? (utf8 ? "chcp 65001>nul & " : "") + "\"" + file + "\"" + string.Concat(fileArgs.Select(x => " \"" + x.Replace("\"", "\"\"") + "\""))
+                : "& " + PsLiteral(file) + string.Concat(fileArgs.Select(x => " " + PsArgument(x)));
         }
 
         var psi = new ProcessStartInfo
@@ -54,16 +66,16 @@ internal static class Shell
         switch (shell.ToLowerInvariant())
         {
             case "cmd":
-                psi.FileName = Environment.GetEnvironmentVariable("ComSpec") ?? "cmd.exe";
+                psi.FileName = Environment.GetEnvironmentVariable("ComSpec") ?? AppInfo.WindowsProgram("cmd.exe");
                 psi.Arguments = "/d /s /c \"" + command + "\"";
                 break;
             case "powershell" or "ps" or "pwsh" or "ps32" or "powershell32":
                 // ps32 = the 32-bit Windows PowerShell: sees SysWOW64 and the WOW6432Node registry like a 32-bit app does.
                 psi.FileName = shell.ToLowerInvariant() switch
                 {
-                    "pwsh" => "pwsh.exe",
+                    "pwsh" => OnPath("pwsh.exe") ?? throw new ArgumentException("pwsh.exe (PowerShell 7) is in no folder of the target's PATH: it is not installed there. --shell powershell is the one of Windows."),
                     "ps32" or "powershell32" => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "SysWOW64", "WindowsPowerShell", "v1.0", "powershell.exe"),
-                    _ => "powershell.exe",
+                    _ => AppInfo.WindowsProgram("powershell.exe"),
                 };
                 var script = PsPrelude + command + PsSuffix;
                 const string common = "-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -OutputFormat Text ";
@@ -88,6 +100,14 @@ internal static class Shell
         runtime.UseCallerEnvironment(psi);
         return psi;
     }
+
+    /// <summary>
+    /// A program by the folders of PATH. By its bare name Windows looks beside agentprobe's own exe first, which
+    /// often lies in a downloads folder, where anything can have that name.
+    /// </summary>
+    private static string? OnPath(string file) => (Environment.GetEnvironmentVariable("PATH") ?? "")
+        .Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Select(folder => folder.Trim('"'))
+        .Where(Path.IsPathFullyQualified).Select(folder => Path.Combine(folder, file)).FirstOrDefault(File.Exists);
 
     /// <summary>
     /// A script file with the exit-code rule added: after its last line, or, in a script that is made of begin,
@@ -298,8 +318,14 @@ internal static class Shell
         if (named.Success) return named.Groups[1].Value + PsArgument(named.Groups[2].Value);
         return System.Text.RegularExpressions.Regex.IsMatch(value, @"\A(-[A-Za-z_][\w-]*:?|" + literal + @")\z", options)
             ? value
-            : "'" + value.Replace("'", "''") + "'";
+            : PsLiteral(value);
     }
+
+    /// <summary>A text as a literal PowerShell string. PowerShell takes the typographic single quotes for ' as well, so each of them is doubled.</summary>
+    public static string PsLiteral(string value) => "'" + PsEscape(value) + "'";
+
+    /// <summary>A text for the inside of a single-quoted PowerShell string.</summary>
+    public static string PsEscape(string value) => System.Text.RegularExpressions.Regex.Replace(value, "['\u2018\u2019\u201A\u201B]", "$0$0");
 
     /// <summary>Runs to completion, streaming decoded lines. Returns the exit code, or 124 on timeout, 130 when cancelled.</summary>
     /// <param name="onNote">Gets what this method itself has to say (output that was not taken); without it that goes to the error text.</param>
@@ -307,6 +333,7 @@ internal static class Shell
     {
         using var p = new Process { StartInfo = psi };
         p.Start();
+        using var group = new Native.ProcessGroup(p);
         var startedAt = DateTime.UtcNow.AddSeconds(-2).ToFileTimeUtc(); // what it starts is younger than this
         onStarted?.Invoke(p);
         p.StandardInput.Close(); // anything that prompts fails fast instead of hanging forever
@@ -319,8 +346,17 @@ internal static class Shell
         {
             if (Volatile.Read(ref closed) == 0) forward(text, isError);
         };
-        var outTask = PumpAsync(p.StandardOutput.BaseStream, s => onText(s, false));
-        var errTask = PumpAsync(p.StandardError.BaseStream, s => onText(s, true));
+        var (outLines, errLines) = (new LineDecoder(), new LineDecoder());
+        var outTask = PumpAsync(p.StandardOutput.BaseStream, s => onText(s, false), outLines);
+        var errTask = PumpAsync(p.StandardError.BaseStream, s => onText(s, true), errLines);
+
+        // The pipes stay open: nothing more is taken, but a last line without a line break has come and is the command's.
+        void StopListening()
+        {
+            Volatile.Write(ref closed, 1);
+            foreach (var (lines, isError) in new[] { (outLines, false), (errLines, true) })
+                if (lines.Flush() is { Length: > 0 } rest) forward(rest + "\n", isError);
+        }
 
         using var timeoutCts = new CancellationTokenSource();
         if (timeout is { } t) timeoutCts.CancelAfter(t);
@@ -337,7 +373,7 @@ internal static class Shell
             var left = LeftRunning(p.Id, startedAt);
             if (await Task.WhenAny(pumps, Task.Delay(left.Count > 0 ? 1000 : 3000)) != pumps)
             {
-                Volatile.Write(ref closed, 1);
+                StopListening();
                 var who = left.Count > 0
                     ? $"{string.Join(", ", left.Take(4))}{(left.Count > 4 ? $" and {left.Count - 4} more" : "")}, which it started, is still running and writes"
                     : "something it started (not one of its direct child processes) is still running and holds";
@@ -350,15 +386,17 @@ internal static class Shell
         }
         catch (OperationCanceledException)
         {
-            KillTree(p);
-            await Task.WhenAny(Task.WhenAll(outTask, errTask), Task.Delay(1500));
+            var alive = group.Kill();
+            var ended = Task.WhenAll(outTask, errTask);
+            if (await Task.WhenAny(ended, Task.Delay(1500)) != ended) StopListening();
+            var except = alive.Count > 0 ? $", except {string.Join(", ", alive.Take(6))}{(alive.Count > 6 ? $" and {alive.Count - 6} more" : "")}, which could NOT be ended" : "";
             if (ct.IsCancellationRequested)
             {
-                onText("[cancelled]\n", true);
+                forward($"[cancelled{(alive.Count > 0 ? "; process tree killed" + except : "")}]\n", true);
                 return 130;
             }
 
-            onText($"[timed out after {Format.Duration(timeout!.Value)}; process tree killed]\n", true);
+            forward($"[timed out after {Format.Duration(timeout!.Value)}; process tree killed{except}]\n", true);
             return 124;
         }
         catch (TimeoutException)
@@ -419,9 +457,10 @@ internal static class Shell
         }
     }
 
-    public static async Task PumpAsync(Stream stream, Action<string> onText)
+    /// <param name="decoder">Given by a caller that wants to see the line that has not ended yet.</param>
+    public static async Task PumpAsync(Stream stream, Action<string> onText, LineDecoder? decoder = null)
     {
-        var decoder = new LineDecoder();
+        decoder ??= new LineDecoder();
         var buf = new byte[16 * 1024];
         try
         {
@@ -445,7 +484,10 @@ internal static class Shell
 internal sealed class Job
 {
     private const int MaxBuffer = 4 * 1024 * 1024;
+    private const int KeptWhenOld = 64 * 1024;
     private readonly StringBuilder _buffer = new();
+    private bool _old;
+    private Task? _exited;
     private long _dropped;
     private long _readCursor;
 
@@ -458,6 +500,34 @@ internal sealed class Job
     public Process Process { get; init; } = null!;
 
     public int Pid { get; init; }
+
+    /// <summary>The process with all it starts, to end them together.</summary>
+    public required Native.ProcessGroup Group { get; init; }
+
+    /// <summary>
+    /// The process has ended. One wait that everybody shares: .NET keeps only one of two that begin at the same
+    /// moment on one Process, and the job whose own wait was lost stayed "running" for ever.
+    /// </summary>
+    public Task Exited
+    {
+        get
+        {
+            lock (_buffer) return _exited ??= Process.WaitForExitAsync();
+        }
+    }
+
+    /// <summary>What reads its output and its errors: they hold the line that has not ended yet.</summary>
+    public LineDecoder Output { get; } = new();
+
+    public LineDecoder Errors { get; } = new();
+
+    /// <summary>What the job has written since its last line break (a prompt, "Listening on 5000").</summary>
+    public List<string> Unfinished()
+    {
+        var errors = Errors.Peek();
+        if (errors.IndexOf("<Objs", StringComparison.Ordinal) is >= 0 and var at) errors = errors[..at] + PsErrors.OfBlock(errors[at..]); // PowerShell ends its error records without a line break
+        return new[] { Output.Peek(), errors }.Where(l => l.Trim().Length > 0).ToList();
+    }
 
     /// <summary>The program (or shell) the job runs, the arguments it got as one string, and the folder it started in.</summary>
     public string FileName { get; init; } = "";
@@ -490,6 +560,20 @@ internal sealed class Job
         }
     }
 
+    /// <summary>A job that ended a while ago: only the end of what it wrote is kept.</summary>
+    public void Shrink()
+    {
+        lock (_buffer)
+        {
+            var cut = _buffer.Length - KeptWhenOld;
+            if (cut <= 0) return;
+            while (cut < _buffer.Length && _buffer[cut - 1] != '\n') cut++;
+            _buffer.Remove(0, cut);
+            _dropped += cut;
+            _old = true;
+        }
+    }
+
     /// <summary>Output written since the previous call (or everything still buffered when <paramref name="all"/>).</summary>
     public string Read(bool all)
     {
@@ -497,7 +581,9 @@ internal sealed class Job
         return lost > 0 ? $"[{Lost(lost)}]\n" + text : text;
     }
 
-    public static string Lost(long characters) => $"{characters} characters of earlier output were dropped: the job writes more than the {MaxBuffer / (1024 * 1024)} MB buffer keeps";
+    public string Lost(long characters) => $"{characters} characters of earlier output were dropped: " + (_old
+        ? $"of a job that ended before the last {JobManager.KeptWhole} that did, only the last {KeptWhenOld / 1024}K characters are kept"
+        : $"the job writes more than the {MaxBuffer / (1024 * 1024)} MB buffer keeps");
 
     /// <param name="lost">How many characters scrolled out of the buffer before they were read.</param>
     public string Read(bool all, out long lost)
@@ -514,11 +600,12 @@ internal sealed class Job
         }
     }
 
-    /// <summary>The last lines of what the job wrote, and how many lines it wrote in all; `logs` still returns them as new.</summary>
-    public (List<string> lines, int total) Tail(int count)
+    /// <summary>The last lines of what the job wrote, and how many there are in all; `logs` still returns them as new.</summary>
+    /// <param name="dropped">How many characters before those are not kept any more: then they are not all it wrote.</param>
+    public (List<string> lines, int total) Tail(int count, out long dropped)
     {
         string text;
-        lock (_buffer) text = _buffer.ToString();
+        lock (_buffer) (text, dropped) = (_buffer.ToString() + string.Join('\n', Unfinished()), _dropped);
         var all = text.Replace("\r\n", "\n").Split('\n').Select(l => l.TrimEnd()).Where(l => l.Length > 0).ToList();
         return (all.TakeLast(count).ToList(), all.Count);
     }
@@ -527,6 +614,9 @@ internal sealed class Job
 /// <summary>Long-running processes started with <c>start</c>. They survive connection drops; output is buffered here.</summary>
 internal sealed class JobManager(TargetRuntime runtime)
 {
+    /// <summary>How many ended jobs keep all of their output (up to 4 MB each); of older ones the end is kept.</summary>
+    public const int KeptWhole = 10;
+
     private readonly List<Job> _jobs = [];
     private int _nextId;
 
@@ -601,16 +691,18 @@ internal sealed class JobManager(TargetRuntime runtime)
         }
 
         Process? p = null;
+        Native.ProcessGroup? group = null;
         var pid = Native.UnelevatedStart.Start(exe, arguments, folder, environment, id =>
         {
             p = Process.GetProcessById(id);
             _ = p.SafeHandle;
             p.EnableRaisingEvents = true;
+            group = new Native.ProcessGroup(p);
         });
         var job = new Job
         {
             Id = Interlocked.Increment(ref _nextId), Command = (exe + " " + arguments).TrimEnd(), Name = name, Process = p!, Pid = pid,
-            FileName = exe, Arguments = arguments, WorkingDirectory = folder, CapturesOutput = false,
+            FileName = exe, Arguments = arguments, WorkingDirectory = folder, CapturesOutput = false, Group = group!,
         };
         lock (_jobs) _jobs.Add(job);
         Watch(job, Task.CompletedTask, null);
@@ -652,9 +744,11 @@ internal sealed class JobManager(TargetRuntime runtime)
     {
         var p = new Process { StartInfo = psi, EnableRaisingEvents = true };
         p.Start();
+        var group = new Native.ProcessGroup(p);
         p.StandardInput.Close();
         var job = new Job
         {
+            Group = group,
             Id = Interlocked.Increment(ref _nextId), Command = command, Name = name, Process = p, Pid = p.Id,
             FileName = psi.FileName, Arguments = psi.Arguments, WorkingDirectory = psi.WorkingDirectory,
         };
@@ -664,8 +758,8 @@ internal sealed class JobManager(TargetRuntime runtime)
         // messages, as a person would read them, not the XML.
         var errors = new ClixmlStream();
         var pumps = Task.WhenAll(
-            Shell.PumpAsync(p.StandardOutput.BaseStream, job.Append),
-            Shell.PumpAsync(p.StandardError.BaseStream, text => job.Append(errors.Feed(text))).ContinueWith(_ => job.Append(errors.Flush()), TaskScheduler.Default));
+            Shell.PumpAsync(p.StandardOutput.BaseStream, job.Append, job.Output),
+            Shell.PumpAsync(p.StandardError.BaseStream, text => job.Append(errors.Feed(text)), job.Errors).ContinueWith(_ => job.Append(errors.Flush()), TaskScheduler.Default));
         Watch(job, pumps, scripts);
         return job;
     }
@@ -679,10 +773,12 @@ internal sealed class JobManager(TargetRuntime runtime)
         var startedAfter = DateTime.UtcNow.AddSeconds(-5).ToFileTimeUtc();
         _ = Task.Run(async () =>
         {
-            await p.WaitForExitAsync();
+            await job.Exited;
             await Task.WhenAny(pumps, Task.Delay(2000));
-            job.ExitCode = p.ExitCode;
             job.EndUtc = DateTime.UtcNow;
+            job.ExitCode = p.ExitCode;
+            job.Group.Dispose(); // what it left running goes on, and is not the job's any more
+            foreach (var old in List().Where(j => j.ExitCode != null).OrderByDescending(j => j.EndUtc).Skip(KeptWhole)) old.Shrink();
             if (Shell.LeftRunning(p.Id, startedAfter).Count == 0) Shell.DeleteScripts(scripts); // not while something it started may still read them
             runtime.Audit.Write($"job {job.Id} exited: {Native.ProcessDetails.ExitCodeName((uint)p.ExitCode)}  ({Format.Clip(job.Command, 80)})");
         });
@@ -703,9 +799,13 @@ internal sealed class JobManager(TargetRuntime runtime)
         }
     }
 
-    public void KillAll()
+    /// <summary>Ends every job that runs. Returns the ones of which something could not be ended.</summary>
+    public List<string> KillAll()
     {
-        foreach (var j in List()) Shell.KillTree(j.Process);
+        var left = new List<string>();
+        foreach (var j in List().Where(j => !j.Process.HasExited))
+            if (j.Group.Kill() is { Count: > 0 } alive) left.Add($"{j.Name ?? "job " + j.Id} ({string.Join(", ", alive)})");
+        return left;
     }
 }
 
@@ -725,6 +825,8 @@ internal static class ExecTools
                                             @'<newline>...script...<newline>'@ | agentprobe exec -f -
                                             no file, and no quoting to get wrong
               Output is UTF-8, stdin is closed (prompts fail fast), the exit code is the remote exit code.
+              When --timeout passes, the command and everything it started are ended (exit 124).
+              --shell cmd takes one line; send more as a script (-f), as cmd would run only the first.
               Default folder is the session workspace (where relative `push` paths land).
               Runs as the logged-on user in their desktop session, so GUI apps you launch are visible.
               --shell ps32 is the 32-bit PowerShell (what a 32-bit app sees: SysWOW64, WOW6432Node).
@@ -747,7 +849,7 @@ internal static class ExecTools
             start [--name NAME] [--shell ..] [--cwd DIR] [--env NAME=VALUE]... -f <script> [args]   (-f - : from stdin)
             start [--name NAME] [--cwd DIR] [--env NAME=VALUE]... [--replace IMAGE] [--dismiss-firewall] [--measure] [--unelevated] --exe <path> [arguments for the program]
             start [--name NAME] [--cwd DIR] [--env NAME=VALUE]... [--replace IMAGE] [--dismiss-firewall] [--measure] [--unelevated] --lnk <shortcut.lnk> [more arguments]
-              Returns a job id. The job keeps running if the connection drops. Read it with `logs`, stop it with `kill`.
+              Returns a job id. A --name is not a number (that is a job's id). The job keeps running if the connection drops. Read it with `logs`, stop it with `kill`.
               -f sends a local script and runs it as the job, as `exec -f` does: the way to send a command with
               quotes in it. A job that ends at once answers with the last lines it wrote. Windows PowerShell's
               error records come out of `logs` as their messages, not as CLIXML.
@@ -804,8 +906,10 @@ internal static class ExecTools
             """
             kill <job>                     stop a job started with `start` (its whole process tree); for a job that
                                            had ended already the answer says so, with its exit code
-            kill --pid 1234 [--tree]       terminate one process (--tree: also everything it started)
-            kill --name foo.exe [--tree]   terminate every process with that image name
+            kill --pid 1234 [--tree]       terminate one process (--tree: also what it started, as far as parent
+                                           ids lead: not what a program that has ended since had started)
+            kill --name foo.exe [--tree]   terminate every process with exactly that image name
+              Processes Windows cannot run without are refused.
             """, KillAsync),
         new("close", "Run", "Ask a program to end as a person does, by closing its window, and wait for it",
             """
@@ -855,25 +959,23 @@ internal static class ExecTools
         try
         {
             var squeeze = new Squeezer();
-            var stderr = new StringBuilder();
+            var stderr = new ErrorText(); // all of it is needed at the end, to fold the same error coming again and again
             var notes = new StringBuilder();
             var outLines = 0L;
             var code = await Shell.RunAsync(psi, (text, err) =>
             {
                 if (err)
                 {
-                    lock (stderr)
-                    {
-                        if (stderr.Length < 2_000_000) stderr.Append(text); // decoded as a whole once the command ends
-                    }
+                    lock (stderr) stderr.Append(text);
                 }
                 else
                 {
                     outLines += text.Count(ch => ch == '\n'); // as written, before blank lines are squeezed
                     ctx.Out.Write(squeeze.Apply(text));
                 }
-            }, a.GetDuration("timeout"), ctx.Ct, onStarted: process => started = process.Id, onNote: n => notes.Append(n));
-            var errorText = PsErrors.ToPlainText(stderr.ToString());
+            }, a.GetWait("timeout"), ctx.Ct, onStarted: process => started = process.Id, onNote: n => notes.Append(n));
+            string errorText;
+            lock (stderr) errorText = stderr.Finish();
             if (!a.Flag("no-fold")) errorText = PsErrors.FoldRepeats(errorText);
             if (errorText.Length > 0) ctx.Err.Write(new Squeezer().Apply(errorText));
             if (notes.Length > 0) ctx.Out.Write(notes.ToString()); // a note about the output, not an error of the command
@@ -916,9 +1018,8 @@ internal static class ExecTools
     private static async Task<(bool ok, string report)> CloseRunningAsync(ToolContext ctx, string image, TimeSpan wait)
     {
         wait = TimeSpan.FromSeconds(Math.Clamp(wait.TotalSeconds, 1, 300));
-        image = Path.GetFileName(image.Trim('"')); // a path is taken as the program's file name
-        var bare = image.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? image[..^4] : image;
-        if (bare.Length == 0) return (false, "--replace needs the image name of the program to close first (MyApp.exe).");
+        // A path is taken as the program's file name.
+        if (ProcessTools.BareName(Path.GetFileName(image.Trim('"'))) is not { } bare) return (false, "--replace needs the image name of the program to close first (MyApp.exe).");
 
         // The instances on this desktop: one in another logon session (a service, another user) has no window
         // here and is not this session's to close.
@@ -983,6 +1084,7 @@ internal static class ExecTools
         if (env == null) return 2;
         if ((a.Has("replace") || a.Flag("dismiss-firewall")) && !(a.Has("exe") || a.Has("lnk")))
             return ctx.Fail("start: --replace and --dismiss-firewall go with --exe or --lnk (a program that is started itself).");
+        if (int.TryParse(a.Get("name"), out _)) return ctx.Fail($"start: --name {a.Get("name")} is a number, and `logs`, `kill` and `wait --job` take a number for a job's id: they would mean another job. Nothing was started.");
         if (a.Has("replace") && string.IsNullOrWhiteSpace(a.Get("replace"))) return ctx.Fail("start: --replace needs the image name of the program to close first (MyApp.exe).");
         if (a.Flag("unelevated") && !(a.Has("exe") || a.Has("lnk")))
             return ctx.Fail("start: --unelevated goes with --exe or --lnk (a program that is started itself).");
@@ -992,7 +1094,7 @@ internal static class ExecTools
         var unelevated = a.Flag("unelevated") && Environment.IsPrivilegedProcess;
         if (unelevated && !Native.UnelevatedStart.HasShell)
             return ctx.Fail("start: --unelevated: there is no desktop shell (explorer.exe) in this session to take the person's rights from. Nothing was started.");
-        if (a.Has("replace-wait") && a.GetDuration("replace-wait") == null) return ctx.Fail($"start: --replace-wait wants a time like 15s, got '{a.Get("replace-wait")}'.");
+        if (a.Has("replace-wait") && a.GetWait("replace-wait") == null) return ctx.Fail($"start: --replace-wait wants a time like 15s, got '{a.Get("replace-wait")}'.");
 
         // An option that does nothing without the one it belongs to is refused, not ignored: the answer would look
         // like one to the command that was meant.
@@ -1002,7 +1104,7 @@ internal static class ExecTools
             return ctx.Fail("start: --timeout says how long --measure waits, and a job has no time limit of its own (`wait --job N --timeout ..` waits for one, `kill` ends it). Nothing was started.");
         if (a.Has("replace-wait") && !a.Has("replace"))
             return ctx.Fail("start: --replace-wait says how long --replace waits for the running program to close; there is no --replace. Nothing was started.");
-        var measureFor = a.GetDuration("timeout") ?? TimeSpan.FromSeconds(60); // read before anything is started: a bad value refuses the whole command
+        var measureFor = a.GetWait("timeout") ?? TimeSpan.FromSeconds(60); // read before anything is started: a bad value refuses the whole command
 
         // Only once the program to start is known to be there: a mistyped path must not leave the app closed.
         async Task<string?> ReplaceFirstAsync()
@@ -1082,17 +1184,18 @@ internal static class ExecTools
             }
 
             if (a.Flag("measure") && direct) await MeasureStartAsync(ctx, job, measureFor);
-            else await Task.WhenAny(job.Process.WaitForExitAsync(ctx.Ct), Task.Delay(direct ? 1500 : 2500, ctx.Ct));
+            else await Task.WhenAny(job.Exited, Task.Delay(direct ? 1500 : 2500, ctx.Ct));
             if (job.Process.HasExited)
             {
                 // What it wrote is the first clue (a script that failed to parse says why): its last lines come with
                 // the answer. They are in once the job's output has been read to its end (the job's own exit code is
                 // set then); an app the shell launched may keep that output open, so this waits a moment at most.
                 for (var i = 0; i < 20 && job.ExitCode == null; i++) await Task.Delay(100, ctx.Ct);
-                var (last, total) = job.Tail(8);
+                var (last, total) = job.Tail(8, out var dropped);
                 var code = Native.ProcessDetails.ExitCodeName((uint)job.Process.ExitCode);
                 var wrote = !job.CapturesOutput ? " What it wrote was not captured (--unelevated)."
                     : total == 0 ? (job.ExitCode == null ? " It has written nothing so far." : " It wrote nothing.")
+                    : dropped > 0 ? $" The last {last.Count} lines it wrote ({job.Lost(dropped)}; `logs {job.Id} --all` has the {total} lines that are left):"
                     : $" What it wrote{(total > last.Count ? $" (the last {last.Count} of {total} lines; `logs {job.Id} --all` has them all)" : "")}:";
                 ctx.Out.WriteLine(direct
                     ? $"[job {job.Id} already ended with exit {code}.{wrote}" + (total > 0 ? "" : job.Process.ExitCode == 0 ? "]" : " If nothing explains it: `deps <exe>`, and `deps <exe> --run` for a .NET app.]")
@@ -1199,7 +1302,8 @@ internal static class ExecTools
             try
             {
                 // Returns when the thread that owns the first window waits for input with nothing left to do.
-                return job.Process.WaitForInputIdle((int)timeout.TotalMilliseconds) ? Since() : (TimeSpan?)null;
+                // It also returns when the program ends: that is not waiting for input.
+                return job.Process.WaitForInputIdle((int)timeout.TotalMilliseconds) && !job.Process.HasExited ? Since() : (TimeSpan?)null;
             }
             catch (InvalidOperationException)
             {
@@ -1293,7 +1397,7 @@ internal static class ExecTools
         }
 
         var text = job.Read(all, out var lost);
-        if (lost > 0) ctx.Out.WriteLine($"[{Job.Lost(lost)}{(grep != null ? "; they were not searched" : "")}]"); // whatever --grep and --tail leave of the rest
+        if (lost > 0) ctx.Out.WriteLine($"[{job.Lost(lost)}{(grep != null ? "; they were not searched" : "")}]"); // whatever --grep and --tail leave of the rest
         int lines = 0, matching = 0;
         if (grep != null)
         {
@@ -1313,6 +1417,11 @@ internal static class ExecTools
         if (!a.Flag("no-fold")) text = LineFold.Text(PsErrors.FoldRepeats(text));
         ctx.Out.Write(text);
         if (text.Length > 0 && !text.EndsWith('\n')) ctx.Out.WriteLine();
+
+        // A line without its line break (a prompt, "Listening on 5000") is not lost and not "no new output": it is
+        // shown as what it is, and comes as an ordinary line once it has ended.
+        var unfinished = job.Unfinished();
+        foreach (var line in unfinished) ctx.Out.WriteLine($"[a line that has not ended yet: {Format.Clip(line, 300)}]");
         var state = job.ExitCode is { } code ? "exited " + Native.ProcessDetails.ExitCodeName((uint)code) : "still running";
 
         // The lines --grep left out are read all the same: how many there were is said, so that "nothing matches"
@@ -1320,7 +1429,7 @@ internal static class ExecTools
         var filtered = grep != null && lines > 0
             ? $", {matching} of {lines} {(all ? "" : "new ")}lines match /{Format.Clip(grep.ToString(), 40)}/" + (matching < lines && !all ? $" (the others count as read; `logs {job.Id} --all` has them)" : "")
             : null;
-        ctx.Out.WriteLine($"[job {job.Id} {state}{(!job.CapturesOutput ? ", its output is not captured (started with --unelevated)" : filtered ?? (text.Length == 0 ? ", no new output" : ""))}]");
+        ctx.Out.WriteLine($"[job {job.Id} {state}{(!job.CapturesOutput ? ", its output is not captured (started with --unelevated)" : filtered ?? (text.Length == 0 && unfinished.Count == 0 ? ", no new output" : ""))}]");
         return Task.FromResult(0);
     }
 
@@ -1331,16 +1440,16 @@ internal static class ExecTools
         if (a.Get("pid") is { } pidText)
         {
             if (!int.TryParse(pidText, out var pid)) return Task.FromResult(ctx.Fail("kill: --pid needs a number."));
-            return Task.FromResult(KillProcess(ctx, pid, tree));
+            return Task.FromResult(KillProcess(ctx, pid, tree, Native.ProcessSnapshot.Take().FirstOrDefault(p => p.Pid == pid)));
         }
 
         if (a.Get("name") is { } name)
         {
-            var bare = name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? name[..^4] : name;
-            var procs = Process.GetProcessesByName(bare);
-            if (procs.Length == 0) return Task.FromResult(ctx.Fail($"kill: no process named {name}."));
+            ProcessTools.NeedName(name); // never every process
+            var procs = ProcessTools.Named(Native.ProcessSnapshot.Take(), name);
+            if (procs.Count == 0) return Task.FromResult(ctx.Fail($"kill: no process named {name}."));
             var rc = 0;
-            foreach (var p in procs) rc |= KillProcess(ctx, p.Id, tree);
+            foreach (var p in procs) rc |= KillProcess(ctx, p.Pid, tree, p);
             return Task.FromResult(rc);
         }
 
@@ -1354,15 +1463,25 @@ internal static class ExecTools
             return Task.FromResult(0);
         }
 
-        Shell.KillTree(job.Process);
-        ctx.Out.WriteLine($"job {job.Id} killed");
-        return Task.FromResult(0);
+        var alive = job.Group.Kill();
+        ctx.Out.WriteLine($"job {job.Id} killed" + (alive.Count > 0 ? $", except {string.Join(", ", alive)}, which could NOT be ended" : ""));
+        return Task.FromResult(alive.Count > 0 ? 1 : 0);
     }
 
     /// <summary>Terminates exactly one process unless <paramref name="tree"/> is asked for: its children are not ours to take down.</summary>
-    private static int KillProcess(ToolContext ctx, int pid, bool tree)
+    /// <param name="entry">The process that was meant, when it was there a moment ago.</param>
+    private static int KillProcess(ToolContext ctx, int pid, bool tree, Native.ProcessEntry? entry)
     {
         if (pid == Environment.ProcessId) return ctx.Fail("kill: that is agentprobe itself. Use `end` to close the session.");
+        bool Gone() => entry != null && Native.ProcessSnapshot.Take().All(p => p.Pid != pid || p.CreateTime != entry.CreateTime);
+        if (Gone())
+        {
+            // Of several with one name, a --tree that ended another one took it along.
+            ctx.Out.WriteLine($"{entry!.Name} ({pid}) had ended by then");
+            return 0;
+        }
+
+        if (pid is 0 or 4 || ControlTools.IsCritical(pid)) return ctx.Fail($"kill: {entry?.Name ?? "pid"} ({pid}) is a critical process of Windows: the whole PC stops when it ends. It was left alone.");
         try
         {
             using var p = Process.GetProcessById(pid);
@@ -1373,6 +1492,18 @@ internal static class ExecTools
         }
         catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception or AggregateException)
         {
+            // Windows refuses access to a process that is just ending: it may be one that the tree before it took along.
+            for (var i = 0; i < 10 && entry != null; i++)
+            {
+                if (Gone())
+                {
+                    ctx.Out.WriteLine($"{entry.Name} ({pid}) has ended");
+                    return 0;
+                }
+
+                Thread.Sleep(100);
+            }
+
             return ctx.Fail($"kill: pid {pid}: {ex.GetBaseException().Message}");
         }
     }
@@ -1380,7 +1511,7 @@ internal static class ExecTools
     /// <summary>`close --window`: one window by its title or handle, until it is gone from the screen.</summary>
     private static async Task<int> CloseWindowAsync(ToolContext ctx, string spec, TimeSpan timeout)
     {
-        if (spec.Length == 0) return ctx.Fail("close --window: which window? Give its title or handle.");
+        if (string.IsNullOrWhiteSpace(spec)) return ctx.Fail("close --window: which window? Give its title or handle.");
         if (UiTools.FindWindow(spec, false, out var choice) is not { } w) return ctx.Fail($"close --window: no window matches '{spec}' (see `windows`)." + UiTools.UntitledHint());
         if (UiTools.IsOwnWindow(w.Hwnd)) return ctx.Fail("close --window: that is agentprobe's own window on the target, which is not closed remotely.");
         if (choice != null) ctx.Out.WriteLine(choice);
@@ -1452,8 +1583,8 @@ internal static class ExecTools
             else
             {
                 // The program by its file name only: a name that merely contains it (its setup, a helper) is not it.
-                var bare = spec.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? spec[..^4] : spec;
-                targets = snapshot.Where(p => p.Name.Equals(bare + ".exe", StringComparison.OrdinalIgnoreCase) && p.Pid != Environment.ProcessId).ToList();
+                var bare = ProcessTools.NeedName(spec);
+                targets = ProcessTools.Named(snapshot, spec).Where(p => p.Pid != Environment.ProcessId).ToList();
                 asked = bare + ".exe";
                 if (targets.Count == 0)
                 {
@@ -1648,13 +1779,18 @@ internal sealed class Squeezer
 /// </summary>
 internal static class PsErrors
 {
+    /// <summary>A whole error stream. What a program wrote straight to it, between PowerShell's own records, stays where it is.</summary>
     public static string ToPlainText(string stderr)
     {
-        if (!stderr.Contains("#< CLIXML", StringComparison.Ordinal)) return stderr;
+        var stream = new ClixmlStream();
+        return stream.Feed(stderr) + stream.Flush();
+    }
+
+    /// <summary>The messages in one &lt;Objs&gt; block.</summary>
+    public static string OfBlock(string xml)
+    {
         var sb = new StringBuilder();
-        var plainEnd = stderr.IndexOf("#< CLIXML", StringComparison.Ordinal);
-        sb.Append(stderr, 0, plainEnd);
-        foreach (System.Text.RegularExpressions.Match m in System.Text.RegularExpressions.Regex.Matches(stderr, "<S S=\"(\\w+)\">(.*?)</S>", System.Text.RegularExpressions.RegexOptions.Singleline))
+        foreach (System.Text.RegularExpressions.Match m in System.Text.RegularExpressions.Regex.Matches(xml, "<S S=\"(\\w+)\">(.*?)</S>", System.Text.RegularExpressions.RegexOptions.Singleline))
         {
             if (m.Groups[1].Value is "progress" or "Progress") continue;
             var text = System.Net.WebUtility.HtmlDecode(m.Groups[2].Value);
@@ -1775,7 +1911,7 @@ internal sealed class ClixmlStream
                 if (end < 0) break;
                 output.Append(s, 0, start);
                 var block = s[start..(end + 7)];
-                var plain = PsErrors.ToPlainText("#< CLIXML\n" + block);
+                var plain = PsErrors.OfBlock(block);
                 if (plain.Trim().Length > 0) output.Append(plain.TrimEnd('\n')).Append('\n');
                 s = s[(end + 7)..].TrimStart('\r', '\n');
             }
@@ -1807,8 +1943,59 @@ internal sealed class ClixmlStream
         {
             var rest = _held.ToString();
             _held.Clear();
-            return rest;
+            var open = rest.IndexOf("<Objs", StringComparison.Ordinal);
+            return _xml && open >= 0 ? rest[..open] + PsErrors.OfBlock(rest[open..]) : rest; // a block that was cut off (PowerShell was ended)
         }
+    }
+}
+
+/// <summary>
+/// The error text of a command until it ends: all of it, or, past 2 million characters, its beginning and its end
+/// (why a command failed is mostly in its last lines) with the number that was left out in between.
+/// </summary>
+internal sealed class ErrorText
+{
+    private const int Part = 1_000_000;
+    private readonly ClixmlStream _records = new();
+    private readonly StringBuilder _first = new();
+    private readonly StringBuilder _last = new();
+    private long _left;
+
+    public void Append(string text) => Keep(_records.Feed(text));
+
+    private void Keep(string text)
+    {
+        if (_last.Length == 0 && _first.Length + text.Length <= Part)
+        {
+            _first.Append(text);
+            return;
+        }
+
+        _last.Append(text);
+        if (_last.Length > 2 * Part) Cut();
+    }
+
+    private void Cut()
+    {
+        var cut = _last.Length - Part;
+        if (cut <= 0) return;
+        for (var i = cut; i < Math.Min(_last.Length, cut + 20_000); i++) // to the start of a line, when one is near
+        {
+            if (_last[i - 1] != '\n') continue;
+            cut = i;
+            break;
+        }
+
+        _last.Remove(0, cut);
+        _left += cut;
+    }
+
+    public string Finish()
+    {
+        Keep(_records.Flush());
+        if (_last.Length == 0) return _first.ToString();
+        Cut();
+        return _first + (_left > 0 ? $"{(_first.Length > 0 && _first[^1] != '\n' ? "\n" : "")}[{_left} characters of the error output are left out here: its beginning and its end are kept]\n" : "") + _last;
     }
 }
 
