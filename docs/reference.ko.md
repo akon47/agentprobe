@@ -225,7 +225,7 @@ agentprobe 자체가 강제로 종료되면 `freeze`와 `limit`은 되돌릴 기
 
 ### 캡처
 
-- **`trace`**: 프로세스의 파일·레지스트리 접근, DNS 조회, TCP 연결 중 실패한 것만 집계: Process Monitor에서 가장 쓸모 있는 화면을 짧은 표로. 발생한 .NET 예외도 모두 보여 주며, .NET Core 3 이상은 관리자 권한이 필요 없음
+- **`trace`**: 프로세스의 파일·레지스트리 접근, DNS 조회, TCP 연결 중 실패한 것만 집계: Process Monitor에서 가장 쓸모 있는 화면을 짧은 표로. 발생한 .NET 예외도 모두 보여 주며, .NET Core 3 이상은 관리자 권한이 필요 없음 (나머지는 필요)
 - **`crashdumps on`**: 앱이 죽을 때마다 Windows가 덤프 저장. `--no-autoreboot`은 블루스크린이 화면에 남게 함
 - **`wpr start/stop`**: Windows Performance Recorder 추적: CPU, 디스크, 파일, 레지스트리, 힙
 - **`trace --exceptions`**는 프로세스가 던지는 모든 .NET 예외를 보여 줌, 앱이 잡아서 아무 말 없이 넘기는 것도 포함
@@ -441,7 +441,7 @@ WinDbg에서 열 때 필요한 추가 단계를 안내합니다.
 - 자동 검색은 같은 네트워크에서 됩니다. 아니면 주소를 직접 줍니다. 아직 중계 서버가 없어서, 테스트할 PC가
   개발 PC에 직접 닿을 수 있어야 합니다(LAN 또는 VPN).
 - 명령은 테스트할 PC에서 agentprobe를 실행한 사용자의 권한으로 돕니다. 몇몇 도구는 관리자 권한이 필요합니다
-  (`elevate`가 그 PC의 사용자에게 요청합니다): `wpr`, `crashdumps on`과 `--no-autoreboot`, 파일·레지스트리 `trace`,
+  (`elevate`가 그 PC의 사용자에게 요청합니다): `wpr`, `crashdumps on`과 `--no-autoreboot`, 파일·레지스트리·DNS 조회·TCP 연결 `trace`(DNS와 TCP는 권한 없이도 Windows가 허용하는 계정이 있음),
   `firewall allow`/`block`/`cleanup`, `devices off`, `fps --presents`(또는 Performance Log Users 그룹), `dbg --global`, 메모리 페이지 목록, 다른 사용자의 프로세스, 일부 이벤트 로그.
 - 보안 데스크톱(UAC 창, 잠금 화면)은 캡처하거나 클릭할 수 없습니다.
 - 언어: 대시보드와 테스트할 PC에서 사람이 읽는 화면(승인 창, 배지)은 한국어와 영어를 지원하며 Windows 표시 언어를

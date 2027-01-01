@@ -84,7 +84,7 @@ This is the short guide. Topics to read when you need them are listed at the end
 | Can this installed build write that log line? | `stat <exe or dll> --strings <regex>` |
 | Who holds this file open? "Already running"? | `locks <file>`, `locks --object Local\MyApp.SingleInstance` |
 | Does the service answer, and what does it say? | `http localhost:8080/health` (status, time, body, also of a 500; `--json`), `wait --http <url> --says Healthy` |
-| Can it reach the server? Who listens on the port? | `net check host:port`, `net --listen`, `net --name <app>`; `trace start <app>` (failed DNS lookups and connects) |
+| Can it reach the server? Who listens on the port? | `net check host:port`, `net --listen`, `net --name <app>`; `trace start <app>` (failed DNS lookups and connects; needs an elevated target unless Windows lets the account trace) |
 | What does the app do when its server hangs, its device is unplugged, the disk is full, the line is slow, the file is in use, on a weak PC or a small screen? | `freeze`, `devices off`, `fill`, `limit`, `hold`, `firewall block`, `display set`: each is put back by itself (`guide conditions`) |
 | How long does it take to start? | `start --measure --exe <path>` (first window, ready for input, CPU settled) |
 | The test changes the app's settings? | `keep "%APPDATA%\MyApp" "HKCU\Software\MyApp"` first: put back at `end`, or with `keep --restore` |

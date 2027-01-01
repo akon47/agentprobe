@@ -224,7 +224,7 @@ If agentprobe itself is killed, `freeze` and `limit` have no chance to be put ba
 
 ### Capture
 
-- **`trace`**: which file and registry accesses, DNS lookups and TCP connects FAIL for a process, counted and grouped: Process Monitor's most useful view as a short table; and every .NET exception thrown, for .NET Core 3 and later without administrator rights
+- **`trace`**: which file and registry accesses, DNS lookups and TCP connects FAIL for a process, counted and grouped: Process Monitor's most useful view as a short table; and every .NET exception thrown, for .NET Core 3 and later without administrator rights (the rest needs them)
 - **`crashdumps on`**: Windows saves a dump whenever the app crashes; `--no-autoreboot` keeps a blue screen on the screen
 - **`wpr start/stop`**: Windows Performance Recorder traces: CPU, disk, file, registry, heap
 - **`trace --exceptions`** lists every .NET exception a process throws, also the ones it catches and says nothing about
@@ -445,7 +445,7 @@ show what a 32-bit process sees, and `dump` notes the extra step WinDbg needs fo
   so the tested PC must be able to reach the developer PC directly (LAN or VPN).
 - Commands run with the rights of the user who started agentprobe on the tested PC. A few tools need
   administrator rights (`elevate` asks the person there for them): `wpr`, `crashdumps on` and `--no-autoreboot`,
-  `trace` of files and registry, `firewall allow`/`block`/`cleanup`, `devices off`, `fps --presents` (or membership in
+  `trace` of files, registry, DNS lookups and TCP connects (Windows lets some accounts trace the last two without), `firewall allow`/`block`/`cleanup`, `devices off`, `fps --presents` (or membership in
   Performance Log Users), `dbg --global`, memory page lists, other users' processes, a few event logs.
 - The secure desktop (UAC prompts, the lock screen) cannot be captured or clicked.
 - Language: the dashboard and everything a person reads on the tested PC (approval prompt, banner) come in English

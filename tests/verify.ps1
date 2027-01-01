@@ -24,12 +24,22 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+$Exe = (Resolve-Path $Exe).Path
+$began = Get-Date
+# Two runs at once would share the instance and the ports below, and each would end what the other has started.
+$suiteLock = $null
+if (-not $Only) {
+    $alone = $false; $suiteLock = [Threading.Mutex]::new($false, 'Local\agentprobe-verify-suite', [ref]$alone)
+    if (-not $alone) { $suiteLock.Dispose(); Write-Host 'The test suite is running on this PC already (in another window). Nothing was checked.' -ForegroundColor Red; exit 1 }
+}
+# What is changed for the shell the suite was called from, put back at the end.
+$environmentBefore = [Environment]::GetEnvironmentVariables(); $encodingBefore = [Console]::OutputEncoding
 # A separate agentprobe instance (own background process, state folder and port) for everything below, so the suite
 # never stops or talks to an agentprobe someone is working with on this PC.
 $env:AGENTPROBE_INSTANCE = 'verify'
 $env:AGENTPROBE_PORT = '48652'
+Remove-Item Env:AGENTPROBE_TARGET, Env:AGENTPROBE_LANG, Env:AGENTPROBE_PERSON, Env:AGENTPROBE_SYMBOLS -ErrorAction SilentlyContinue   # the caller's own would change the answers
 [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false   # agentprobe writes UTF-8; decode it as such on any code page
-$Exe = (Resolve-Path $Exe).Path
 $work = Join-Path $env:TEMP ("agentprobe-verify-" + [Guid]::NewGuid().ToString('N').Substring(0, 8))
 New-Item -ItemType Directory -Path $work | Out-Null
 Push-Location $work   # agentprobe -t local writes into the current folder (dump --keep-remote): never the caller's
@@ -172,6 +182,41 @@ function APRaw([string]$arguments) {
 
 function Near([double]$a, [double]$b, [double]$relative, [double]$absolute) { [Math]::Abs($a - $b) -le [Math]::Max($absolute, [Math]::Abs($b) * $relative) }
 
+# Ends the suite's own shares (they trust the key of its own instance, which nobody else uses), their sessions first so
+# that what those changed is put back, then its background process with the session of -t local. Nothing here waits for ever.
+function Stop-Suite {
+    $env:AGENTPROBE_INSTANCE = 'verify'; $env:AGENTPROBE_PORT = '48652'
+    Remove-Item Env:AGENTPROBE_TARGET, Env:AGENTPROBE_LANG, Env:AGENTPROBE_PERSON -ErrorAction SilentlyContinue
+    $ask = {
+        param([string]$arguments)
+        $psi = New-Object System.Diagnostics.ProcessStartInfo $Exe, $arguments
+        $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+        $p = [System.Diagnostics.Process]::Start($psi); $out = $p.StandardOutput.ReadToEndAsync(); [void]$p.StandardError.ReadToEndAsync()
+        if ($p.WaitForExit(40000)) { $out.Result } else { $p.Kill(); '' }
+    }
+    $key = [regex]::Match((& $ask 'home'), '\b[0-9A-F]{4}(-[0-9A-F]{4}){3}\b').Value
+    $shares = @(if ($key) { Get-CimInstance Win32_Process -Filter "Name='$(Split-Path $Exe -Leaf)'" | Where-Object { $_.CommandLine -match "\sshare --trust $key --name (\S+)" } })
+    foreach ($s in $shares) {
+        if ($s.CommandLine -match '--name (\S+)') { [void](& $ask "-t $($Matches[1]) end") }
+        Wait-Until { -not (Get-Process -Id $s.ProcessId -ErrorAction SilentlyContinue) } 5
+        Stop-Process -Id $s.ProcessId -Force -ErrorAction SilentlyContinue
+    }
+    [void](& $ask 'stop')
+}
+
+# Ends every process the suite has started and that still runs, whether a check keeps its name or not: what descends from
+# this shell since the suite began, and what runs from its work folder or was told of it.
+function Stop-Helpers {
+    $all = @(Get-CimInstance Win32_Process); $mine = @{ $PID = $began }
+    do {
+        $more = @($all | Where-Object { -not $mine.ContainsKey([int]$_.ProcessId) -and $mine.ContainsKey([int]$_.ParentProcessId) -and $_.CreationDate -ge $mine[[int]$_.ParentProcessId] })
+        foreach ($p in $more) { $mine[[int]$p.ProcessId] = $p.CreationDate }
+    } while ($more)
+    foreach ($p in $all) { if ("$($p.ExecutablePath) $($p.CommandLine)".IndexOf($work, [StringComparison]::OrdinalIgnoreCase) -ge 0) { $mine[[int]$p.ProcessId] = $p.CreationDate } }
+    $mine.Remove($PID)
+    foreach ($id in $mine.Keys) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }
+}
+
 Write-Host "agentprobe $((AP version).Out) - $Exe"
 Write-Host "work folder: $work`n"
 
@@ -187,6 +232,8 @@ try {
         Write-Summary
         exit $script:fail   # the finally below still runs
     }
+    # A run whose window was closed could not end what it had started, and this run would meet its targets.
+    if (Get-NetTCPConnection -LocalPort ([int]$env:AGENTPROBE_PORT) -State Listen -ErrorAction SilentlyContinue) { Stop-Suite }
     # ------------------------------------------------------------------ numbers vs Windows
     Write-Host "process numbers (compared with Get-Process / CIM)"
     $helper = Start-Process powershell -ArgumentList '-NoProfile', '-Command', 'Start-Sleep 7200' -WindowStyle Hidden -PassThru   # longer than the suite can take: checks at its very end use it
@@ -430,9 +477,9 @@ Set-Content "$Dir\crash-tid.txt" ([ApCrash]::Tid)
     $script:extra += Start-Process powershell -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$crashScript`"", '-Dir', "`"$work`"", '-Writer' -WindowStyle Hidden -PassThru
     $crash = Start-Process powershell -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$crashScript`"", '-Dir', "`"$work`"" -WindowStyle Hidden -PassThru
     $script:extra += $crash
-    [void]$crash.WaitForExit(120000)
+    [void]$crash.WaitForExit(240000)   # it waits up to a minute for each of the three, and has to compile first
     $crashTid = if (Test-Path "$work\crash-tid.txt") { "$(Get-Content "$work\crash-tid.txt" -Raw)".Trim() } else { '' }
-    Check 'the crash helper wrote its three dumps' ($crashTid -and (Test-Path "$work\managed-full.dmp") -and (Test-Path "$work\managed-small.dmp") -and (Test-Path "$work\native.dmp")) "thread '$crashTid'"
+    Check 'the crash helper wrote its three dumps' ($crashTid -and (Test-Path "$work\managed-full.dmp") -and (Test-Path "$work\managed-small.dmp") -and (Test-Path "$work\native.dmp")) "thread '$crashTid'; the helper $(if ($crash.HasExited) { "ended with $($crash.ExitCode)" } else { 'still runs' }); files: $((Get-ChildItem $work -File | Where-Object { $_.Name -match '^(managed-full|managed-small|native)\.dmp' } | ForEach-Object { "$($_.Name) $($_.Length)" }) -join ', ')"
     if ($crashTid) {
         $r = AP -t local dump --analyze "$work\managed-full.dmp"
         Check 'dump --analyze: a .NET exception is named with its type, its message and the exception behind it' ($r.Code -eq 0 -and $r.Out.Contains('0xE0434352') -and $r.Out.Contains('System.InvalidOperationException: ApVerify: the order A-17 has no customer') -and $r.Out.Contains('caused by: System.ArgumentNullException')) $r.Out
@@ -722,10 +769,13 @@ Start-Sleep 7200
     Check 'mem --pool: the biggest tags are listed with the driver files that contain them' ($r.Out -match '(?m)^\S{1,4}\s+\S+\s+\S+\s+\d+\s+\S+\.(sys|exe)') $r.Out
 
     Add-Type -Namespace ApVerify -Name Atoms -MemberDefinition '[DllImport("kernel32.dll", CharSet=CharSet.Unicode)] public static extern uint GlobalGetAtomNameW(ushort a, System.Text.StringBuilder b, int n); [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetClipboardFormatNameW(uint f, System.Text.StringBuilder b, int n);'
-    $sb = New-Object Text.StringBuilder 256; $globalAtoms = 0; $userAtoms = 0
-    for ($atom = 0xC000; $atom -le 0xFFFF; $atom++) { if ([ApVerify.Atoms]::GlobalGetAtomNameW($atom, $sb, 256) -gt 0) { $globalAtoms++ }; if ([ApVerify.Atoms]::GetClipboardFormatNameW($atom, $sb, 256) -gt 0) { $userAtoms++ } }
+    # Counted before and after: other programs add and remove atoms all the time, and the answer lies between the two.
+    function CountAtoms { $sb = New-Object Text.StringBuilder 256; $g = 0; $u = 0; for ($atom = 0xC000; $atom -le 0xFFFF; $atom++) { if ([ApVerify.Atoms]::GlobalGetAtomNameW($atom, $sb, 256) -gt 0) { $g++ }; if ([ApVerify.Atoms]::GetClipboardFormatNameW($atom, $sb, 256) -gt 0) { $u++ } }; $g, $u }
+    function Between([double]$value, [double]$one, [double]$other, [double]$off) { $value -ge [Math]::Min($one, $other) - $off -and $value -le [Math]::Max($one, $other) + $off }
+    $atoms = CountAtoms
     $r = AP -t local mem
-    Check 'mem: atoms in the global and user atom tables are what Windows lists' ($r.Out -match '(?m)^atoms\s+global (\d+) of 16384\s+user (\d+) of 16384' -and (Near ([double]$Matches[1]) $globalAtoms 0 3) -and (Near ([double]$Matches[2]) $userAtoms 0 5)) "$(($r.Out -split "`n" | Where-Object { $_ -match '^atoms' }))  Windows: global $globalAtoms user $userAtoms"
+    $atomsAfter = CountAtoms
+    Check 'mem: atoms in the global and user atom tables are what Windows lists' ($r.Out -match '(?m)^atoms\s+global (\d+) of 16384\s+user (\d+) of 16384' -and (Between $Matches[1] $atoms[0] $atomsAfter[0] 3) -and (Between $Matches[2] $atoms[1] $atomsAfter[1] 5)) "$(($r.Out -split "`n" | Where-Object { $_ -match '^atoms' }))  Windows: global $($atoms[0]) user $($atoms[1]) before, $($atomsAfter[0]) and $($atomsAfter[1]) after"
 
     # A connection to a name the DNS client looked up shows with that name (needs the internet). Whether it did is what
     # Windows' own list of the cache says: right after the first lookup of a fresh machine it sometimes has no entry for
@@ -929,7 +979,7 @@ Start-Sleep 7200
         $latest = $kg12 | Sort-Object TimeCreated | Select-Object -Last 1
         if ($latest -and -not ($kb27 | Where-Object { $_.TimeCreated -gt $latest.TimeCreated.AddMinutes(5) })) {
             $began = ([datetime](([xml]$latest.ToXml()).Event.EventData.Data | Where-Object Name -eq 'StartTime').'#text').ToString('MM-dd HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture)
-            Check 'boots: the start that runs now began when the kernel says' ($r.Out -match "(?m)^$began\s+up \S+\s+running now") "$began / $(($r.Out -split "`n") -match 'running now')"
+            Check 'boots: the start that runs now began when the kernel says' ($r.Out -match "(?m)^$began\s+up (\d+d )?\S+\s+running now") "$began / $(($r.Out -split "`n") -match 'running now')"
         }
     } else { Check 'boots summary line' $false $r.Out }
     # --logs: the file of a folder last written during the current start, its lines and its last line. UTF-16 with
@@ -1396,6 +1446,7 @@ while ($true) {
     $r = AP -t local wait --idle $helper.Id --below 50 --timeout 15s
     Check 'wait --idle --below: an idle process is below the given limit' ($r.Code -eq 0 -and $r.Out -match 'below 50% of a core') "$($r.Code) $($r.Out)"
     $spin = Start-Process powershell -ArgumentList '-NoProfile', '-Command', 'while ($true) { }' -WindowStyle Hidden -PassThru
+    $spin.PriorityClass = 'High'   # it gets its processor whatever else runs here
     $r = AP -t local wait --idle $spin.Id --below 20 --timeout 5s
     Stop-Process -Id $spin.Id -Force
     Check 'wait --idle --below: a busy process times out, and the message says what it used' ($r.Code -eq 124 -and $r.Out -match 'last used (\d+)(\.\d+)?% of a core' -and [double]$Matches[1] -gt 50) "$($r.Code) $($r.Out)"
@@ -1524,8 +1575,9 @@ public static class CredPrompt {
 "@
 [CredPrompt]::Show()
 '@ | Set-Content $promptScript -Encoding UTF8
+        $brokersBefore = @(Get-Process CredentialUIBroker -ErrorAction SilentlyContinue | ForEach-Object Id)   # a prompt of the person's own
         $prompter = Start-Process powershell -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$promptScript`"" -WindowStyle Hidden -PassThru
-        $broker = $null; 1..120 | ForEach-Object { if (-not $broker) { Start-Sleep -Milliseconds 500; $broker = Get-Process CredentialUIBroker -ErrorAction SilentlyContinue | Select-Object -First 1 } }
+        $broker = $null; 1..120 | ForEach-Object { if (-not $broker) { Start-Sleep -Milliseconds 500; $broker = Get-Process CredentialUIBroker -ErrorAction SilentlyContinue | Where-Object { $_.Id -notin $brokersBefore } | Select-Object -First 1 } }
         if (-not $broker) {
             Write-Host '  skipped: this session cannot show a Windows credential prompt, so there is no system prompt to detect.' -ForegroundColor Yellow
         } else {
@@ -1535,8 +1587,9 @@ public static class CredPrompt {
             Check 'triage and exec report the waiting system prompt' ($tr -match "(?m)^prompt\s.*CredentialUIBroker\.exe pid $($broker.Id)" -and $ex -match 'ran' -and $ex -match 'a system dialog is waiting') "$tr`n$ex"
         }
         Stop-Process -Id $prompter.Id -Force -ErrorAction SilentlyContinue; Start-Sleep 1
-        Get-Process CredentialUIBroker -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue; Start-Sleep 1
-        Check 'windows: no SYSTEM PROMPT once it is gone' ((AP -t local windows).Out -notmatch 'SYSTEM PROMPT') ''
+        Get-Process CredentialUIBroker -ErrorAction SilentlyContinue | Where-Object { $_.Id -notin $brokersBefore } | Stop-Process -Force -ErrorAction SilentlyContinue; Start-Sleep 1
+        $w = (AP -t local windows).Out
+        Check 'windows: no SYSTEM PROMPT once it is gone' (@($w -split "`n" | Where-Object { $_ -match 'SYSTEM PROMPT' -and $_ -match '^0x[0-9A-F]+\s+(\d+)\s' -and [int]$Matches[1] -notin $brokersBefore }).Count -eq 0) $w
     }
 
     # A VPN tunnel carries no broadcast, so a developer PC across one is only found by probing each address.
@@ -1681,8 +1734,9 @@ public static void Once(int port, string[] replies) {
     Check 'vmmap: private data grows for the leaking process' ($v.Out -match 'private data\s+\S+\s+\+\d') $v.Out
     $v2 = AP -t local vmmap $helper.Id --interval 2s
     Check 'vmmap: idle process shows no private growth' ($v2.Out -notmatch 'private data\s+\S+\s+\+\d+(\.\d+)?[MG]') $v2.Out
-    $d = AP -t local dump $leak.Id -o $work
-    $dmp = Get-ChildItem $work -Filter *.dmp | Select-Object -First 1
+    $dumpTo = Join-Path $work 'dump-here'; New-Item -ItemType Directory $dumpTo | Out-Null   # of its own: $work has dumps of earlier checks
+    $d = AP -t local dump $leak.Id -o $dumpTo
+    $dmp = Get-ChildItem $dumpTo -Filter *.dmp | Select-Object -First 1
     Check 'dump writes a valid minidump' ($d.Code -eq 0 -and $dmp -and ([Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($dmp.FullName), 0, 4) -eq 'MDMP')) $d.Out
     $w = AP -t local wait --exit $leak.Id --timeout 2s
     Check 'wait --exit times out with 124 while it runs' ($w.Code -eq 124) $w.Out
@@ -1693,29 +1747,46 @@ public static void Once(int port, string[] replies) {
     # ------------------------------------------------------------------ a program that ends and starts again
     Write-Host "`nwaiting for a program to end, and to start again"
     Copy-Item "$env:WINDIR\System32\PING.EXE" "$work\apwait.exe"
-    $first = Start-Process "$work\apwait.exe" -ArgumentList '-n', '4', '127.0.0.1' -WindowStyle Hidden -PassThru
+    # The programs waited for live until they are ended (with exit code 0) two seconds after the wait is there, however
+    # long that took to start; with -Next, another one is started before that.
+    $enderScript = Join-Path $work 'ender.ps1'
+    @'
+param([int]$Id, [string]$Seen, [string]$Next)
+Add-Type -Namespace ApVerify -Name Ender -MemberDefinition '[DllImport("kernel32.dll")] public static extern bool TerminateProcess(IntPtr process, uint code);'
+$p = Get-Process -Id $Id; $handle = $p.Handle
+while (-not $p.HasExited -and -not (Get-CimInstance Win32_Process -Filter "Name='agentprobe.exe'" | Where-Object { "$($_.CommandLine) ".Contains(" $Seen ") })) { Start-Sleep -Milliseconds 300 }
+Start-Sleep 2
+if ($Next) { Start-Process $Next -ArgumentList '-n', '600', '127.0.0.1' -WindowStyle Hidden; Start-Sleep 2 }
+[void][ApVerify.Ender]::TerminateProcess($handle, 0)
+'@.Replace("Name='agentprobe.exe'", "Name='$(Split-Path $Exe -Leaf)'") | Set-Content $enderScript -Encoding UTF8
+    function Start-Ender([int]$id, [string]$seen, [string]$next) {
+        $a = '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Quote $enderScript), '-Id', $id, '-Seen', (Quote $seen); if ($next) { $a += '-Next', (Quote $next) }
+        $script:extra += Start-Process powershell -ArgumentList $a -WindowStyle Hidden -PassThru
+    }
+    $first = Start-Process "$work\apwait.exe" -ArgumentList '-n', '600', '127.0.0.1' -WindowStyle Hidden -PassThru
     $script:extra += $first
     Copy-Item "$env:WINDIR\System32\PING.EXE" "$work\apwait_setup.exe"
     # As an update does it: the app ends, its setup program runs a while, then the app starts again.
-    $restarter = Start-Process powershell -ArgumentList '-NoProfile', '-Command', "Wait-Process -Id $($first.Id); & '$work\apwait_setup.exe' -n 4 127.0.0.1 | Out-Null; Start-Process '$work\apwait.exe' -ArgumentList '-n','40','127.0.0.1' -WindowStyle Hidden" -WindowStyle Hidden -PassThru
+    $restarter = Start-Process powershell -ArgumentList '-NoProfile', '-Command', "Wait-Process -Id $($first.Id); & '$work\apwait_setup.exe' -n 4 127.0.0.1 | Out-Null; Start-Process '$work\apwait.exe' -ArgumentList '-n','600','127.0.0.1' -WindowStyle Hidden" -WindowStyle Hidden -PassThru
     $script:extra += $restarter
-    $r = AP -t local wait --restart apwait --timeout 30s
+    Start-Ender $first.Id 'wait --restart apwait'
+    $r = AP -t local wait --restart apwait --timeout 2m
     Check 'wait --restart: the one that ran ended (when, with its exit code) and a new one of that name runs' ($r.Code -eq 0 -and $r.Out -match "apwait\.exe pid $($first.Id) ended at \d\d:\d\d:\d\d, exit 0\b" -and $r.Out -match 'then a new apwait\.exe pid \d+ started at \d\d:\d\d:\d\d') "$($r.Code) $($r.Out)"
     Check 'wait --restart: a program whose name only contains the name (its setup program) is not the app starting again' ($r.Out -notmatch 'apwait_setup') $r.Out
     $second = Get-Process apwait -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($second) {
         $script:extra += $second
-        $swapper = Start-Process powershell -ArgumentList '-NoProfile', '-Command', "Start-Sleep 3; Start-Process '$work\apwait.exe' -ArgumentList '-n','40','127.0.0.1' -WindowStyle Hidden; Start-Sleep 2; Stop-Process -Id $($second.Id) -Force" -WindowStyle Hidden -PassThru
-        $script:extra += $swapper
-        $r = AP -t local wait --exit apwait --timeout 30s
+        Start-Ender $second.Id 'wait --exit apwait' "$work\apwait.exe"
+        $r = AP -t local wait --exit apwait --timeout 2m
         Check 'wait --exit by name: ends when the ones that ran have ended, though a new one of that name started; the answer names it' ($r.Code -eq 0 -and $r.Out -match "apwait\.exe pid $($second.Id) ended at" -and $r.Out -match 'meanwhile a new apwait\.exe pid \d+ started') "$($r.Code) $($r.Out)"
     } else { Check 'the restarted helper runs' $false '' }
     Get-Process apwait -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
     # By pid, while another copy of the same program runs since before: that one is not "new".
-    $short = Start-Process "$work\apwait.exe" -ArgumentList '-n', '3', '127.0.0.1' -WindowStyle Hidden -PassThru
-    $long = Start-Process "$work\apwait.exe" -ArgumentList '-n', '30', '127.0.0.1' -WindowStyle Hidden -PassThru
+    $short = Start-Process "$work\apwait.exe" -ArgumentList '-n', '600', '127.0.0.1' -WindowStyle Hidden -PassThru
+    $long = Start-Process "$work\apwait.exe" -ArgumentList '-n', '600', '127.0.0.1' -WindowStyle Hidden -PassThru
     $script:extra += $short, $long
-    $r = AP -t local wait --exit $short.Id --timeout 20s
+    Start-Ender $short.Id "wait --exit $($short.Id)"
+    $r = AP -t local wait --exit $short.Id --timeout 2m
     Check 'wait --exit <pid>: another copy that was already running is not reported as a new one' ($r.Code -eq 0 -and $r.Out -match "pid $($short.Id) ended at" -and $r.Out -notmatch "new apwait\.exe pid $($long.Id)") $r.Out
     Get-Process apwait -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 
@@ -2481,9 +2552,11 @@ public static class DpiScale {
     # ------------------------------------------------------------------ real session
     if ($Session) {
         Write-Host "`nremote path (daemon + a local target)"
-        $existing = (AP list).Out
-        if ($existing -notmatch 'No target PC is connected') {
-            Write-Host '  skipped: targets are already connected to this PC; not touching a live session.' -ForegroundColor Yellow
+        # They were asked for with -Session: when they cannot run, that is a failure, not a green run without them.
+        $r = AP list; $existing = $r.Out
+        if ($r.Code -ne 0) { Check 'the remote checks can run: the background process starts and answers' $false "$($r.Code) $existing" }
+        elseif ($existing -notmatch 'No target PC is connected') {
+            Check 'the remote checks can run: no target is connected to the suite''s own instance before it connects one' $false "$existing`n    (a live session is not touched: end it, then run the suite again)"
         } else {
             # What the command line says itself is Korean for a person on a Korean Windows, and English for an agent
             # (piped output) whatever the language of the PC.
@@ -2579,7 +2652,7 @@ public static class DpiScale {
                 $leak2 = Start-Process powershell -ArgumentList '-NoProfile', '-Command', $leakScript -WindowStyle Hidden -PassThru
                 Wait-Until { Test-Path "$work\leaking-$($leak2.Id).txt" }
                 # A watched process that starts a child later, and an unrelated process that ends with a crash code.
-                $watchParent = Start-Process powershell -ArgumentList '-NoProfile', '-Command', "while (-not (Test-Path '$work\watched-go.txt')) { Start-Sleep -Milliseconds 200 }; cmd /c 'ping -n 3 127.0.0.1 >nul & exit 3'; Start-Sleep 900" -WindowStyle Hidden -PassThru
+                $watchParent = Start-Process powershell -ArgumentList '-NoProfile', '-Command', "while (-not (Test-Path '$work\watched-go.txt')) { Start-Sleep -Milliseconds 200 }; cmd /c 'ping -n 3 127.0.0.1 >nul & exit 3'; while (-not (Test-Path '$work\watched-again.txt')) { Start-Sleep -Milliseconds 200 }; cmd /c 'ping -n 4 127.0.0.1 >nul'; Start-Sleep 900" -WindowStyle Hidden -PassThru
                 Wait-Settled $watchParent.Id
                 [void](AP -t verify watch start $leak2.Id $helper.Id $watchParent.Id --interval 1s)
                 $watchStarted = Get-Date
@@ -2753,11 +2826,14 @@ public static class DpiScale {
                 Check 'start -f: a script as a job, its argument with & and quotes intact' ($r.Out -match "(?m)^\s+filter=A!~B&C `"quoted`"") $r.Out
 
                 # A GUI app is tracked as a job only when it is started itself, not through a shell.
-                $gui = "$env:WINDIR\System32\winver.exe"   # a plain GUI program that every Windows has, server editions included
+                # One of the suite's own: below, programs are closed by its name. Its window never takes the focus.
+                $gui = Join-Path $work 'apvgui.exe'
+                Set-Content "$work\apvgui.cs" 'using System.Windows.Forms; public class P : Form { protected override bool ShowWithoutActivation { get { return true; } } protected override CreateParams CreateParams { get { var c = base.CreateParams; c.ExStyle |= 0x08000000; return c; } } [System.STAThread] public static void Main() { Application.Run(new P { Text = "AP Verify Program", Width = 260, Height = 120 }); } }'
+                & powershell.exe -NoProfile -Command "Add-Type -Path '$work\apvgui.cs' -ReferencedAssemblies System.Windows.Forms, System.Drawing -OutputAssembly '$gui' -OutputType WindowsApplication" | Out-Null
                 $r = AP -t verify start --name gui --exe $gui
                 $guiPid = if ($r.Out -match 'job \d+ started \(pid (\d+)\)') { [int]$Matches[1] } else { 0 }
                 $guiProc = if ($guiPid) { Get-Process -Id $guiPid -ErrorAction SilentlyContinue }
-                Check 'start --exe: the job is the app itself (its pid, still running)' ($guiProc -and $guiProc.ProcessName -eq 'winver' -and (AP -t verify jobs).Out -match "(?m)^\s*\d+\s+gui\s+$guiPid\s+running") "$($r.Out)`n$((AP -t verify jobs).Out)"
+                Check 'start --exe: the job is the app itself (its pid, still running)' ($guiProc -and $guiProc.ProcessName -eq 'apvgui' -and (AP -t verify jobs).Out -match "(?m)^\s*\d+\s+gui\s+$guiPid\s+running") "$($r.Out)`n$((AP -t verify jobs).Out)"
                 [void](AP -t verify kill gui); Start-Sleep 1
                 Check 'kill <job> closes an app started with --exe, and jobs shows its exit' (-not (Get-Process -Id $guiPid -ErrorAction SilentlyContinue) -and (AP -t verify jobs).Out -match "(?m)^\s*\d+\s+gui\s+$guiPid\s+exit ") (AP -t verify jobs).Out
 
@@ -2794,18 +2870,18 @@ public static class DpiScale {
                 Check 'push of an empty local path is refused in words' ($r.Code -eq 2 -and $r.Out -match 'the local path is empty' -and $r.Out -match 'Nothing was sent' -and $r.Out -notmatch 'Exception') $r.Out
 
                 # A value that is not one is refused before anything is started.
-                $before = @(Get-Process winver -ErrorAction SilentlyContinue).Count
+                $before = @(Get-Process apvgui -ErrorAction SilentlyContinue).Count
                 $r = AP -t verify start --name bad --measure --timeout soon --exe $gui
                 Start-Sleep -Milliseconds 800
-                Check 'start --measure --timeout <not a time>: refused, and nothing was started' ($r.Code -eq 2 -and $r.Out -match "--timeout wants a length of time" -and @(Get-Process winver -ErrorAction SilentlyContinue).Count -eq $before) "$($r.Code) $($r.Out)"
+                Check 'start --measure --timeout <not a time>: refused, and nothing was started' ($r.Code -eq 2 -and $r.Out -match "--timeout wants a length of time" -and @(Get-Process apvgui -ErrorAction SilentlyContinue).Count -eq $before) "$($r.Code) $($r.Out)"
 
                 # Swapping a running app for another start of it: the running one is closed by its window, not killed.
                 $r = AP -t verify start --name old --exe $gui
                 $oldPid = if ($r.Out -match 'job \d+ started \(pid (\d+)\)') { [int]$Matches[1] } else { 0 }
                 Start-Sleep 2   # its window is up
-                $r = AP -t verify start --name new --replace winver.exe --exe $gui
+                $r = AP -t verify start --name new --replace apvgui.exe --exe $gui
                 $newPid = if ($r.Out -match 'job \d+ started \(pid (\d+)\)') { [int]$Matches[1] } else { 0 }
-                Check 'start --replace closes the running instance by its window, waits for it, then starts' ($oldPid -and $newPid -and $newPid -ne $oldPid -and $r.Out -match "closed winver\.exe \(pid $oldPid\) by closing its window" -and -not (Get-Process -Id $oldPid -ErrorAction SilentlyContinue) -and (Get-Process -Id $newPid -ErrorAction SilentlyContinue) -and (AP -t verify jobs).Out -match "(?m)^\s*\d+\s+old\s+$oldPid\s+exit 0\b") "$($r.Out)`n$((AP -t verify jobs).Out)"
+                Check 'start --replace closes the running instance by its window, waits for it, then starts' ($oldPid -and $newPid -and $newPid -ne $oldPid -and $r.Out -match "closed apvgui\.exe \(pid $oldPid\) by closing its window" -and -not (Get-Process -Id $oldPid -ErrorAction SilentlyContinue) -and (Get-Process -Id $newPid -ErrorAction SilentlyContinue) -and (AP -t verify jobs).Out -match "(?m)^\s*\d+\s+old\s+$oldPid\s+exit 0\b") "$($r.Out)`n$((AP -t verify jobs).Out)"
                 [void](AP -t verify kill new); Start-Sleep 1
                 $r = AP -t verify start --name none --replace NoSuchAppForVerifyZz.exe --exe $gui
                 Check 'start --replace with nothing to close says so and starts' ($r.Out -match 'no NoSuchAppForVerifyZz\.exe was running' -and $r.Out -match 'job \d+ started') $r.Out
@@ -2823,11 +2899,11 @@ Write-Output 'script-done'
                 Check 'exec ends with the script: a program it left running is named, and its later output is not taken' ($r.Code -eq 0 -and $r.Out -match '(?m)^script-done$' -and $r.Out -notmatch 'late-child-output' -and $r.Out -match 'cmd\.exe\(\d+\), which it started, is still running and writes to the same output' -and $sw.Elapsed.TotalSeconds -lt 6) "$($r.Code) after $([int]$sw.Elapsed.TotalSeconds)s: $($r.Out)"
                 $r = AP -t verify start --name viashell "& '$gui'"
                 Check 'start <command> that only launches a GUI app says the job is not the app' ($r.Out -match 'already ended' -and $r.Out -match 'start --exe') $r.Out
-                [void](AP -t verify kill --name winver.exe)
+                [void](AP -t verify kill --name apvgui.exe)
 
                 # The folder a job starts in is part of the answer, and a job can be given environment variables.
                 $r = AP -t verify start --name cwdjob --exe $gui
-                Check 'start --exe names the folder the program started in (its own, by default)' ($r.Out -match "(?m)^job \d+ started \(pid \d+\): winver\.exe\s+cwd=$([regex]::Escape("$env:WINDIR\System32"))\s*$") $r.Out
+                Check 'start --exe names the folder the program started in (its own, by default)' ($r.Out -match "(?m)^job \d+ started \(pid \d+\): apvgui\.exe\s+cwd=$([regex]::Escape($work))\s*$") $r.Out
                 [void](AP -t verify kill cwdjob)
                 $r = AP -t verify start --name envjob --cwd $work --env AP_VERIFY_ONE=first --env 'AP_VERIFY_TWO=two words' 'Write-Output "$env:AP_VERIFY_ONE/$env:AP_VERIFY_TWO/$((Get-Location).Path)"; Start-Sleep 20'
                 Start-Sleep 3
@@ -2878,7 +2954,7 @@ Write-Output 'script-done'
                     $src = Join-Path $work 'hostapp-src'; $app = Join-Path $work 'hostapp'; New-Item -ItemType Directory $src | Out-Null
                     "<Project Sdk=`"Microsoft.NET.Sdk`"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>$tfm</TargetFramework><RuntimeIdentifier>win-x64</RuntimeIdentifier><SelfContained>true</SelfContained><AssemblyName>ApHostApp</AssemblyName></PropertyGroup></Project>" | Set-Content "$src\hostapp.csproj"
                     'System.Console.WriteLine("ap-host-app ran"); return 7;' | Set-Content "$src\Program.cs"
-                    & dotnet publish "$src\hostapp.csproj" -c Release -o $app --nologo -v q 2>&1 | Out-Null
+                    & dotnet publish "$src\hostapp.csproj" -c Release -o $app --nologo -v q --disable-build-servers 2>&1 | Out-Null
                     $built = (Test-Path "$app\ApHostApp.exe") -and (Test-Path "$app\ApHostApp.deps.json")
                 }
                 if (-not $built) {
@@ -2917,6 +2993,10 @@ Write-Output 'script-done'
                 Check 'watch: lists what a watched process started, and how that ended' ($rep -match "start cmd\.exe\(\d+\) by powershell\.exe\($($watchParent.Id)\)" -and $rep -match '(?m)exit\s+cmd\.exe\(\d+\) code 3\b') $rep
                 Check 'watch: lists an unrelated process that ended with a crash code' ($rep -match '(?m)exit\s+cmd\.exe\(\d+\) code 0xC0000005') $rep
                 Check 'watch: counts the starts and exits of unrelated processes instead of listing them' ($rep -match '\d+ start/exit events of unrelated processes left out: `watch --all-events` lists them' -and $rep -notmatch 'start agentprobe\.exe') $rep
+                # Of everything that happened on this PC the newest 1000 events are listed: what is looked for happens now.
+                Set-Content "$work\watched-again.txt" 1
+                [void](AP -t verify exec 'Start-Sleep 2')   # an agentprobe.exe that runs longer than the watch takes between two looks
+                $more = ''; Wait-Until { $script:more = (AP -t verify watch).Out; $script:more -match "start cmd\.exe\(\d+\) by powershell\.exe\($($watchParent.Id)\)" }
                 $all = (AP -t verify watch --all-events).Out
                 Check 'watch --all-events: lists those too, from the same point in time' ($all -match '(?m)^all events since ' -and $all -match 'start agentprobe\.exe' -and $all -match "by powershell\.exe\($($watchParent.Id)\)" -and $all -notmatch 'left out') $all
                 $leakLine = ($rep -split "`n" | Where-Object { $_ -match "powershell\.exe\($($leak2.Id)\)" } | Select-Object -First 1)
@@ -3068,10 +3148,13 @@ Write-Output 'script-done'
                 } else { Check 'crashdumps on: refused only without administrator rights' ($r.Code -eq 2 -and $r.Out -match 'needs agentprobe elevated') "$($r.Code) $($r.Out)" }
 
                 # ------------------------------------------------------------------ trace: failed DNS lookups and TCP connects
-                # Windows lets a standard user trace DNS and TCP on recent builds and refuses the kernel file and registry
-                # providers; elevated, all of it is traced. Either way the answer must say what was not traced.
+                # Elevated, all of it is traced. Without, Windows refuses the kernel file and registry providers, and lets only
+                # some accounts run a trace session at all (DNS, TCP): whether this one may is asked of Windows' own tool.
+                # Either way the answer must say what was not traced.
                 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
                 $tguid = [Guid]::NewGuid().ToString('N').Substring(0, 12)
+                [void](cmd /c "logman start apverify-$tguid -p Microsoft-Windows-DNS-Client -rt -ets >nul 2>&1"); $mayTrace = $isAdmin -or $LASTEXITCODE -eq 0
+                [void](cmd /c "logman stop apverify-$tguid -ets >nul 2>&1")
                 $closedPort = 1; foreach ($candidate in 47913..47999) { if (-not (Get-NetTCPConnection -LocalPort $candidate -ErrorAction SilentlyContinue)) { $closedPort = $candidate; break } }
                 $netScript = Join-Path $work 'net-fail.ps1'
                 @"
@@ -3093,26 +3176,33 @@ Start-Sleep 60
                     Check 'trace start: refused only when nothing asked for can be traced, with the reason' (-not $isAdmin -and $r.Code -eq 2 -and $r.Out -match 'needs agentprobe elevated on the target') "$($r.Code) $($r.Out)"
                 } else {
                     if ($isAdmin) { Check 'trace start (elevated): files, registry, DNS lookups, TCP connects and .NET exceptions, nothing refused' ($r.Out -match 'tracing what fails \(files, registry, DNS lookups, TCP connects, \.NET exceptions\)' -and $r.Out -notmatch 'NOT traced') $r.Out }
-                    else { Check 'trace start (not elevated): says files and registry are NOT traced and why' ($r.Out -match '(?m)^NOT traced: files and registry \(access denied: needs agentprobe elevated on the target\)') $r.Out }
+                    elseif ($mayTrace) { Check 'trace start (not elevated): says files and registry are NOT traced and why' ($r.Out -match '(?m)^NOT traced: files and registry \(access denied: needs agentprobe elevated on the target\)') $r.Out }
+                    else { Check 'trace start (no trace session for this account): says that files, registry, DNS and TCP are NOT traced and why, and that the helper''s exceptions cannot come' ($r.Out -match '(?m)^NOT traced: files and registry and DNS lookups and TCP connects \(access denied: needs agentprobe elevated on the target\)' -and $r.Out -match 'tracing what fails \(\.NET exceptions\)' -and $r.Out -match "none from powershell\.exe \($($netHelper.Id)\)") $r.Out }
                     Set-Content "$work\net-go.txt" 'go'
                     1..240 | ForEach-Object { if (-not (Test-Path "$work\net-done.txt")) { Start-Sleep -Milliseconds 250 } }
-                    Start-Sleep 3   # ETW delivers events up to a second or two late
-                    $r = AP trace --max 60
-                    Check 'trace: a DNS name that does not exist, with the name and record type' ($r.Out -match "(?m)^DNS: NAME DOES NOT EXIST\s+\d+\s+powershell\.exe\s+dns\s+apverify-$tguid\.invalid \((A|AAAA)\)") $r.Out
-                    Check 'trace: a TCP connect that was refused, with the address and port' ($r.Out -match "(?m)^CONNECTION REFUSED\s+\d+\s+powershell\.exe\s+connect\s+127\.0\.0\.1:$closedPort\s*$") $r.Out
+                    # ETW delivers events up to a second or two late.
+                    if ($mayTrace) { Wait-Until { $script:r = AP trace --max 60; $script:r.Out -match "apverify-$tguid\.invalid" -and $script:r.Out -match "127\.0\.0\.1:$closedPort\s" -and (-not $isAdmin -or $script:r.Out -match "no-such-file-$tguid\.txt") } 20 } else { $r = AP trace --max 60 }
+                    if (-not $mayTrace) { Check 'trace (no trace session for this account): DNS and TCP are named as missing, and no such failure is claimed' ($r.Out -match '(?m)^NOT traced: files and registry and DNS lookups and TCP connects .*missing from this report, not absent' -and $r.Out -notmatch '(?m)^(DNS: |CONNECTION REFUSED)') $r.Out }
+                    if ($mayTrace) { Check 'trace: a DNS name that does not exist, with the name and record type' ($r.Out -match "(?m)^DNS: NAME DOES NOT EXIST\s+\d+\s+powershell\.exe\s+dns\s+apverify-$tguid\.invalid \((A|AAAA)\)") $r.Out }
+                    if ($mayTrace) { Check 'trace: a TCP connect that was refused, with the address and port' ($r.Out -match "(?m)^CONNECTION REFUSED\s+\d+\s+powershell\.exe\s+connect\s+127\.0\.0\.1:$closedPort\s*$") $r.Out }
                     if ($isAdmin) { Check 'trace: a file that does not exist, as before' ($r.Out -match "(?m)^NAME NOT FOUND\s+\d+\s+powershell\.exe\s+file\s+.*no-such-file-$tguid\.txt") $r.Out }
                     else { Check 'trace report (not elevated): the missing file kinds are named as missing, not absent' ($r.Out -match '(?m)^NOT traced: files and registry .*missing from this report, not absent') $r.Out }
                     # The helper threw an exception that its own catch swallowed: no log has it. Its text is short and the
                     # same on every PC (a row is cut at a fixed width, so a text with the work folder's path in it is not).
+                    if ($mayTrace) { Wait-Until { (AP trace --status thrown --max 60).Out -match "apverify-swallowed-$tguid" } 20 }
                     $r = AP trace --status thrown --max 60
-                    if ($started -match 'tracing what fails \([^)]*\.NET exceptions') {
+                    if (-not $mayTrace) {
+                        # Then the exceptions come from each program's own port, which Windows PowerShell (.NET Framework) does
+                        # not have. A program that has one is checked further below.
+                        Check 'trace (no trace session for this account): says that no exceptions can be seen of a .NET Framework program' ($r.Out -match "(?m)^no exceptions can be seen of powershell\.exe \($($netHelper.Id)\): " -and $r.Out -notmatch '(?m)^EXCEPTION THROWN') $r.Out
+                    } elseif ($started -match 'tracing what fails \([^)]*\.NET exceptions') {
                         Check 'trace: a .NET exception the program caught itself, with its type and message' ($r.Out -match "(?m)^EXCEPTION THROWN\s+\d+(\s+\d+\+?)?\s+powershell\.exe\s+\.NET throw\s+System\.Management\.Automation\.RuntimeException: apverify-swallowed-$tguid\s*$" -and $r.Out -match '(?m)^EXCEPTION THROWN\s+\d+(\s+\d+\+?)?\s+powershell\.exe\s+\.NET throw\s+System\.IO\.FileNotFoundException: ') $r.Out
                         Check 'trace --status thrown: only the exceptions' ($r.Out -notmatch '(?m)^(DNS: NAME DOES NOT EXIST|CONNECTION REFUSED|NAME NOT FOUND)\s') $r.Out
                     } else {
                         Check 'trace: .NET exceptions that could not be traced are named as not traced' ($started -match '(?m)^NOT traced: .*\.NET exceptions') $started
                     }
                     $r = AP trace stop --status dns
-                    Check 'trace stop --status dns: only the DNS failures' ($r.Out -match 'DNS: NAME DOES NOT EXIST' -and $r.Out -notmatch '(?m)^(CONNECTION REFUSED|NAME NOT FOUND)\s' -and $r.Out -match 'trace stopped') $r.Out
+                    Check 'trace stop --status dns: only the DNS failures' (($r.Out -match 'DNS: NAME DOES NOT EXIST' -or (-not $mayTrace -and $r.Out -match '(?m)^NOT traced: .*DNS lookups')) -and $r.Out -notmatch '(?m)^(CONNECTION REFUSED|NAME NOT FOUND)\s' -and $r.Out -match 'trace stopped') $r.Out
                     if (-not $isAdmin) {
                         $r = AP trace start $netHelper.Id --files
                         Check 'trace start --files without administrator rights: refused with the reason (nothing it asks for can be traced)' ($r.Code -eq 2 -and $r.Out -match 'needs agentprobe elevated on the target') "$($r.Code) $($r.Out)"
@@ -3128,13 +3218,14 @@ Start-Sleep 60
                 1..240 | ForEach-Object { if (-not (Test-Path "$work\thrower-ready.txt")) { Start-Sleep -Milliseconds 250 } }
                 $r = AP trace start $thrower.Id --exceptions --stacks
                 if ($r.Code -eq 0 -and $r.Out -match 'tracing what fails \(\.NET exceptions\)') {
-                    Start-Sleep 4   # several throws, and ETW delivers events up to a second or two late
+                    if ($mayTrace) { Wait-Until { (AP trace).Out -match 'EXCEPTION THROWN' } 20; Start-Sleep 1 }   # ETW delivers events up to a second or two late
                     foreach ($words in @(@('trace', 'start', '--files', '--stacks'), @('trace', 'start', '--max', '3'))) {
                         $r = AP @words
                         Check "$($words -join ' '): refused, and the running trace goes on" ($r.Code -eq 2 -and (AP trace --max 5).Code -eq 0) "$($r.Code) $($r.Out)"
                     }
                     $r = AP trace stop
-                    Check 'trace --exceptions --stacks: the exception and the top frames of where it was first thrown, named from the live process' ($r.Out -match "(?m)^EXCEPTION THROWN\s+\d+(\s+\d+\+?)?\s+powershell\.exe\s+\.NET throw\s+System\.IO\.FileNotFoundException: " -and $r.Out -match '(?m)^where each was first thrown' -and $r.Out -match '(?m)^\s+at System\.IO\.(__Error|FileStream|File)\.' -and $r.Out -match "pid $($thrower.Id) was paused for \d+ ms" -and $r.Out -match "(?m)^first \.NET exception seen: powershell\.exe \($($thrower.Id)\) thrown \S+ after the start") $r.Out
+                    if (-not $mayTrace) { Check 'trace --exceptions --stacks (no trace session for this account): says that none can be seen of a .NET Framework program' ($r.Code -eq 0 -and $r.Out -match "(?m)^no exceptions can be seen of powershell\.exe \($($thrower.Id)\): " -and $r.Out -notmatch '(?m)^EXCEPTION THROWN') $r.Out }
+                    else { Check 'trace --exceptions --stacks: the exception and the top frames of where it was first thrown, named from the live process' ($r.Out -match "(?m)^EXCEPTION THROWN\s+\d+(\s+\d+\+?)?\s+powershell\.exe\s+\.NET throw\s+System\.IO\.FileNotFoundException: " -and $r.Out -match '(?m)^where each was first thrown' -and $r.Out -match '(?m)^\s+at System\.IO\.(__Error|FileStream|File)\.' -and $r.Out -match "pid $($thrower.Id) was paused for \d+ ms" -and $r.Out -match "(?m)^first \.NET exception seen: powershell\.exe \($($thrower.Id)\) thrown \S+ after the start") $r.Out }
                 } else {
                     Check 'trace start --exceptions --stacks: refused only when .NET exceptions cannot be traced at all' ($r.Code -eq 2) "$($r.Code) $($r.Out)"
                 }
@@ -3152,7 +3243,8 @@ Start-Sleep 60
                 $script:extra += $burster
                 1..240 | ForEach-Object { if (-not (Test-Path "$work\burst-ready.txt")) { Start-Sleep -Milliseconds 250 } }
                 $r = AP trace start $burster.Id --exceptions
-                if ($r.Code -eq 0) {
+                if (-not $mayTrace) { Write-Host '  skipped: bursts of exceptions of a .NET Framework program: Windows lets this account run no trace session.' -ForegroundColor Yellow; [void](AP trace stop) }
+                elseif ($r.Code -eq 0) {
                     Set-Content "$work\burst-go.txt" 'go'
                     1..240 | ForEach-Object { if (-not (Test-Path "$work\burst-done.txt")) { Start-Sleep -Milliseconds 250 } }
                     Start-Sleep 2
@@ -3186,7 +3278,7 @@ while (`$true) {
     }
 }
 "@ | Set-Content $victimScript -Encoding UTF8
-                $victim = Start-Process powershell -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$victimScript`"" -WindowStyle Minimized -PassThru
+                $victim = Start-Minimized (Get-Command powershell.exe).Source @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $victimScript)
                 $script:extra += $victim
                 $up = $false; 1..240 | ForEach-Object { if (-not $up) { Start-Sleep -Milliseconds 250; $up = (AP -t local windows 'ApVerify Victim').Out -match 'ApVerify Victim' } }
                 function SuspendedThreads($p) { @((Get-Process -Id $p.Id -ErrorAction SilentlyContinue).Threads | Where-Object { $_.WaitReason -eq 'Suspended' }).Count }
@@ -3368,22 +3460,28 @@ while ($true) { [ApVerify.Ods]::OutputDebugStringW("apverify-ods other=$other");
                 # its start in it, and the next answer says so, once.
                 $r = AP -t verify blackbox show
                 Check 'blackbox show when it is not on: says so' ($r.Code -ne 0 -and $r.Out -match 'not on') $r.Out
-                $r = AP -t verify blackbox on --interval 500ms
+                # Programs under a name of their own (copies of cmd.exe), given to blackbox: their events are listed without
+                # those of everything else on this PC, and a crash of another program meanwhile is not taken for theirs.
+                $box = Join-Path $work 'apvdoomed.exe'; Copy-Item "$env:WINDIR\System32\cmd.exe" $box
+                $r = AP -t verify blackbox on apvdoomed --interval 500ms
                 Wait-Until { (AP -t verify blackbox).Out -match '\d+ looks' }
-                $doomed = Start-Process powershell -ArgumentList '-NoProfile', '-Command', 'Start-Sleep 5; exit -1073741819' -WindowStyle Hidden -PassThru; $script:extra += $doomed
-                $said = ''; 1..120 | ForEach-Object { if ($said -notmatch '\[blackbox kept ') { Start-Sleep -Milliseconds 500; $said = (AP -t verify ps $helper.Id).Out } }
-                Check 'blackbox: a program that ended with a crash code: the next answer says that the time before was kept' ($r.Code -eq 0 -and $said -match "\[blackbox kept what came before this: .*powershell\.exe\($($doomed.Id)\) ended with .*0xC0000005.*``blackbox show \d+``\]") $said
+                $doomed = Start-Process $box -ArgumentList '/c "ping -n 6 127.0.0.1 >nul & exit -1073741819"' -WindowStyle Hidden -PassThru; $script:extra += $doomed
+                $said = ''; 1..120 | ForEach-Object { if ($said -notmatch "\[blackbox[^\n]*\($($doomed.Id)\) ended") { Start-Sleep -Milliseconds 500; $said = (AP -t verify ps $helper.Id).Out } }
+                $said = ($said -split "`n" | Where-Object { $_ -match "\[blackbox.*\($($doomed.Id)\) ended" } | Select-Object -First 1)
+                Check 'blackbox: a program that ended with a crash code: the next answer says that the time before was kept' ($r.Code -eq 0 -and $said -match "\[blackbox( kept what came before this|: soon after that, in the same stretch): .*apvdoomed\.exe\($($doomed.Id)\) ended with .*0xC0000005.*``blackbox show \d+``\]") $said
                 $no = [regex]::Match($said, 'blackbox show (\d+)').Groups[1].Value
                 $again = (AP -t verify ps $helper.Id).Out
-                Check 'blackbox: that is said once' ($again -notmatch "ended with .*``blackbox show $no``") $again
+                Check 'blackbox: that is said once' ($no -and $again -notmatch "\($($doomed.Id)\) ended with .*``blackbox show $no``") $again
                 $r = AP -t verify blackbox show $no --all-events
-                Check 'blackbox show: the program''s start and its exit in order, between lines of load' ($r.Code -eq 0 -and $r.Out -match "(?s)\d\d:\d\d:\d\d\s+\d+%.*start powershell\.exe\($($doomed.Id)\).*\d\d:\d\d:\d\d\s+\d+%.*exit  powershell\.exe\($($doomed.Id)\) code .*0xC0000005") $r.Out
-                $killed = Start-Process powershell -ArgumentList '-NoProfile', '-Command', 'Start-Sleep 60' -WindowStyle Hidden -PassThru
-                Wait-Until { (AP -t verify blackbox --all-events).Out -match "start powershell\.exe\($($killed.Id)\)" }
+                Check 'blackbox show --all-events: nothing is left out without saying so, and the crash is in it' ($r.Code -eq 0 -and $r.Out -match "exit  apvdoomed\.exe\($($doomed.Id)\) code .*0xC0000005" -and $r.Out -notmatch 'other programs are not listed') $r.Out
+                $r = AP -t verify blackbox show $no
+                Check 'blackbox show: the program''s start and its exit in order, between lines of load' ($r.Code -eq 0 -and $r.Out -match "(?s)\d\d:\d\d:\d\d\s+\d+%.*start apvdoomed\.exe\($($doomed.Id)\).*\d\d:\d\d:\d\d\s+\d+%.*exit  apvdoomed\.exe\($($doomed.Id)\) code .*0xC0000005") $r.Out
+                $killed = Start-Process $box -ArgumentList '/c pause' -WindowStyle Hidden -PassThru; $script:extra += $killed
+                Wait-Until { (AP -t verify blackbox).Out -match "start apvdoomed\.exe\($($killed.Id)\)" }
                 Stop-Process -Id $killed.Id -Force
-                Wait-Until { (AP -t verify blackbox --all-events).Out -match "exit  powershell\.exe\($($killed.Id)\)" }
-                $r = AP -t verify blackbox --all-events
-                Check 'blackbox: a program that somebody ended (exit code -1) is no crash' ($r.Out -match "exit  powershell\.exe\($($killed.Id)\)" -and $r.Out -notmatch "\($($killed.Id)\) ended with") $r.Out
+                Wait-Until { (AP -t verify blackbox).Out -match "exit  apvdoomed\.exe\($($killed.Id)\)" }
+                $r = AP -t verify blackbox
+                Check 'blackbox: a program that somebody ended (exit code -1) is no crash' ($r.Out -match "exit  apvdoomed\.exe\($($killed.Id)\)" -and $r.Out -notmatch "\($($killed.Id)\) ended with") $r.Out
                 $r = AP -t verify blackbox --at (Get-Date).AddHours(-3).ToString('yyyy-MM-dd HH:mm:ss')
                 Check 'blackbox --at a time before it was on: an error, not an empty answer' ($r.Code -ne 0 -and $r.Out -match 'is not in what is kept') $r.Out
                 [void](AP -t verify blackbox off)
@@ -3712,7 +3810,7 @@ $f.Controls.AddRange(@($t, $p, $b, $l, $s)); [void]$f.ShowDialog()
                     $tfm = "net$((dotnet --version) -replace '^(\d+)\..*$', '$1').0"
                     Set-Content "$td\ApThrower.csproj" "<Project Sdk=`"Microsoft.NET.Sdk`"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>$tfm</TargetFramework></PropertyGroup></Project>"
                     Set-Content "$td\Program.cs" 'using System; using System.IO; using System.Threading; if (args.Length > 1) while (true) { Shop.Heavy(); Shop.Light(); Shop.Keep(); Thread.Sleep(5); } while (!File.Exists(args[0])) Thread.Sleep(100); for (var i = 0; i < 7; i++) { try { Shop.Place("A-17"); } catch (InvalidOperationException) { } Thread.Sleep(250); } Thread.Sleep(90000); static class Shop { static double X; static readonly System.Collections.Generic.List<Order> Kept = new(); [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)] public static void Heavy() { for (var i = 0; i < 3000000; i++) X += Math.Sqrt(i); } [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)] public static void Light() { for (var i = 0; i < 1000000; i++) X += Math.Sqrt(i); } public static void Keep() => Kept.Add(new Order()); [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)] public static void Place(string id) => throw new InvalidOperationException($"the order {id} has no customer"); } class Order { public byte[] Data = new byte[2000]; }'
-                    $built = (& dotnet build $td -c Release -o "$td\out" 2>&1 | Out-String)
+                    $built = (& dotnet build $td -c Release --disable-build-servers -o "$td\out" 2>&1 | Out-String)
                     if (-not (Test-Path "$td\out\ApThrower.exe")) { Check 'a .NET program that throws could be built' $false $built }
                     else {
                         $thrower = Start-Process "$td\out\ApThrower.exe" -ArgumentList "`"$work\throw-go.txt`"" -WindowStyle Hidden -PassThru; $script:extra += $thrower
@@ -3758,9 +3856,12 @@ $f.Controls.AddRange(@($t, $p, $b, $l, $s)); [void]$f.ShowDialog()
                 # ------------------------------------------------------------------ clip: the clipboard of the target (it is this PC's: only where nobody works)
                 $clipBefore = $null
                 if (-not $SkipInput) {
-                    try { Set-Clipboard "before-$nguid"; if ("$(Get-Clipboard -Raw)".Trim() -eq "before-$nguid") { $clipBefore = "before-$nguid" } } catch { }
+                    # The text on it is put back when the suite ends. Anything else on it (a picture, files) could not be: it stays.
+                    Add-Type -Namespace ApVerify -Name Clip -MemberDefinition '[DllImport("user32.dll")] public static extern int CountClipboardFormats();'
+                    $clipText = try { Get-Clipboard -Raw } catch { $null }
+                    try { if (-not $clipText -and [ApVerify.Clip]::CountClipboardFormats() -gt 0 -and -not $env:CI) { throw 'not text' }; $script:clipTaken = @{ Text = $clipText }; Set-Clipboard "before-$nguid"; if ("$(Get-Clipboard -Raw)".Trim() -eq "before-$nguid") { $clipBefore = "before-$nguid" } } catch { }
                     if (-not $clipBefore) {
-                        Write-Host '  skipped: this session has no clipboard PowerShell can use.' -ForegroundColor Yellow
+                        Write-Host '  skipped: this session has no clipboard PowerShell can use, or there is something on it that is no text and could not be put back.' -ForegroundColor Yellow
                     } else {
                         $r = AP -t verify clip
                         Check 'clip: the text on the clipboard, with its length' ($r.Code -eq 0 -and $r.Out -match "clipboard: $($clipBefore.Length) characters of text" -and $r.Out.Contains($clipBefore)) "$($r.Code) $($r.Out)"
@@ -4113,7 +4214,9 @@ $t.Add_Tick({ if (Test-Path '__WORK__\rec-go.txt') { $script:t.Stop(); $script:l
         $bytes = [IO.File]::ReadAllBytes($mainExe)
         $text = [Text.Encoding]::ASCII.GetString($bytes)   # one char per byte: indexes match
         $at = $text.IndexOf("$current+", [StringComparison]::Ordinal); $again = if ($at -ge 0) { $text.IndexOf("$current+", $at + 1, [StringComparison]::Ordinal) } else { -1 }
-        if (-not $older -or $at -lt 0 -or $again -ge 0) { Check 'an older copy of the exe could be made (its informational version found once)' $false "version '$current', found at $at and $again" }
+        if ($at -lt 0 -and (Get-Item $mainExe).VersionInfo.ProductVersion -notmatch '\+' -and -not $env:CI) {
+            Write-Host "  skipped: this exe was built outside a git repository: it has no '+commit' after its version, by which the version is found in the file." -ForegroundColor Yellow
+        } elseif (-not $older -or $at -lt 0 -or $again -ge 0) { Check 'an older copy of the exe could be made (its informational version found once)' $false "version '$current', found at $at and $again" }
         else {
             [Text.Encoding]::ASCII.GetBytes($older).CopyTo($bytes, $at)
             [IO.File]::WriteAllBytes("$o\dev\agentprobe.exe", $bytes)
@@ -4167,9 +4270,17 @@ $t.Add_Tick({ if (Test-Path '__WORK__\rec-go.txt') { $script:t.Stop(); $script:l
     }
 }
 finally {
+    # Also when the run was stopped with Ctrl+C or by an error, wherever it was: one step that fails does not keep the next from being done.
+    if (-not $Only) { try { Stop-Suite } catch { Write-Host "  could not end the suite's own session: $_" -ForegroundColor Yellow } }
+    try { Stop-Helpers } catch { Write-Host "  could not look for helpers that still run: $_" -ForegroundColor Yellow }
     foreach ($p in @($helper, $foreign, $leak, $form, $leak2, $watchParent) + $script:extra) { if ($p -and -not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } }
+    if ($script:clipTaken) { try { Set-Clipboard -Value $script:clipTaken.Text } catch { Write-Host "  could not put the clipboard's text back: $_" -ForegroundColor Yellow } }
     Pop-Location
     Remove-Item $work -Recurse -Force -ErrorAction SilentlyContinue
+    foreach ($name in @([Environment]::GetEnvironmentVariables().Keys)) { if (-not $environmentBefore.ContainsKey($name)) { Remove-Item -LiteralPath "Env:\$name" -ErrorAction SilentlyContinue } }
+    foreach ($name in $environmentBefore.Keys) { if ([Environment]::GetEnvironmentVariable($name) -cne $environmentBefore[$name]) { [Environment]::SetEnvironmentVariable($name, $environmentBefore[$name]) } }
+    try { [Console]::OutputEncoding = $encodingBefore } catch { }   # no console here
+    if ($suiteLock) { $suiteLock.Dispose() }
 }
 
 Write-Summary
