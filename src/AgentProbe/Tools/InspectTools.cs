@@ -166,7 +166,7 @@ internal static partial class InspectTools
                     var paused = false;
                     if (readNet)
                     {
-                        if (suspender != 0 && PauseProcess(suspender)) paused = true;
+                        if (suspender != 0 && PauseProcess(suspender, p.Pid)) paused = true;
                         else managedProblem = "the process could not be paused to read them";
                     }
 
@@ -216,7 +216,7 @@ internal static partial class InspectTools
                     }
                     finally
                     {
-                        if (paused) ResumeProcess(suspender);
+                        if (paused) ResumeProcess(suspender, p.Pid);
                         pausedFor = pause.Elapsed;
                     }
                 }
@@ -973,6 +973,7 @@ internal static partial class InspectTools
     private static readonly object PausedGate = new();
     private static readonly Dictionary<nint, nint> PausedProcesses = []; // handles with PROCESS_SUSPEND_RESUME, and how each was paused (see StateChange)
     private static readonly Dictionary<nint, nint> PausedThreads = [];   // the same for handles with THREAD_SUSPEND_RESUME
+    private static readonly Dictionary<int, long> Stopped = [];         // processes stopped here as a whole: long.MaxValue while it lasts, then when it ended
     private static Dictionary<int, uint>? _dumpBefore;          // a dump is being written: its threads' suspend counts before dbghelp stopped them
     private static int _dumpPid;
     private static bool _ending, _exitHooked;
@@ -992,6 +993,7 @@ internal static partial class InspectTools
             foreach (var (process, change) in PausedProcesses) LetProcessGo(process, change);
             PausedThreads.Clear();
             PausedProcesses.Clear();
+            foreach (var pid in Stopped.Where(s => s.Value == long.MaxValue && (ending || _dumpBefore == null || s.Key != _dumpPid)).Select(s => s.Key).ToList()) Stopped[pid] = Environment.TickCount64;
         }
 
         if (!ending) return;
@@ -1001,10 +1003,10 @@ internal static partial class InspectTools
         // (a thread that `freeze` or the program itself suspended before stays that way).
         for (var i = 0; i < 10 && Volatile.Read(ref _dumpBefore) != null; i++) Thread.Sleep(50);
         Dictionary<int, uint>? before;
-        int pid;
-        lock (PausedGate) (before, pid) = (_dumpBefore, _dumpPid);
+        int dumped;
+        lock (PausedGate) (before, dumped) = (_dumpBefore, _dumpPid);
         if (before == null) return;
-        foreach (var (tid, now) in SuspendCounts(pid))
+        foreach (var (tid, now) in SuspendCounts(dumped))
         {
             var thread = OpenThread(0x0002, 0, (uint)tid); // SUSPEND_RESUME
             if (thread == 0) continue;
@@ -1021,7 +1023,7 @@ internal static partial class InspectTools
     }
 
     /// <summary>Pauses a whole process (a handle of <see cref="OpenToPause"/>). False when Windows refused, or agentprobe is ending.</summary>
-    internal static bool PauseProcess(nint process)
+    internal static bool PauseProcess(nint process, int pid)
     {
         lock (PausedGate)
         {
@@ -1029,9 +1031,16 @@ internal static partial class InspectTools
             var change = StateChange(thread: false, process);
             if (change == 0 && NtSuspendProcess(process) < 0) return false;
             PausedProcesses[process] = change;
+            Stopped[pid] = long.MaxValue;
             HookExit();
             return true;
         }
+    }
+
+    /// <summary>Has agentprobe itself stopped this whole process, now or within the last two seconds (it may not have caught up yet)?</summary>
+    internal static bool StoppedHere(int pid)
+    {
+        lock (PausedGate) return Stopped.TryGetValue(pid, out var until) && (until == long.MaxValue || Environment.TickCount64 - until < 2000);
     }
 
     /// <summary>
@@ -1069,10 +1078,14 @@ internal static partial class InspectTools
     }
 
     /// <summary>Lets a process that <see cref="PauseProcess"/> paused go on, unless <see cref="ResumeAllPaused"/> already has.</summary>
-    internal static void ResumeProcess(nint process)
+    internal static void ResumeProcess(nint process, int pid)
     {
         lock (PausedGate)
-            if (PausedProcesses.Remove(process, out var change)) LetProcessGo(process, change);
+        {
+            if (!PausedProcesses.Remove(process, out var change)) return;
+            LetProcessGo(process, change);
+            Stopped[pid] = Environment.TickCount64;
+        }
     }
 
     private static bool PauseThread(nint thread, bool wow)
@@ -1112,6 +1125,7 @@ internal static partial class InspectTools
                 }
 
                 (_dumpPid, _dumpBefore) = (pid, before);
+                Stopped[pid] = long.MaxValue;
                 HookExit();
             }
 
@@ -1123,7 +1137,7 @@ internal static partial class InspectTools
             }
             finally
             {
-                lock (PausedGate) _dumpBefore = null;
+                lock (PausedGate) (_dumpBefore, Stopped[pid]) = (null, Environment.TickCount64);
             }
         }
     }

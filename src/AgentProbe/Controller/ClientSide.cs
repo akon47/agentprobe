@@ -192,6 +192,8 @@ internal static class ClientSide
         if (!known) return "ms-symbols: the agentprobe on the target is older and does not say which build its Windows files are (`update` brings it to this one)\n";
         var files = lines.Where(l => l.StartsWith("#pdb|", StringComparison.Ordinal)).Select(l => l.TrimEnd().Split('|')).Where(p => p.Length == 6).ToList();
         lines.RemoveAll(l => l.StartsWith("#pdb|", StringComparison.Ordinal));
+        var twice = Twice(files);
+        files.RemoveAll(f => twice.Contains(f[1]));
 
         // Only what is printed: the PDBs of everything a big program has loaded are most of a gigabyte.
         var printed = lines.Select(l => l.IndexOf("\t#", StringComparison.Ordinal) is >= 0 and var i ? l[(i + 2)..].Split('|')[0] : null).OfType<string>().ToHashSet(StringComparer.OrdinalIgnoreCase);
@@ -206,6 +208,8 @@ internal static class ClientSide
             if (problem == null) named.Add(f[2]);
             else not.Add($"{f[2]} ({problem})");
         }
+
+        not.AddRange(twice.Where(printed.Contains).Select(t => $"{t} ({OneName})"));
 
         for (var i = 0; i < lines.Count; i++)
         {
@@ -222,6 +226,11 @@ internal static class ClientSide
         var fetched = got.Values.Sum(g => g.fetched);
         return $"ms-symbols: {(named.Count > 0 ? $"named from Microsoft's PDBs: {string.Join(", ", named)}" : "nothing was named")}{(fetched > 0 ? $" ({Util.Format.Bytes(fetched)} fetched, kept for the next time)" : "")}{(not.Count > 0 ? $"; not: {string.Join(", ", not)}" : "")}\n";
     }
+
+    private const string OneName = "two different files there have this name without its extension, and the older agentprobe on the target does not say which one a frame is in";
+
+    /// <summary>Names an older target gave to more than one module: what one's PDB says would be put to frames of the other.</summary>
+    private static List<string> Twice(List<string[]> modules) => modules.GroupBy(m => m[1], StringComparer.OrdinalIgnoreCase).Where(g => g.Count() > 1).Select(g => g.Key).ToList();
 
     /// <summary>
     /// `stacks` with names from the PDBs on this PC: the target sends the frames of the app's own modules as
@@ -241,7 +250,9 @@ internal static class ClientSide
         using var symbols = new LocalSymbols();
         var notes = new List<string>();
         var windows = microsoft ? await NameWindowsAsync(lines, symbols) : "";
-        foreach (var m in modules)
+        var twice = Twice(modules);
+        notes.AddRange(twice.Select(t => $"{t}: not named, {OneName}"));
+        foreach (var m in modules.Where(m => !twice.Contains(m[1], StringComparer.OrdinalIgnoreCase)))
         {
             var (name, file) = (m[1], m[2]);
             if (!uint.TryParse(m[3], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var stamp) || !uint.TryParse(m[4], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var size)) continue;

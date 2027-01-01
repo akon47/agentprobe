@@ -31,6 +31,8 @@ internal static unsafe partial class DumpAnalysis
         public ulong[] ExceptionParameters = [];
         public (uint size, uint rva) ExceptionContext;
         public bool FullMemory;
+        public (long there, long wanted)? CutShort; // the file ends before the memory it says it holds
+        public string? ReadProblem;                 // reading its memory failed in the middle (not: it is not in there)
         public int Processor = -1;                  // PROCESSOR_ARCHITECTURE_* of the system info stream; -1: the dump has none
 
         /// <summary>
@@ -69,10 +71,14 @@ internal static unsafe partial class DumpAnalysis
         }
 
         using var file = dump.File;
+        if (dump.Threads.Count == 0 && dump.Modules.Count == 0)
+            return ctx.Fail($"{path} cannot be read as a crash dump: it has no list of threads and none of modules{(dump.CutShort != null ? " (it is cut short)" : "")}.");
         var o = ctx.Out;
         var info = new FileInfo(path);
         ctx.Runtime.Audit.Write($"crash dump analysed: {path}");
         o.WriteLine($"{info.Name}  {Format.Bytes(info.Length)}  written {Format.Time(info.LastWriteTimeUtc)}  {(dump.FullMemory ? "full memory" : "small dump (stacks and modules, no heap)")}, {dump.Threads.Count} threads, {dump.Modules.Count} modules");
+        if (dump.CutShort is { } cut)
+            o.WriteLine($"CUT SHORT  the file has {cut.there} of the {cut.wanted} bytes it says it holds (an unfinished copy, or the disk was full): part of the memory is missing, and what is not found below may have been in that part");
         var exe = dump.Modules.FirstOrDefault(m => m.Path.EndsWith(".exe", StringComparison.OrdinalIgnoreCase));
         if (exe != null) o.WriteLine($"process    {exe.Path}{Built(exe)}");
 
@@ -118,6 +124,7 @@ internal static unsafe partial class DumpAnalysis
         }
 
         Managed(ctx, path, dump);
+        if (dump.ReadProblem != null) o.WriteLine($"[part of the dump's memory could not be read: {dump.ReadProblem}. A stack above may end too early for that.]");
         return 0;
     }
 
@@ -189,14 +196,20 @@ internal static unsafe partial class DumpAnalysis
         {
             using var target = DataTarget.LoadDump(path);
             var clr = target.ClrVersions.FirstOrDefault();
-            if (clr == null) return;
+            if (clr == null)
+            {
+                o.WriteLine($".NET       its runtime could not be found in the dump{(dump.CutShort != null ? ", which is cut short" : "")}: whether a .NET exception was there is not known");
+                return;
+            }
+
             using var runtime = clr.CreateRuntime();
             var crashed = runtime.Threads.FirstOrDefault(t => t.OSThreadId == dump.ExceptionThread);
             var withException = runtime.Threads.Where(t => t.CurrentException != null).OrderByDescending(t => t == crashed).ToList();
             o.WriteLine($".NET       {(clr.Flavor == ClrFlavor.Core ? "" : "Framework ")}{clr.Version}");
             if (withException.Count == 0)
             {
-                o.WriteLine(dump.FullMemory
+                o.WriteLine(dump.CutShort != null ? "           no .NET exception object could be read, and the dump is cut short: whether a thread was handling one is not known"
+                    : dump.FullMemory
                     ? "           no thread was handling a .NET exception when the dump was written"
                     : "           no .NET exception object could be read: a small dump leaves the heap out. `crashdumps on --full` keeps it for the next crash.");
             }
@@ -245,7 +258,7 @@ internal static unsafe partial class DumpAnalysis
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
             o.WriteLine($".NET       its side of the dump could not be read ({Format.Clip(ex.Message.ReplaceLineEndings(" "), 160)})" +
-                        (dump.FullMemory ? "" : ": a small dump leaves most of it out; `crashdumps on --full` keeps it for the next crash"));
+                        (dump.CutShort != null ? ": the dump is cut short" : dump.FullMemory ? "" : ": a small dump leaves most of it out; `crashdumps on --full` keeps it for the next crash"));
         }
     }
 
@@ -275,6 +288,7 @@ internal static unsafe partial class DumpAnalysis
             for (var i = 0; i + 12 <= directory.Length; i += 12)
             {
                 var (type, size, rva) = (BitConverter.ToUInt32(directory, i), BitConverter.ToInt32(directory, i + 4), BitConverter.ToUInt32(directory, i + 8));
+                if (type is 3 or 4 or 5 && size < 4) throw new InvalidDataException("it is damaged: one of its lists is too small to be one");
                 switch (type)
                 {
                     case 3: // ThreadListStream
@@ -329,10 +343,12 @@ internal static unsafe partial class DumpAnalysis
                         var head = At(rva, 16);
                         var n = BitConverter.ToInt64(head, 0);
                         var offset = BitConverter.ToInt64(head, 8);
+                        if (n < 0 || offset < 0) throw new InvalidDataException("it is damaged: its memory list points outside the file");
                         var ranges = At(rva + 16, (int)Math.Min(n, 2_000_000) * 16);
                         for (var r = 0; r + 16 <= ranges.Length; r += 16)
                         {
                             var length = BitConverter.ToUInt64(ranges, r + 8);
+                            if (length > long.MaxValue - (ulong)offset) throw new InvalidDataException("it is damaged: its memory list points outside the file");
                             dump.Memory.Add((BitConverter.ToUInt64(ranges, r), length, offset));
                             offset += (long)length;
                         }
@@ -364,6 +380,8 @@ internal static unsafe partial class DumpAnalysis
             }
 
             if (!dump.FullMemory) dump.Memory.AddRange(stacks.Where(x => x.fileOffset > 0 && x.size > 0));
+            var end = dump.Memory.Select(m => m.fileOffset + (long)m.size).DefaultIfEmpty(0).Max();
+            if (end > file.Length) dump.CutShort = (file.Length, end);
             dump.Memory.Sort((x, y) => x.start.CompareTo(y.start));
             return dump;
         }
@@ -434,7 +452,16 @@ internal static unsafe partial class DumpAnalysis
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
     private static int ReadCallback(nint process, ulong address, byte* buffer, uint size, uint* read)
     {
-        var got = _reading != null ? ReadMemory(_reading, address, new Span<byte>(buffer, (int)size)) : 0;
+        var got = 0;
+        try
+        {
+            if (_reading != null) got = ReadMemory(_reading, address, new Span<byte>(buffer, (int)size));
+        }
+        catch (Exception ex) // nothing may leave a function that Windows called: it would end agentprobe
+        {
+            _reading!.ReadProblem ??= Format.Clip(ex.Message.ReplaceLineEndings(" "), 160);
+        }
+
         if (read != null) *read = (uint)got;
         return got == size ? 1 : 0;
     }
@@ -600,6 +627,10 @@ internal static unsafe partial class DumpAnalysis
                 }
 
                 if (differ.Count > 0) note = $"{string.Join(", ", differ.Take(4))}{(differ.Count > 4 ? $" and {differ.Count - 4} more" : "")} on this PC {(differ.Count == 1 ? "is" : "are")} another build than in the dump: frames inside {(differ.Count == 1 ? "it" : "them")} are offsets only, and the walk may stop there";
+            }
+            catch (IOException ex)
+            {
+                note = $"the dump could not be read: {Format.Clip(ex.Message.ReplaceLineEndings(" "), 160)}";
             }
             finally
             {
