@@ -19,7 +19,7 @@ internal static class AudioTools
               question play. Speech and music have pauses of their own; a steady test tone has none.
               Whether the speaker is on cannot be seen; a muted or turned down device or program is said. A program
               that plays past the mixer (exclusive mode, ASIO) has no level here. A recording device shows a level
-              only while a program records from it.
+              only while a program records from it. A device that goes away meanwhile is said; one that appears is not looked at.
             """, (ctx, args) => Task.FromResult(Audio(ctx, args))) { Quiet = true },
     ];
 
@@ -27,6 +27,7 @@ internal static class AudioTools
     {
         public float Peak;
         public bool WasActive;
+        public double LostAt = -1;
 
         public bool Sounded => Peak > 0.001f; // -60 dB
     }
@@ -67,7 +68,12 @@ internal static class AudioTools
                 foreach (var s in audio.Endpoints.SelectMany(audio.LookForStreams)) streams[s] = new Heard();
             }
 
-            foreach (var (e, h) in devices) h.Peak = Math.Max(h.Peak, e.Peak());
+            foreach (var (e, h) in devices)
+            {
+                h.Peak = Math.Max(h.Peak, e.Peak());
+                if (e.Lost && h.LostAt < 0) h.LostAt = t;
+            }
+
             foreach (var (s, h) in streams)
             {
                 s.Refresh();
@@ -91,7 +97,7 @@ internal static class AudioTools
         {
             var shown = e.Streams.Where(s => wanted == null ? streams[s].WasActive || streams[s].Sounded : wanted.Contains(s.Pid)).ToList();
             if (wanted != null && shown.Count == 0) continue;
-            ctx.Out.WriteLine($"{(e.Capture ? "record" : "play"),-6} {e.Name}{(e.Default ? " (default)" : "")}  {Volume(e.Volume, e.Muted)}  {Db(h.Peak)}{(h.Sounded ? Breaks(samples.GetValueOrDefault(e)) : "")}");
+            ctx.Out.WriteLine($"{(e.Capture ? "record" : "play"),-6} {e.Name}{(e.Default ? " (default)" : "")}  {Volume(e.Volume, e.Muted)}  {Db(h.Peak)}{(h.Sounded ? Breaks(samples.GetValueOrDefault(e)) : "")}{(h.LostAt >= 0 ? $"; ! the device stopped answering at {h.LostAt:0.0}s (unplugged, or its settings changed): what came after that is not known" : "")}");
             foreach (var s in shown)
             {
                 var m = streams[s];
@@ -103,7 +109,8 @@ internal static class AudioTools
 
         if (wanted != null && !said) ctx.Out.WriteLine($"{a.Positionals[0]} has no stream open on any sound device: it plays nothing through Windows' mixer");
         else if (wanted == null && !streams.Values.Any(h => h.Sounded))
-            ctx.Out.WriteLine(devices.Any(d => !d.Key.Capture && d.Value.Sounded) ? "a device played a sound, but which program it was from was not seen" : $"no program made a sound in {Format.Duration(length)}");
+            ctx.Out.WriteLine(devices.Any(d => !d.Key.Capture && d.Value.Sounded) ? "a device played a sound, but which program it was from was not seen" : $"no program {(devices.Values.Any(h => h.LostAt >= 0) ? "was heard" : "made a sound")} in {Format.Duration(length)}");
+        if (devices.Values.Any(h => h.LostAt >= 0)) ctx.Out.WriteLine("[a device went away while this listened: the sound may have moved to another one, which was not looked at. Run `audio` again]");
         if (longest > 0.8) ctx.Out.WriteLine($"[the target stood still for {longest:0.0}s while measuring: samples were lost, and silences of that time may not be real]");
         return wanted == null || sounded ? 0 : 1;
     }

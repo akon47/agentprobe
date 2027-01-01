@@ -21,7 +21,8 @@ internal static class NetTools
               A remote address is followed by the host name it was looked up as, when this PC's DNS cache has it.
             net check <host:port> [more...]
               From the target: DNS lookup, TCP connect and time for each endpoint; also shows proxy settings.
-              Answers "the app cannot reach the server on that PC" without guessing.
+              Answers "the app cannot reach the server on that PC" without guessing. A name with several addresses,
+              IPv4 and IPv6, is tried at each until one answers, and the answer says which did not.
             """, NetAsync) { Quiet = true },
     ];
 
@@ -133,10 +134,16 @@ internal static class NetTools
         int? Number(string option) => !a.Has(option) ? null
             : a.Get(option) == null ? throw new UsageException($"--{option} wants a number. Nothing was listed.")
             : a.GetInt(option, 0);
-        if (Number("pid") is { } pid) conns = conns.Where(c => c.Pid == pid);
+        if (Number("pid") is { } pid)
+        {
+            conns = conns.Where(c => c.Pid == pid).ToList();
+            if (!names.ContainsKey(pid) && !conns.Any()) return Task.FromResult(ctx.Fail($"net: no process matches '{pid}'."));
+        }
+
         if (a.Get("name") is { } name)
         {
             var bare = ProcessTools.NeedName(name);
+            if (!names.Values.Any(n => n.Contains(bare, StringComparison.OrdinalIgnoreCase))) return Task.FromResult(ctx.Fail($"net: no process matches '{name}'."));
             conns = conns.Where(c => names.GetValueOrDefault(c.Pid, "").Contains(bare, StringComparison.OrdinalIgnoreCase));
         }
 
@@ -156,10 +163,12 @@ internal static class NetTools
 
         var listeners = all.Where(c => c.Proto.StartsWith("tcp", StringComparison.Ordinal) && c.State == 2)
             .GroupBy(c => (c.LocalPort, c.Pid)).OrderBy(g => g.Key.LocalPort).ToList();
-        ctx.Out.WriteLine($"listening (tcp): {listeners.Count}");
+        ctx.Out.WriteLine($"listening (tcp): {listeners.Count}" + (listeners.Count == 0 && (a.Has("pid") || a.Has("name"))
+            ? " (a web server on HTTP.sys, as IIS and .NET's HttpListener are, is not seen here: Windows gives its ports to System(4); `netsh http show servicestate view=requestq` names the process)" : ""));
         var lt = new Table(">PORT", "BIND", "PROCESS");
         foreach (var g in listeners) lt.Add(g.Key.LocalPort, string.Join(",", g.Select(c => c.Local is "0.0.0.0" or "::" ? "any" : c.Local).Distinct()), Owner(g.First()));
         if (lt.Count > 0) ctx.Out.Write(lt.ToString());
+        if (a.Has("port") && listeners.Any(g => g.Key.Pid == 4)) ctx.Out.WriteLine("System(4) = Windows' kernel: file sharing (445, 139), or HTTP.sys for a web server such as IIS or .NET's HttpListener (`netsh http show servicestate view=requestq` names the process)");
         if (a.Flag("listen")) return Task.FromResult(0);
 
         var live = all.Where(c => c.Proto.StartsWith("tcp", StringComparison.Ordinal) && c.State != 2).ToList();
@@ -170,18 +179,21 @@ internal static class NetTools
             var t = new Table("PROCESS", "LOCAL", "REMOTE", "STATE");
             foreach (var c in live.OrderBy(c => c.Pid).Take(300)) t.Add(Owner(c), $"{c.Local}:{c.LocalPort}", IPAddress.IsLoopback(IPAddress.Parse(c.Remote)) ? $"{c.Remote}:{c.RemotePort}" : Remote(c), State(c.State));
             if (t.Count > 0) ctx.Out.Write(t.ToString());
+            if (live.Count > t.Count) ctx.Out.WriteLine($"… {live.Count - t.Count} more connections not shown (--name, --pid or --port narrows)");
         }
         else
         {
             ctx.Out.WriteLine($"connections (tcp): {live.Count}, by process (--all or --name lists each one)");
             var t = new Table("PROCESS", ">COUNT", "REMOTE ENDPOINTS");
-            foreach (var g in live.GroupBy(c => c.Pid).OrderByDescending(g => g.Count()).Take(25))
+            var owners = live.GroupBy(c => c.Pid).OrderByDescending(g => g.Count()).ToList();
+            foreach (var g in owners.Take(25))
             {
-                var remotes = g.Where(c => !IPAddress.IsLoopback(IPAddress.Parse(c.Remote))).GroupBy(c => $"{c.Remote}:{c.RemotePort}").Select(x => Remote(x.First())).Take(4).ToList();
-                t.Add(Owner(g.First()), g.Count(), remotes.Count > 0 ? string.Join(" ", remotes) : "(loopback only)");
+                var ends = g.Where(c => !IPAddress.IsLoopback(IPAddress.Parse(c.Remote))).GroupBy(c => $"{c.Remote}:{c.RemotePort}").ToList();
+                t.Add(Owner(g.First()), g.Count(), ends.Count > 0 ? string.Join(" ", ends.Take(4).Select(x => Remote(x.First()))) + (ends.Count > 4 ? $" +{ends.Count - 4} more" : "") : "(loopback only)");
             }
 
             if (t.Count > 0) ctx.Out.Write(t.ToString());
+            if (owners.Count > 25) ctx.Out.WriteLine($"… {owners.Count - 25} more processes with {owners.Skip(25).Sum(g => g.Count())} connections not shown: {Format.Clip(string.Join(", ", owners.Skip(25).Select(g => Owner(g.First()))), 400)}");
         }
 
         var udp = all.Count(c => c.Proto.StartsWith("udp", StringComparison.Ordinal));
@@ -189,6 +201,8 @@ internal static class NetTools
         if (named) ctx.Out.WriteLine("(name) = from this PC's DNS cache: a name looked up recently that resolved to that address (+N: more names share it). No name: not in the cache, or a literal address.");
         return Task.FromResult(0);
     }
+
+    private static string Tried((IPAddress address, SocketError? error) x) => $"{x.address} {x.error?.ToString() ?? "timeout (5s)"}";
 
     private static async Task<int> CheckAsync(ToolContext ctx, List<string> endpoints)
     {
@@ -206,9 +220,9 @@ internal static class NetTools
         {
             var spec = ep.Contains("://", StringComparison.Ordinal) && Uri.TryCreate(ep, UriKind.Absolute, out var uri) ? $"{uri.Host}:{uri.Port}" : ep;
             var i = spec.LastIndexOf(':');
-            if (i <= 0 || !int.TryParse(spec[(i + 1)..], out var port))
+            if (i <= 0 || !int.TryParse(spec[(i + 1)..], out var port) || port is < 1 or > 65535)
             {
-                ctx.Out.WriteLine($"{ep}: expected host:port");
+                ctx.Out.WriteLine($"{ep}: expected host:port, with a port from 1 to 65535");
                 failed++;
                 continue;
             }
@@ -227,26 +241,44 @@ internal static class NetTools
                 continue;
             }
 
+            // Every address is tried, IPv4 first, until one answers: a program gets through when one of them does.
             var dnsMs = sw.ElapsedMilliseconds;
-            var address = addresses.FirstOrDefault(x => x.AddressFamily == AddressFamily.InterNetwork) ?? addresses[0];
-            sw.Restart();
-            try
+            var open = false;
+            var tried = new List<(IPAddress address, SocketError? error)>(); // no error: it timed out
+            var spent = Stopwatch.StartNew();
+            foreach (var address in addresses.OrderBy(x => x.AddressFamily == AddressFamily.InterNetwork ? 0 : 1))
             {
-                using var c = new TcpClient(address.AddressFamily);
-                using var cts = CancellationTokenSource.CreateLinkedTokenSource(ctx.Ct);
-                cts.CancelAfter(5000);
-                await c.ConnectAsync(address, port, cts.Token);
-                ctx.Out.WriteLine($"{ep}: OK  {address} connect {sw.ElapsedMilliseconds}ms (dns {dnsMs}ms{(addresses.Length > 1 ? $", {addresses.Length} addresses" : "")})");
+                if (spent.Elapsed > TimeSpan.FromSeconds(15)) break;
+                sw.Restart();
+                try
+                {
+                    using var c = new TcpClient(address.AddressFamily);
+                    using var cts = CancellationTokenSource.CreateLinkedTokenSource(ctx.Ct);
+                    cts.CancelAfter(5000);
+                    await c.ConnectAsync(address, port, cts.Token);
+                    open = true;
+                    ctx.Out.WriteLine($"{ep}: OK  {address} connect {sw.ElapsedMilliseconds}ms (dns {dnsMs}ms{(addresses.Length > 1 ? $", {addresses.Length} addresses" : "")})" +
+                                      (tried.Count > 0 ? $"; NOT at {string.Join(", ", tried.Select(Tried))}" : ""));
+                    break;
+                }
+                catch (OperationCanceledException) when (!ctx.Ct.IsCancellationRequested)
+                {
+                    tried.Add((address, null));
+                }
+                catch (SocketException ex)
+                {
+                    tried.Add((address, ex.SocketErrorCode));
+                }
             }
-            catch (OperationCanceledException)
+
+            if (open) continue;
+            failed++;
+            var untried = addresses.Length > tried.Count ? $"; {addresses.Length - tried.Count} more addresses not tried (15s were over)" : "";
+            if (tried.All(x => x.error == null)) ctx.Out.WriteLine($"{ep}: TIMEOUT connecting to {string.Join(", ", tried.Select(x => x.address))} after 5s{(tried.Count > 1 ? " each" : "")} (filtered by a firewall, or host down){untried}");
+            else
             {
-                ctx.Out.WriteLine($"{ep}: TIMEOUT connecting to {address} after 5s (filtered by a firewall, or host down)");
-                failed++;
-            }
-            catch (SocketException ex)
-            {
-                ctx.Out.WriteLine($"{ep}: FAILED {address} {ex.SocketErrorCode}{(ex.SocketErrorCode == SocketError.ConnectionRefused ? " (host is up, nothing listens on that port)" : "")}");
-                failed++;
+                ctx.Out.WriteLine($"{ep}: FAILED {string.Join(", ", tried.Select(Tried))}" +
+                                  (tried.All(x => x.error == SocketError.ConnectionRefused) && untried.Length == 0 ? " (host is up, nothing listens on that port)" : tried.Any(x => x.error == SocketError.ConnectionRefused) ? " (refused = that host is up, nothing listens on that port there)" : "") + untried);
             }
         }
 

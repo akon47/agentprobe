@@ -57,6 +57,9 @@ internal static unsafe class PoolTags
         }
     }
 
+    /// <summary>A tag of one or two letters and spaces stands in nearly every file: it is not looked for.</summary>
+    public static bool Searchable(string tag) => tag.Length == 4 && tag.Trim().Length >= 3;
+
     /// <summary>
     /// Which of the given files contain each tag's four bytes (what Microsoft suggests doing with findstr): the
     /// likely owner of a tag. Stops at the time limit; <paramref name="searched"/> says how many files it got through.
@@ -67,7 +70,7 @@ internal static unsafe class PoolTags
         var maybe = new bool[65536]; // by the low 16 bits: most positions are ruled out without a lookup
         foreach (var t in tags)
         {
-            if (t.Length != 4 || t.Trim().Length < 3) continue; // a tag of spaces matches everywhere
+            if (!Searchable(t)) continue;
             var bytes = t.Select(c => (byte)c).ToArray();
             wanted[BitConverter.ToUInt32(bytes)] = t;
             maybe[BitConverter.ToUInt16(bytes)] = true;
