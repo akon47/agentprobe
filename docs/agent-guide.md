@@ -57,7 +57,7 @@ This is the short guide. Topics to read when you need them are listed at the end
 | What is using the CPU? The GPU? Which thread? | `top` (`--gpu`), `threads <pid>` (`--grep <name>`, `--by-name`) |
 | Is it frozen? Where is it stuck? | `windows` (NOT RESPONDING), `stacks <pid>` (what each thread waits for and who holds it; `! DEADLOCK`; .NET frames), then `dump <pid>` |
 | It hangs sometimes, when nobody looks? | `hangs on MyApp` (stacks and a dump, taken while it hangs), `hangs show 1` |
-| What happened just before it went wrong? | `blackbox on MyApp` (keeps the last 10 minutes; a crash or a hang saves them), `blackbox --at "14:32"`, `blackbox show 1` |
+| What happened just before it went wrong? | `blackbox on MyApp` (keeps the last 10 minutes; a crash or a hang saves them), `blackbox --at "14:32"`, `blackbox show 1` (`--at` there too) |
 | Does it make a sound? Does the picture stutter? | `audio MyApp --for 5s` (level, every break), `fps --window MyApp` (new pictures a second, every standstill), `fps --presents MyApp` (does the program itself draw evenly?) |
 | The person there can show how it happens | `learn on MyApp`, they do it, `learn off > steps.txt`, `run steps.txt --repeat 50` |
 | Somebody else has to look at it, or later | `bundle MyApp --logs <folder> --since 2h` (specs, crashes, logs, dumps, stacks, screens in one zip) |
@@ -564,7 +564,8 @@ nothing leaks. `top --gpu` gives what each card really holds (all processes) and
 growth and says "too early" before that. With named processes its event list holds those processes, what they
 started, any other process that ended with a crash code and any hang; starts and exits of unrelated processes are
 counted, and `watch --all-events` lists them. A crash shows by the exit code, which can only be read for processes
-the target may open: the report says how many exits it could not judge.
+the target may open: the report says how many exits it could not judge. A program that lived shorter than `--interval`
+may not have been seen at all: a report that saw nothing says so.
 
 What an action says changed is what was different about a second after it: the top-level windows, and the controls
 of the window acted on (the first 400; with more, only controls that read differently are reported, and the answer
@@ -602,7 +603,9 @@ With `--stacks` the report gives the top frames of the first throw of each: the 
 the .NET runtime when the exception is thrown, and named when you ask for the report, by reading the live process
 (paused for the time the answer gives). A process that has ended by then can no longer have its frames named.
 When the first line of the report says INCOMPLETE, events were dropped and failures may be missing: trace one process
-or fewer kinds. A new `trace start` ends the running trace.
+or fewer kinds. A new `trace start` ends the running trace. Messages of one exception that differ only in numbers are one
+line, which says how many there are (`--grep` finds each). Without administrator rights a .NET process that does not answer
+(frozen, stopped by a debugger, another user's) is named with the reason: its exceptions are missing, not absent.
 Trace events come about a second after they happen, and a .NET runtime takes the trace a moment after `trace start`:
 for the processes named in `trace start`, the report says when the first exception of each was thrown. An exception
 you caused before that time may not have been seen: cause it again. An async method throws an exception again at
