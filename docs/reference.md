@@ -144,7 +144,7 @@ To see whether it runs on a PC without your tools and runtimes, share another PC
   - `--measure`: how long until the first window, until it takes input, until the CPU settles
   - the whole output is kept for the last 10 jobs that ended
 - **`close`**: ends an app as its X button does and waits for it: its exit code, or the question it asks with its text, or that it hid itself and runs on
-- **`wait`** for a process, window, port, file, log line, idle CPU or a control of a window (`wait --restart MyApp` for an app that restarts itself after an update; a window that is there but disabled under a dialog, and a program that does not end because it waits at one, are said with what the dialog says)
+- **`wait`** for a process, window, port, file, log line, idle CPU or a control of a window (`wait --restart MyApp` for an app that restarts itself after an update; a window that is there but disabled under a dialog, and a program that does not end because it waits at one, are said with what the dialog says). Program names must match exactly; a similar one is named in the answer
 - **`expect`**: the same conditions, except `--restart`, as a one-line assertion
 - **`run`**: a file of commands as one command: quiet when all went well, the failed step with evidence when not; `--repeat 200` runs it until a round fails, `--on PC1,PC2` on several PCs at once, side by side
 - **`freeze`**: suspend a process for a test, so the other side meets a real hang; resumed after `--for`, at `--off` or at the end of the session
@@ -179,13 +179,13 @@ If agentprobe itself is killed, `freeze` and `limit` have no chance to be put ba
 - **`top`**: CPU and GPU now; `--gpu` adds the video memory each process holds and what each card really holds, and marks a process whose counter is above that
 - **`proc`**: also UAC virtualization, DPI awareness, video memory; `--env` the environment the process has now
 - **`threads`**: CPU per thread, wait reason, name, creation time, start module; threads per name
-- **`stacks`**: call stacks of a live process, identical ones grouped; .NET frames read from the runtime; who waits for whom, from Windows' wait chains and the .NET locks, and a DEADLOCK line when threads wait for each other; `--sample 10s`: the share of CPU time of each function
-- **`hangs`**: takes the stacks and a dump the moment a window stops responding
+- **`stacks`**: call stacks of a live process, identical ones grouped; .NET frames read from the runtime; who waits for whom, from Windows' wait chains and the .NET locks, and a DEADLOCK line when threads wait for each other; `--sample 10s`: the share of processor time of each function, and what share the table leaves out
+- **`hangs`**: takes the stacks and a dump the moment a window stops responding; not for a window thread that waits in a .NET lock or Task (`stacks` shows that)
 - **`blackbox`**: a flight recorder: load, windows, starts, exits and errors of the last minutes, kept by itself when something crashes or hangs; `blackbox show --at 14:03` shows what was around that time
 - **`modules`**: loaded DLLs, versions, paths; `--diff <other pid>`: what two processes do not have in common
 - **`handles`**: by type, and what grew; `--names` what they refer to: files, registry keys, named objects, pipes, sockets, ended child processes still held; `--gdi` GDI objects by kind
 - **`vmmap`**: which kind of memory grows: heaps, stacks, images, mapped files; `--strings` the text in a process's memory that matches a pattern
-- **`heap`**: .NET objects by type, only the reachable ones on request, the window objects that are still alive and how many of them are shown, the chain of references that keeps one alive, which types have more objects than before (`--save`, `--diff`), and the values in an object's fields; read on the tested PC from a snapshot
+- **`heap`**: .NET objects by type, only the reachable ones on request, the window objects that are still alive and how many of them are shown, the chain of references that keeps one alive, which types have more objects than before (`--save`, `--diff`), and the values in an object's fields; read on the tested PC from a snapshot. In .NET Framework apps, objects held only by a local variable can be missing
 - **`dump`**: small or full memory dump, fetched to your PC or kept there; `dump --analyze` reads a dump where it lies: the exception, its thread and stack, the .NET exception with its inner exceptions
 - **`stacks --symbols <build folder>`** names the app's frames with function, file and line from the PDBs on your PC
 - **`counters`**: what a .NET Core process reports about itself: heap, garbage collections, thread pool, exceptions, requests; no administrator rights
@@ -208,7 +208,7 @@ If agentprobe itself is killed, `freeze` and `limit` have no chance to be put ba
 
 - **`compare <pc> local`**: differences in OS, drivers, runtimes, environment, PATH, installed programs, services, files
 - **`envsnap --save/--diff`**: what an installer or update changed
-- **`deps`**: missing DLLs, x86/x64 mismatch, missing exports, missing .NET runtime, and for a .NET app what its host needs: its DLL, `.deps.json` and the files that lists; `deps --run` starts it once with the host's tracing on and says why the host gave up
+- **`deps`**: missing DLLs, x86/x64 mismatch, missing exports, missing .NET runtime, and for a .NET app what its host needs: its DLL, `.deps.json` and the files that lists; `deps --run` starts it once with the host's tracing on and says why the host gave up. It searches as Windows does, and checks the runtime of single-file apps too
 
 ### Logs
 
