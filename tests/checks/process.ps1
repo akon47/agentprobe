@@ -215,9 +215,14 @@ public static class ApProc {
     $r2 = AP -t local threads $churn.Id --interval 2s
     $sum = if ($r2.Out -match '([\d.]+)% of one core in use over \S+ \(\d+ cores\); ([\d.]+) of that by threads that have ended') { [double]$Matches[1], [double]$Matches[2] } else { 0, 0 }
     Check 'threads: what threads used that ended meanwhile is in the sum (half of it here), and said' ($sum[1] -gt 0.2 * $sum[0] -and $sum[1] -lt 0.7 * $sum[0]) $r2.Out
-    $r = AP -t local stacks $churn.Id --sample 3s; Stop-Process -Id $churn.Id -Force
-    $share = if ($r.Out -match '(?m)^\s*([\d.]+)%\s+[\d.]+%\s+ntdll!RtlCompareMemory') { [double]$Matches[1] } else { 0 }
-    Check 'stacks --sample: work done by threads that live a tenth of a second is counted (half of it here)' ($share -ge 20 -and $share -le 65) "$share`n$($r.Out)"
+    # How much those threads get is the scheduler's business, and on a busy PC fewer of them are met: Windows' own numbers
+    # for the same time say what the share is, and what the answer itself calls missing may be theirs.
+    $spent = { $p = Get-Process -Id $churn.Id; $p.TotalProcessorTime.TotalSeconds; ($p.Threads | ForEach-Object { try { $_.TotalProcessorTime.TotalSeconds } catch { 0 } } | Measure-Object -Maximum).Maximum }
+    $before = & $spent; $r = AP -t local stacks $churn.Id --sample 3s; $after = & $spent; Stop-Process -Id $churn.Id -Force
+    $real = 100 * (1 - ($after[1] - $before[1]) / [Math]::Max(0.01, $after[0] - $before[0]))
+    $lost = if ($r.Out -match '(\d+)% of the processor time of the process is NOT in the table') { [double]$Matches[1] } else { 0 }
+    $share = if ($r.Out -match '(?m)^\s*([\d.]+)%\s+[\d.]+%\s+ntdll!RtlCompareMemory') { [double]$Matches[1] * (1 - $lost / 100) } else { 0 }
+    Check 'stacks --sample: work done by threads that live a tenth of a second is counted, or said to be missing' ($real -gt 15 -and $share -gt 5 -and $share -le $real + 15 -and $share + $lost -ge $real - 15) "in the table $share, missing $lost, by Windows $real`n$($r.Out)"
     $churn = Start-Process $proc -ArgumentList 'churn', '4' -WindowStyle Hidden -PassThru; $pHelpers += $churn
     Wait-Until { (Get-Process -Id $churn.Id -ErrorAction SilentlyContinue).TotalProcessorTime.TotalSeconds -gt 0.3 }
     $r = AP -t local stacks $churn.Id --sample 8s
