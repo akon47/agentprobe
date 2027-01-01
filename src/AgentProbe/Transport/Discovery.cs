@@ -311,17 +311,6 @@ internal static class Discovery
             // console would act on (an escape sequence could hide or rewrite the line), no room to set text out
             // in columns, and nothing that reads as a key next to the real one.
             if (port is < 1 or > 65535 || !System.Text.RegularExpressions.Regex.IsMatch(fp, @"\A[0-9A-F]{4}(-[0-9A-F]{4}){3}\z")) return null;
-            static string Plain(string? text)
-            {
-                var clean = new string((text ?? "").Where(c => char.IsLetterOrDigit(c) || c is '-' or '_' or '.' or ' ').Take(40).ToArray());
-
-                // Four groups of four, as a key is written. A letter of another script counts as a hex digit: some look the same.
-                const string digit = @"[0-9A-Fa-f\u0080-\uFFFF]";
-                clean = System.Text.RegularExpressions.Regex.Replace(clean, $"{digit}{{4}}(?:[-_. ]+{digit}{{4}}){{3}}", " ");
-                clean = System.Text.RegularExpressions.Regex.Replace(clean, " {2,}", " ").Trim();
-                return clean.Length > 0 ? clean : "?";
-            }
-
             return new ControllerInfo
             {
                 Name = Plain(d.GetValueOrDefault("name")),
@@ -334,6 +323,18 @@ internal static class Discovery
         {
             return null;
         }
+    }
+
+    /// <summary>A name that another PC gives itself, as it may be shown to a person (see above).</summary>
+    internal static string Plain(string? text)
+    {
+        var clean = new string((text ?? "").Where(c => char.IsLetterOrDigit(c) || c is '-' or '_' or '.' or ' ').Take(40).ToArray());
+
+        // Four groups of four, as a key is written. A letter of another script counts as a hex digit: some look the same.
+        const string digit = @"[0-9A-Fa-f\u0080-\uFFFF]";
+        clean = System.Text.RegularExpressions.Regex.Replace(clean, $"{digit}{{4}}(?:[-_. ]+{digit}{{4}}){{3}}", " ");
+        clean = System.Text.RegularExpressions.Regex.Replace(clean, " {2,}", " ").Trim();
+        return clean.Length > 0 ? clean : "?";
     }
 
     /// <summary>Controller side: answers probes until cancelled.</summary>

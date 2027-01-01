@@ -35,9 +35,12 @@ internal sealed partial class ShareHost
     private byte[]? _trustedKey;
     private IPEndPoint? _lastEndpoint;
     private string _controllerName = "developer PC";
+    private bool _named; // that name came from the PC that proved the approved key, not from an answer on the network
+    private string? _callsItself; // what the answer said: for this window's "cannot connect to ..." only
     private int _ended;
     private bool _switchToDeveloper;
-    private bool _resumedAfterUpdate;
+    private string _resumedAfter = "reboot"; // or "update", "elevate" (see ResumeState.Reason)
+    private (string reason, TimeSpan validFor) _goesOnAs; // what the next instance was told of this session
     private volatile bool _connected; // a developer PC is connected right now
     private int _continueRunsAfter;
     private string? _handingOverTo; // the version a new instance of this exe is taking the session over as
@@ -275,7 +278,16 @@ internal sealed partial class ShareHost
         List<string>? resumedHistory = null;
         if (IsResume)
         {
-            var state = Resume.Take();
+            var state = Resume.Take(out var unreadable);
+            if (unreadable != null)
+            {
+                Console.WriteLine(Lang.T(
+                    $"The session from before could not be resumed: its state cannot be read ({unreadable}). It was left as it is. Start agentprobe here to share this PC again.",
+                    $"이전 세션을 이어 갈 수 없습니다. 저장된 상태를 읽을 수 없습니다 ({unreadable}). 그대로 두었습니다. 이 PC를 다시 공유하려면 agentprobe를 실행하세요."));
+                Program.HoldWindow();
+                return 1;
+            }
+
             if (state == null)
             {
                 Console.WriteLine(Lang.T("Nothing to resume (the previous session ended or expired).", "이어서 할 세션이 없습니다 (이전 세션이 끝났거나 만료됨)."));
@@ -288,9 +300,9 @@ internal sealed partial class ShareHost
             _trustedFingerprint = Identity.FingerprintOf(_trustedKey);
             if (IPAddress.TryParse(state.ControllerHost, out var ip)) _lastEndpoint = new IPEndPoint(ip, state.ControllerPort);
             workDir = Directory.Exists(state.WorkDir) ? state.WorkDir : null;
-            if (state.ControllerName.Length > 0) _controllerName = state.ControllerName;
+            if (state.ControllerName.Length > 0) (_controllerName, _named) = (state.ControllerName, true);
             resumedHistory = state.History;
-            _resumedAfterUpdate = state.Reason == "update";
+            if (state.Reason.Length > 0) _resumedAfter = state.Reason;
             _continueRunsAfter = state.LastRun;
             _minimized |= state.Minimized;
             ReadOnlyShare |= state.ReadOnly;
@@ -309,7 +321,7 @@ internal sealed partial class ShareHost
             _trustedKey = _identity.PublicKey;
             _trustedFingerprint = _identity.Fingerprint;
             _lastEndpoint = new IPEndPoint(IPAddress.Loopback, AppInfo.Port);
-            _controllerName = "this PC (-t local)"; // for the log
+            (_controllerName, _named) = ("this PC (-t local)", true); // for the log
         }
         else
         {
@@ -340,7 +352,7 @@ internal sealed partial class ShareHost
         if (!LocalSession.OtherKindRuns) Tools.TraceTools.TakeOverLeftovers(_runtime, IsResume);
         WatchLogoffAndShutdown();
         ConsoleLog.Start();
-        if (resumedHistory != null) _runtime.SeedHistory(resumedHistory, _resumedAfterUpdate ? "update" : "reboot");
+        if (resumedHistory != null) _runtime.SeedHistory(resumedHistory, _resumedAfter);
         if (_resumePaused)
         {
             _runtime.Paused = true; // paused before the restart: still paused
@@ -356,7 +368,7 @@ internal sealed partial class ShareHost
             if (!TargetScreen.Active) ConsoleLog.Write("  " + line[11..]);
         };
 
-        using var close = PosixSignalRegistration.Create(PosixSignal.SIGHUP, _ => End(false));
+        using var close = PosixSignalRegistration.Create(PosixSignal.SIGHUP, _ => End(false, soonGone: true));
         using var ctrlC = PosixSignalRegistration.Create(PosixSignal.SIGINT, _ => End(false));
         using var ctrlBreak = PosixSignalRegistration.Create(PosixSignal.SIGQUIT, _ => End(false)); // Ctrl+Break ends the process too
         using var term = PosixSignalRegistration.Create(PosixSignal.SIGTERM, _ => End(false));
@@ -364,7 +376,8 @@ internal sealed partial class ShareHost
 
         PrintBanner();
         if (!_local) KeepAwake(true); // a session forgotten on one's own PC must not keep it from sleeping
-        _runtime.Audit.Write(_local ? $"session on this PC started by {Environment.UserName} (-t local)" : _resumedAfterUpdate ? $"sharing resumed as agentprobe {AppInfo.Version} after an update"
+        _runtime.Audit.Write(_local ? $"session on this PC started by {Environment.UserName} (-t local)" : _resumedAfter == "update" ? $"sharing resumed as agentprobe {AppInfo.Version} after an update"
+            : _resumedAfter == "elevate" ? "sharing resumed with administrator rights"
             : IsResume ? "sharing resumed after reboot"
             : $"sharing started by {Environment.UserName}");
 
@@ -372,6 +385,7 @@ internal sealed partial class ShareHost
         _ = Task.Run(() =>
         {
             if (WorkFolders.RemoveLeftovers(workDirInUse) is { } removed) _runtime.Audit.Write(removed);
+            WorkFolders.RemoveOldTransfers();
         });
 
         var probing = _local ? Task.CompletedTask : Task.Run(() => Discovery.ProbeAsync(OnControllerSeen, _extraHosts, () => _connected, _stop.Token));
@@ -530,14 +544,15 @@ internal sealed partial class ShareHost
                 if (chosen == null) continue;
                 _trustedFingerprint = chosen.Fingerprint;
                 _lastEndpoint = chosen.Endpoint;
-                _controllerName = $"{chosen.Name} ({chosen.User})";
+                _callsItself = $"{chosen.Name} ({chosen.User})";
             }
 
             // The developer PC may have moved (DHCP): prefer where it answered a probe most recently.
-            // Its name in that answer is anybody's word until the PC at that address has proved the approved key:
-            // the banner and the `elevate` question must not carry what another host on the network says.
+            // Its name in that answer is anybody's word, also when the PC at that address proves the approved key (the
+            // answer may come from a host that passes the connection on): the banner and the `elevate` question carry
+            // the name that PC says itself once it is connected.
             var endpoint = _seen.TryGetValue(_trustedFingerprint, out var live) ? live.Endpoint : _lastEndpoint;
-            var liveName = live != null ? $"{live.Name} ({live.User})" : null;
+            if (live != null) _callsItself = $"{live.Name} ({live.User})";
             if (endpoint == null)
             {
                 await Task.Delay(1000, ct);
@@ -571,12 +586,11 @@ internal sealed partial class ShareHost
                 await using var channel = await HandshakeAsync(tcp.GetStream(), ct);
                 _trustedKey = channel.PeerPublicKey;
                 _lastEndpoint = endpoint;
-                if (liveName != null) _controllerName = liveName;
                 (announcedWaiting, wasConnected) = (false, true);
 
-                _runtime.Audit.Write($"connected to {_controllerName} at {endpoint.Address}  key {channel.PeerFingerprint}");
+                _runtime.Audit.Write($"connected to {(_named ? _controllerName : "the approved developer PC")} at {endpoint.Address}  key {channel.PeerFingerprint}");
                 ShowBadge();
-                var session = new TargetSession(channel, _runtime, _controllerName, a => Badge.SetDetail(DateTime.Now.ToString("HH:mm:ss") + "  " + a));
+                var session = new TargetSession(channel, _runtime, () => _controllerName, a => Badge.SetDetail(DateTime.Now.ToString("HH:mm:ss") + "  " + a), Greeted);
                 _connected = true;
                 StartScreen();
                 MinimizeOnce();
@@ -610,15 +624,40 @@ internal sealed partial class ShareHost
                 if (!announcedWaiting)
                 {
                     var why = ex is OperationCanceledException ? Lang.T("it did not answer in time", "제때 응답하지 않음") : ex.GetBaseException().Message.TrimEnd('.');
+                    var name = _named ? _controllerName : _callsItself ?? _controllerName;
                     Console.WriteLine(wasConnected
-                        ? Lang.T($"  Waiting for {_controllerName} to come back... ({why})", $"  {_controllerName}이(가) 다시 연결되기를 기다리는 중... ({why})")
-                        : Lang.T($"  Cannot connect to {_controllerName}: {why}. Trying again...", $"  {_controllerName}에 연결할 수 없습니다: {why}. 다시 시도하는 중..."));
+                        ? Lang.T($"  Waiting for {name} to come back... ({why})", $"  {name}이(가) 다시 연결되기를 기다리는 중... ({why})")
+                        : Lang.T($"  Cannot connect to {name}: {why}. Trying again...", $"  {name}에 연결할 수 없습니다: {why}. 다시 시도하는 중..."));
                     announcedWaiting = true;
                 }
             }
 
             await Task.Delay(2000, ct);
         }
+    }
+
+    /// <summary>The connected PC has said its name (null: an older version, which does not).</summary>
+    private void Greeted(Dictionary<string, string>? hello)
+    {
+        if (_local) return;
+        if (hello != null && Discovery.Plain(hello.GetValueOrDefault("name")) is { Length: > 0 } said)
+        {
+            var name = $"{said} ({Discovery.Plain(hello.GetValueOrDefault("user"))})";
+            if (_named && name == _controllerName) return;
+            (_controllerName, _named) = (name, true);
+            _runtime.Audit.Write($"the developer PC connected now is {name}");
+        }
+        else if (!_named && _callsItself != null)
+        {
+            _controllerName = _callsItself + Lang.T(", name not confirmed", ", 확인되지 않은 이름");
+            _runtime.Audit.Write($"the developer PC connected now is said to be {_callsItself}: an older agentprobe there, which does not confirm it");
+        }
+        else
+        {
+            return;
+        }
+
+        ShowBadge();
     }
 
     private async Task<SecureChannel> HandshakeAsync(NetworkStream stream, CancellationToken ct)
@@ -862,6 +901,7 @@ internal sealed partial class ShareHost
                 : Lang.T("  == Resumed. ==", "  == 다시 받습니다. =="));
         }
 
+        SaveForNextInstance(); // a pause holds also when it comes after the reboot was asked for
         if (_connected) ShowBadge();
     }
 
@@ -938,10 +978,37 @@ internal sealed partial class ShareHost
         return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(guid + "|" + Environment.UserName)), 0, 8);
     }
 
+    private readonly object _saving = new();
+
+    /// <summary>A reboot or a new instance is on its way: what has come since that was prepared (a pause, more commands) has to go along.</summary>
+    private void SaveForNextInstance()
+    {
+        lock (_saving)
+        {
+            if (!_runtime.RebootPending && _handingOverTo == null) return;
+            if (!Resume.Update(ResumeStateFor(_goesOnAs.reason, _goesOnAs.validFor))) _runtime.Audit.Write("what the session resumes from could not be written again: it goes on as it was when the restart was asked for" + (_runtime.Paused ? ", NOT paused" : ""));
+        }
+    }
+
+    /// <summary>
+    /// What this session changed or left running in the background cannot be followed by the next instance, so it is put
+    /// back and stopped now rather than left behind. Returns what, for the answer.
+    /// </summary>
+    private List<string> PutBackForNextInstance()
+    {
+        var waits = _runtime.UndoWaitsForJobs;
+        var reverted = _runtime.RunUndo();
+        var running = _runtime.Jobs.List().Count(j => j.ExitCode == null) + _runtime.Commands.Keys.Count(r => r.Tool is not ("selfupdate" or "elevate"));
+        if (waits && running > 0) reverted.Add($"{running} command{(running == 1 ? "" : "s")} or job{(running == 1 ? "" : "s")} still running: what writes those settings there may write them AGAIN");
+        reverted.AddRange(_runtime.StopCaptures());
+        return reverted;
+    }
+
     /// <summary>What the next instance needs to carry this session on without asking the person again.</summary>
     private ResumeState ResumeStateFor(string reason, TimeSpan validFor)
     {
         if (_trustedKey == null || _lastEndpoint == null) throw new InvalidOperationException("not connected");
+        _goesOnAs = (reason, validFor);
         return new ResumeState
         {
             Reason = reason,
@@ -990,11 +1057,7 @@ internal sealed partial class ShareHost
             throw new InvalidOperationException($"the exe was replaced with {version}, but the new instance could not be started ({ex.Message}). This session continues on {AppInfo.Version}; the new version is used the next time agentprobe is started here.");
         }
 
-        // What this session changed or left running in the background (crash-dump capture, a trace, a watch, a
-        // debug-output capture) cannot be followed by the new instance, so it is reverted and stopped now rather
-        // than left behind.
-        var reverted = _runtime.RunUndo();
-        reverted.AddRange(_runtime.StopCaptures());
+        var reverted = PutBackForNextInstance();
         _handingOverTo = version;
         _runtime.Audit.Write($"updating agentprobe {AppInfo.Version} -> {version} on request of {_controllerName}; the session continues in a new window");
         _ = Task.Run(async () =>
@@ -1064,7 +1127,7 @@ internal sealed partial class ShareHost
             return (5, "the person at the target refused. Nothing was changed.");
         }
 
-        var state = ResumeStateFor("update", TimeSpan.FromMinutes(5));
+        var state = ResumeStateFor("elevate", TimeSpan.FromMinutes(5));
         try
         {
             Resume.Register(state, autostart: false);
@@ -1079,8 +1142,7 @@ internal sealed partial class ShareHost
             return refused ? (5, "Windows' question was answered with No at the target. Nothing was changed.") : (1, $"Windows did not start it with administrator rights: {ex.Message}. Nothing was changed.");
         }
 
-        var reverted = _runtime.RunUndo();
-        reverted.AddRange(_runtime.StopCaptures());
+        var reverted = PutBackForNextInstance();
         _handingOverTo = AppInfo.Version;
         _runtime.Audit.Write($"going on with administrator rights, allowed by the person at this PC; the session continues in a new window");
         _ = Task.Run(async () =>
@@ -1106,8 +1168,11 @@ internal sealed partial class ShareHost
         var how = Resume.Register(ResumeStateFor("", TimeSpan.FromHours(24)));
 
         // Settings this session changed (crash-dump capture, a running trace) cannot be tracked across a reboot,
-        // so they are reverted now rather than left behind. They can be turned on again afterwards.
+        // so they are reverted now rather than left behind. They can be turned on again afterwards. Where settings were
+        // remembered (`keep`) what runs is ended first, as at the end of the session: it would write them again.
+        var ended = _runtime.UndoWaitsForJobs ? _runtime.StopWork() : [];
         var reverted = _runtime.RunUndo();
+        if (ended.Count > 0) reverted.Add("ended first, as it could have written the settings again: " + string.Join(", ", ended));
 
         _runtime.RebootPending = true;
         var attempt = Interlocked.Increment(ref _rebootAttempt);
@@ -1121,9 +1186,14 @@ internal sealed partial class ShareHost
                 await Task.Delay(5000);
                 if (_runtime.RebootDeadlineUtc is { } deadline && DateTime.UtcNow > deadline)
                 {
-                    _runtime.RebootPending = false;
-                    Resume.Unregister();
-                    _runtime.Audit.Write("the requested reboot did not happen; the resume entry was removed");
+                    string? left;
+                    lock (_saving)
+                    {
+                        _runtime.RebootPending = false;
+                        left = Resume.Unregister();
+                    }
+
+                    _runtime.Audit.Write("the requested reboot did not happen; the resume entry was " + (left == null ? "removed" : $"NOT removed: {left}"));
                 }
             }
         });
@@ -1163,9 +1233,11 @@ internal sealed partial class ShareHost
 
     /// <summary>Ends sharing: kill what we started, remove the workspace and any autostart. Runs once.</summary>
     /// <param name="windowsIsEnding">Windows said that it is logging the person off or shutting down.</param>
-    private void End(bool removeExe, bool askedToEnd = false, bool windowsIsEnding = false)
+    /// <param name="soonGone">The window was closed: Windows ends this process about five seconds later, done or not.</param>
+    private void End(bool removeExe, bool askedToEnd = false, bool windowsIsEnding = false, bool soonGone = false)
     {
         if (Interlocked.Exchange(ref _ended, 1) != 0) return;
+        if (windowsIsEnding || soonGone) _runtime.EndsUtc = DateTime.UtcNow.AddSeconds(5);
         Tools.InspectTools.ResumeAllPaused(ending: true); // a program that is being read just now must not stay suspended
         TargetScreen.Stop();
         Badge.Hide();
@@ -1177,12 +1249,17 @@ internal sealed partial class ShareHost
         {
             // A new instance of the updated exe is waiting to carry the session on: leave the workspace and its state to it.
             _runtime.Audit.Write($"restarting as agentprobe {_handingOverTo}");
+            SaveForNextInstance();
+            PutBackForNextInstance(); // what was changed since the restart was asked for
             _runtime.LeaveWorkDir();
         }
         else if (_runtime.RebootPending && (windowsIsEnding || Native.Win32.GetSystemMetrics(0x2000) != 0)) // SM_SHUTTINGDOWN
         {
             // Windows is going down for the reboot we were asked for: keep the workspace and the resume entry.
             _runtime.Audit.Write("rebooting; will resume after logon");
+            SaveForNextInstance();
+            if (_runtime.UndoWaitsForJobs) _runtime.StopWork();
+            PutBackForNextInstance(); // what was changed since the reboot was asked for
             _runtime.LeaveWorkDir();
         }
         else
@@ -1190,9 +1267,20 @@ internal sealed partial class ShareHost
             // Also when a reboot was asked for and Windows is not going down: the person closed this window (or
             // pressed Ctrl+C) before it happened, perhaps after cancelling it. Whoever ends sharing by hand must not
             // find it back at the next logon without having been asked.
-            _runtime.Audit.Write(_runtime.RebootPending ? "sharing stopped before the requested reboot happened; the resume entry was removed, so it does not come back after a reboot" : "sharing stopped");
+            string? left = null;
+            var pending = _runtime.RebootPending;
+            if (!_local) // that of a PC shared with another one at the same time is not ours
+            {
+                lock (_saving)
+                {
+                    _runtime.RebootPending = false;
+                    left = Resume.Unregister();
+                }
+            }
+
+            _runtime.Audit.Write((pending ? "sharing stopped before the requested reboot happened" + (left == null ? "; the resume entry was removed, so it does not come back after a reboot" : "") : "sharing stopped") +
+                                 (left != null ? $"; NOT removed, so it may come back by itself at the next logon: {left}" : ""));
             _runtime.Cleanup();
-            if (!_local) Resume.Unregister(); // that of a PC shared with another one at the same time is not ours
             if (removeExe)
             {
                 TargetIdentity.Forget();
@@ -1215,7 +1303,21 @@ internal sealed partial class ShareHost
     }
 
     /// <summary>A test PC that falls asleep mid-session looks like a hang, so keep it awake while sharing.</summary>
-    private static void KeepAwake(bool on) => SetThreadExecutionState(on ? 0x80000001u : 0x80000000u); // ES_CONTINUOUS | ES_SYSTEM_REQUIRED
+    private static void KeepAwake(bool on)
+    {
+        // Windows keeps the request for the thread that made it, and takes it back only from there: a thread of its own.
+        Interlocked.Exchange(ref _awake, null)?.Set();
+        if (!on) return;
+        var until = _awake = new ManualResetEventSlim();
+        new Thread(() =>
+        {
+            SetThreadExecutionState(0x80000001u); // ES_CONTINUOUS | ES_SYSTEM_REQUIRED
+            until.Wait();
+            SetThreadExecutionState(0x80000000u);
+        }) { IsBackground = true, Name = "keep awake" }.Start();
+    }
+
+    private static ManualResetEventSlim? _awake;
 
     [LibraryImport("kernel32.dll")]
     private static partial uint SetThreadExecutionState(uint flags);

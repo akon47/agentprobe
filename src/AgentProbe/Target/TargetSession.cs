@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.IO.Compression;
+using System.Security.AccessControl;
 using System.Threading.Channels;
 using AgentProbe.Tools;
 using AgentProbe.Transport;
@@ -8,7 +9,8 @@ using AgentProbe.Util;
 namespace AgentProbe.Target;
 
 /// <summary>One live connection to a developer PC: receives requests, runs tools, streams results back.</summary>
-internal sealed class TargetSession(SecureChannel channel, TargetRuntime runtime, string controllerName, Action<string> activity)
+/// <param name="greeted">Called with the first thing the developer PC sends: how it calls itself, or null when it is an older version that does not say. The name comes from the PC that has proved its key, over the encrypted connection.</param>
+internal sealed class TargetSession(SecureChannel channel, TargetRuntime runtime, Func<string> controllerName, Action<string> activity, Action<Dictionary<string, string>?> greeted)
 {
     private readonly ConcurrentDictionary<int, CancellationTokenSource> _running = new();
     private readonly ConcurrentDictionary<int, Upload> _uploads = new();
@@ -27,16 +29,32 @@ internal sealed class TargetSession(SecureChannel channel, TargetRuntime runtime
         await channel.SendAsync(new Msg { Type = "hello", Info = hello }, ct);
         using var statCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         _ = Task.Run(() => SendStatsAsync(statCts.Token), CancellationToken.None);
+        var first = true;
         try
         {
             while (await channel.ReceiveAsync(ct) is { } frame)
             {
+                if (first) greeted(frame.Message is { Type: "hello" } hi ? hi.Info : null);
+                first = false;
                 if (frame.Message is { } m)
                 {
                     switch (m.Type)
                     {
                         case "run":
-                            _ = Task.Run(() => HandleRunAsync(m), CancellationToken.None);
+                            var stop = new CancellationTokenSource();
+                            _running[m.Id] = stop; // before anything else: a `cancel` can come right behind it
+                            _ = Task.Run(async () =>
+                            {
+                                try
+                                {
+                                    await HandleRunAsync(m, stop);
+                                }
+                                finally
+                                {
+                                    _running.TryRemove(m.Id, out _);
+                                    stop.Dispose();
+                                }
+                            }, CancellationToken.None);
                             break;
                         case "cancel":
                             if (_running.TryGetValue(m.Id, out var cts))
@@ -139,7 +157,7 @@ internal sealed class TargetSession(SecureChannel channel, TargetRuntime runtime
     private const string PausedText = "paused by the person at the target: they have paused remote commands in agentprobe's window on that PC (Enter there resumes). " +
                                       "Nothing was run. Commands and jobs that were already running go on. Ask the user before trying again.";
 
-    private async Task HandleRunAsync(Msg m)
+    private async Task HandleRunAsync(Msg m, CancellationTokenSource cts)
     {
         var args = m.Args ?? [];
         var tool = ToolRegistry.Find(m.Tool ?? "");
@@ -147,6 +165,15 @@ internal sealed class TargetSession(SecureChannel channel, TargetRuntime runtime
         {
             await TrySendAsync(new Msg { Type = "out", Id = m.Id, Err = true, Text = $"unknown command '{m.Tool}'. Run `agentprobe help`.\n" });
             await TrySendAsync(new Msg { Type = "exit", Id = m.Id, Code = 127 });
+            return;
+        }
+
+        // The developer PC checks this too, but with the options of its own version: a newer one lets pass what this one
+        // would ignore, or take the next word for the value of.
+        if (Controller.Cli.UnknownToTarget(tool, args) is { } unknown)
+        {
+            await TrySendAsync(new Msg { Type = "out", Id = m.Id, Err = true, Text = $"{Controller.Cli.UnknownOptionText(tool, unknown)} (agentprobe {AppInfo.Version} on the target says so.)\n" });
+            await TrySendAsync(new Msg { Type = "exit", Id = m.Id, Code = 2 });
             return;
         }
 
@@ -181,16 +208,15 @@ internal sealed class TargetSession(SecureChannel channel, TargetRuntime runtime
         // The developer PC asks for this, but the target decides: only read-only tools may run unlogged, so nothing
         // that changes this PC (exec, kill, input, files...) can ever be kept out of the activity log.
         var background = m.Background && !ToolPolicy.Acts(tool, args) && (tool.IsQuiet(args) || (tool.Name == "screenshot" && tool.Parse(args).Has("thumb")));
-        var record = background ? new RunRecord { Tool = tool.Name, Args = args } : runtime.NewRun(tool.Name, args, controllerName);
+        var record = background ? new RunRecord { Tool = tool.Name, Args = args } : runtime.NewRun(tool.Name, args, controllerName());
         if (!background)
         {
+            runtime.Commands[record] = cts;
             await TrySendAsync(new Msg { Type = "started", Id = m.Id, Code = record.No });
             if (!tool.IsQuiet(args)) runtime.Audit.Write($"#{record.No} {Format.Clip(record.CommandLine, 300)}", record.CommandLine);
             activity(Format.Clip(record.CommandLine, 70));
         }
 
-        using var cts = new CancellationTokenSource();
-        _running[m.Id] = cts;
         var sink = new OutputSink(this, m.Id, record);
         var undelivered = false;
         var ctx = new ToolContext
@@ -207,6 +233,7 @@ internal sealed class TargetSession(SecureChannel channel, TargetRuntime runtime
         {
             try
             {
+                cts.Token.ThrowIfCancellationRequested();
                 code = await tool.Run(ctx, args);
                 if (undelivered && code == 0) code = 1; // `result` and `history` must not call it a success
             }
@@ -228,16 +255,15 @@ internal sealed class TargetSession(SecureChannel channel, TargetRuntime runtime
             // A crash or hang that Windows logged since the last command is said now, whatever this command
             // was about: otherwise an agent only learns of it by asking (`crashes`) after every step.
             // Not after an answer meant to be read by a script as it is (`windows --hwnd`) or by the developer PC (the
-            // facts `compare` reads, the runs `report` makes a page of): they come with the next one.
-            if (!background && tool.Name is not ("envsnap" or "report" or "history" or "result" or "events" or "end" or "reboot" or "selfupdate") && !(tool.Name == "windows" && args.Contains("--hwnd")) && !(tool.Name == "stat" && args.Contains("--hashes")))
+            // facts `compare` reads, the runs `report` makes a page of), nor in one that nobody receives (cancelled, or the connection is gone): they come with the next one.
+            if (!background && _alive && !cts.IsCancellationRequested && tool.Name is not ("envsnap" or "report" or "history" or "result" or "events" or "end" or "reboot" or "selfupdate") && !(tool.Name == "windows" && args.Contains("--hwnd")) && !(tool.Name == "stat" && args.Contains("--hashes")))
             {
                 // On stdout: they are part of the answer, not errors. (Windows PowerShell 5.1 turns every stderr line
                 // of a program into an error record, which made each answer look like a failure.)
-                if (tool.Name is "crashes" or "triage") runtime.CrashesSeenUtc = DateTime.UtcNow; // those list them themselves
-                else CrashNotes.Report(runtime, ctx.Out);
+                CrashNotes.Report(runtime, ctx.Out, record.Output);
 
                 // And what the followed logs gained, and a window that stopped responding (with what it waits for).
-                SessionNotes.Report(runtime, ctx.Out, hangsShown: tool.Name is "stacks" or "windows" or "triage" or "freeze");
+                SessionNotes.Report(runtime, ctx.Out, tool.Name, record.Output);
                 if (tool.Name != "blackbox") Blackbox.Report(runtime, ctx.Out);
                 DeviceTools.Report(ctx.Out);
             }
@@ -247,6 +273,8 @@ internal sealed class TargetSession(SecureChannel channel, TargetRuntime runtime
         }
         finally
         {
+            runtime.Commands.TryRemove(record, out _);
+
             // Whatever happened above, the developer PC must hear that this command is over,
             // or its CLI would wait forever and history would show it as still running.
             record.ExitCode = code;
@@ -432,7 +460,7 @@ internal sealed class TargetSession(SecureChannel channel, TargetRuntime runtime
 
             // A push is part of what was done here: `history` lists it (with the developer PC's path, when that PC
             // says it), so that the commands of a session can be run again as steps.
-            _uploadRuns[m.Id] = runtime.NewRun("push", string.IsNullOrEmpty(m.Path) ? [m.Text ?? m.Name ?? "?"] : [m.Text ?? m.Name ?? "?", m.Path], controllerName);
+            _uploadRuns[m.Id] = runtime.NewRun("push", string.IsNullOrEmpty(m.Path) ? [m.Text ?? m.Name ?? "?"] : [m.Text ?? m.Name ?? "?", m.Path], controllerName());
             runtime.Audit.Write($"push {Format.Bytes(m.Size)} -> {dest}");
             activity("push " + Format.Clip(dest, 60));
         }
@@ -477,7 +505,7 @@ internal sealed class TargetSession(SecureChannel channel, TargetRuntime runtime
         }
         catch (OperationCanceledException)
         {
-            (text, code) = ("push cancelled while the folder was being unpacked: some of its files are there, some are not", 130);
+            (text, code) = (upload.IsFolder ? $"push cancelled while the folder was being unpacked: {upload.Progress}" : "push cancelled: nothing was stored", 130);
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
@@ -498,24 +526,29 @@ internal sealed class TargetSession(SecureChannel channel, TargetRuntime runtime
         await TrySendAsync(new Msg { Type = "exit", Id = id, Code = code });
     }
 
-    /// <summary>Receives a pushed file (or a zipped folder) into a temp file, then moves/extracts it into place.</summary>
+    /// <summary>Receives a pushed file (or a zipped folder) into a temp file, then writes/extracts it into place.</summary>
     private sealed class Upload
     {
         private readonly string _dest = "";
         private readonly bool _zip;
         private readonly string? _fileName;
-        private readonly string _temp = "";
-        private FileStream? _stream;
+        private FileStream? _stream; // in %TEMP%; Windows deletes the file when it is closed, also when this process is killed
         private string? _error;
         private long _bytes;
+        private int _sent, _written;
+        private string? _half; // the file that was being written when that failed
+
+        public bool IsFolder => _zip;
+
+        /// <summary>How far the unpacking of a folder came.</summary>
+        public string Progress => (_written == 0 ? "no file was replaced or added" : $"{_written} of its {_sent} files are there already, the others are as they were") + (_half != null ? $", except {_half}, which may be there in part" : "");
 
         public Upload(string dest, bool zip, string? fileName)
         {
             _dest = dest;
             _zip = zip;
             _fileName = fileName;
-            _temp = Path.Combine(Path.GetTempPath(), $"{AppInfo.Name}-up-{Guid.NewGuid():N}.tmp");
-            _stream = new FileStream(_temp, FileMode.Create, FileAccess.Write, FileShare.None, 1 << 16);
+            _stream = new FileStream(Path.Combine(Path.GetTempPath(), $"{AppInfo.Name}-up-{Guid.NewGuid():N}.tmp"), FileMode.Create, FileAccess.ReadWrite, FileShare.None, 1 << 16, FileOptions.DeleteOnClose);
         }
 
         private Upload(string error) => _error = error;
@@ -536,12 +569,10 @@ internal sealed class TargetSession(SecureChannel channel, TargetRuntime runtime
             }
         }
 
-        /// <exception cref="OperationCanceledException">Cancelled between two files of a folder.</exception>
+        /// <exception cref="OperationCanceledException">Cancelled between two files of a folder, or before a file was in its place.</exception>
         public (bool ok, string text) Finish(CancellationToken ct)
         {
-            _stream?.Dispose();
-            _stream = null;
-            if (_error != null)
+            if (_error != null || _stream == null)
             {
                 Abort();
                 return (false, "push failed: " + _error);
@@ -549,23 +580,22 @@ internal sealed class TargetSession(SecureChannel channel, TargetRuntime runtime
 
             try
             {
+                _stream.Flush();
+                _stream.Position = 0;
                 if (_zip)
                 {
                     // Say how many files were SENT. When the folder already had content the two are merged, and the
                     // folder's total is a different number: give both, each with its name.
                     var merged = Directory.Exists(_dest) && Directory.EnumerateFileSystemEntries(_dest).Any();
-                    int sent;
-                    using (var zip = ZipFile.OpenRead(_temp)) sent = zip.Entries.Count(e => !e.FullName.EndsWith('/') && !e.FullName.EndsWith('\\'));
+                    using var zip = new ZipArchive(_stream, ZipArchiveMode.Read, leaveOpen: true);
+                    _sent = zip.Entries.Count(e => !e.FullName.EndsWith('/') && !e.FullName.EndsWith('\\'));
                     Directory.CreateDirectory(_dest);
-                    List<string> scripts;
-                    using (var zip = ZipFile.OpenRead(_temp))
-                        scripts = zip.Entries.Where(e => IsPowerShellScript(e.FullName)).Select(e => Path.Combine(_dest, e.FullName)).ToList();
-                    Extract(ct);
+                    var scripts = zip.Entries.Where(e => IsPowerShellScript(e.FullName)).Select(e => Path.Combine(_dest, e.FullName)).ToList();
+                    Extract(zip, ct);
                     var marked = MarkUtf8(scripts);
-                    var files = sent == 1 ? "1 file" : $"{sent} files";
+                    var files = _sent == 1 ? "1 file" : $"{_sent} files";
                     if (!merged) return (true, $"pushed folder -> {_dest} ({files}, {Format.Bytes(_bytes)} zipped){marked}");
-                    var total = Directory.EnumerateFiles(_dest, "*", SearchOption.AllDirectories).Count();
-                    return (true, $"pushed folder -> {_dest} ({files} sent, {Format.Bytes(_bytes)} zipped; merged into the existing folder, which now holds {total} files){marked}");
+                    return (true, $"pushed folder -> {_dest} ({files} sent, {Format.Bytes(_bytes)} zipped; merged into the existing folder, which now holds {FolderHashes.CountFiles(_dest)}){marked}");
                 }
 
                 // Pushing a file onto an existing folder, or a path ending in a slash, drops it inside under its own
@@ -586,12 +616,12 @@ internal sealed class TargetSession(SecureChannel channel, TargetRuntime runtime
                 }
 
                 Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
-                File.Move(_temp, dest, overwrite: true);
+                PutInPlace(_stream, dest, ct);
                 return (true, $"pushed file -> {dest} ({Format.Bytes(_bytes)}{why}){(IsPowerShellScript(dest) ? MarkUtf8([dest]) : "")}");
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException)
             {
-                return (false, "push failed: " + ex.Message);
+                return (false, "push failed: " + ex.Message + (_written > 0 || _half != null ? $" The folder is NOT as it was: {Progress}." : ""));
             }
             finally
             {
@@ -599,11 +629,73 @@ internal sealed class TargetSession(SecureChannel channel, TargetRuntime runtime
             }
         }
 
+        /// <summary>
+        /// Writes a file in the folder it belongs in, and not by moving it there: a file that is moved keeps the
+        /// permissions of the folder it came from (%TEMP%). A new one gets those of its folder; one that is replaced
+        /// keeps its own, and is as it was until the new content is complete.
+        /// </summary>
+        private static void PutInPlace(Stream content, string dest, CancellationToken ct)
+        {
+            var replaces = File.Exists(dest);
+            var path = replaces ? $"{dest}.{AppInfo.Name}-{Guid.NewGuid().ToString("N")[..8]}" : dest;
+            var made = false;
+            try
+            {
+                using (var file = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.Read, 1 << 16))
+                {
+                    made = true;
+                    if (replaces) CopyPermissions(dest, path); // before anything is in it: who could not read the old file must not read this one either
+                    var buffer = new byte[1 << 20];
+                    for (int n; (n = content.Read(buffer)) > 0;)
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        file.Write(buffer, 0, n);
+                    }
+                }
+
+                if (!replaces) return;
+                File.Move(path, dest, overwrite: true);
+            }
+            catch
+            {
+                if (made) Discard(path);
+                throw;
+            }
+        }
+
+        /// <exception cref="IOException">They could not be kept: the file must not end up open to more, or to fewer, than before.</exception>
+        private static void CopyPermissions(string from, string to)
+        {
+            try
+            {
+                var wanted = new FileInfo(from).GetAccessControl(AccessControlSections.Access);
+                var has = new FileInfo(to).GetAccessControl(AccessControlSections.Access);
+                if (wanted.GetSecurityDescriptorSddlForm(AccessControlSections.Access) == has.GetSecurityDescriptorSddlForm(AccessControlSections.Access)) return;
+                has.SetSecurityDescriptorBinaryForm(wanted.GetSecurityDescriptorBinaryForm(), AccessControlSections.Access);
+                new FileInfo(to).SetAccessControl(has);
+            }
+            catch (Exception ex) when (ex is UnauthorizedAccessException or SystemException and not (OutOfMemoryException or IOException))
+            {
+                throw new IOException($"the permissions of {from} could not be kept ({ex.Message.TrimEnd('.')}). Nothing was replaced.", ex);
+            }
+        }
+
+        private static void Discard(string file)
+        {
+            try
+            {
+                File.Delete(file);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // best effort
+            }
+        }
+
         /// <summary>As ZipFile.ExtractToDirectory with overwriting, but it can be stopped between two files.</summary>
-        private void Extract(CancellationToken ct)
+        private void Extract(ZipArchive zip, CancellationToken ct)
         {
             var root = Path.GetFullPath(_dest).TrimEnd('\\') + "\\";
-            using var zip = ZipFile.OpenRead(_temp);
             foreach (var entry in zip.Entries)
             {
                 ct.ThrowIfCancellationRequested();
@@ -616,7 +708,17 @@ internal sealed class TargetSession(SecureChannel channel, TargetRuntime runtime
                 }
 
                 Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-                entry.ExtractToFile(path, overwrite: true);
+                try
+                {
+                    entry.ExtractToFile(path, overwrite: true);
+                }
+                catch (IOException ex) when (ex.HResult != unchecked((int)0x80070020)) // not when a program holds the file: then it is untouched
+                {
+                    _half = entry.FullName;
+                    throw;
+                }
+
+                _written++;
             }
         }
 
@@ -650,17 +752,7 @@ internal sealed class TargetSession(SecureChannel channel, TargetRuntime runtime
                     }
 
                     // Written next to it and moved over it: a write that fails leaves the pushed file as it came.
-                    var temp = file + ".bom-" + Guid.NewGuid().ToString("N")[..6];
-                    try
-                    {
-                        File.WriteAllBytes(temp, [0xEF, 0xBB, 0xBF, .. bytes]);
-                        File.Move(temp, file, overwrite: true);
-                    }
-                    finally
-                    {
-                        if (File.Exists(temp)) File.Delete(temp);
-                    }
-
+                    using (var content = new MemoryStream([0xEF, 0xBB, 0xBF, .. bytes])) PutInPlace(content, file, CancellationToken.None);
                     marked.Add(Path.GetFileName(file));
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -676,16 +768,16 @@ internal sealed class TargetSession(SecureChannel channel, TargetRuntime runtime
 
         public void Abort()
         {
-            _stream?.Dispose();
-            _stream = null;
             try
             {
-                if (_temp.Length > 0 && File.Exists(_temp)) File.Delete(_temp);
+                _stream?.Dispose();
             }
             catch (IOException)
             {
-                // best effort
+                // what was not written yet cannot be (a full disk); the file is gone all the same
             }
+
+            _stream = null;
         }
     }
 

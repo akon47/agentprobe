@@ -44,6 +44,9 @@ internal static partial class Cli
     /// </summary>
     private static readonly Dictionary<string, string[]> UnlistedOptions = new(StringComparer.OrdinalIgnoreCase)
     {
+        // Also what agentprobe sends by itself: the target refuses what is neither here nor in the usage (UnknownToTarget).
+        // A later version must not send a new one to an older target.
+        ["envsnap"] = ["tabs", "allow-missing"], // sent by `compare`
         ["screenshot"] = ["thumb"],      // the dashboard's preview
         ["trace"] = ["debug"],           // trace's own counters
         ["stacks"] = ["rva", "pdbs"],    // sent with --symbols and --ms-symbols
@@ -114,6 +117,21 @@ internal static partial class Cli
             var isOption = Util.ArgParser.IsOption(a) && (!afterOption || char.IsAsciiLetter(a.TrimStart('-').FirstOrDefault()));
             if (isOption && !known.Contains(name)) return a;
             afterOption = isOption && !a.Contains('=') && !TakesNoValue(tool, name);
+        }
+
+        return null;
+    }
+
+    /// <summary>The same as it is checked on the target, for a command that comes from a developer PC of another version. Of exec and start: the options that come before the command or the program.</summary>
+    internal static string? UnknownToTarget(Tool tool, IReadOnlyList<string> args)
+    {
+        if (!ExecLikeTools.Contains(tool.Name)) return UnknownOption(tool, args);
+        var known = OptionsOf(tool);
+        for (var i = 0; i < args.Count && args[i] is not ("--script" or "--as-file" or "--exe" or "--lnk" or "--"); i++)
+        {
+            if (!args[i].StartsWith("--", StringComparison.Ordinal)) return null; // the command itself
+            if (!known.Contains(args[i].Split('=', 2)[0])) return args[i];
+            if (args[i] is "--shell" or "--cwd" or "--timeout" or "--name" or "--env" or "--replace" or "--replace-wait") i++; // its value, which may begin with a dash
         }
 
         return null;
