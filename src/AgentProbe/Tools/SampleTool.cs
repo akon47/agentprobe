@@ -155,6 +155,7 @@ internal static partial class InspectTools
             if (NativeSamples(process, length, clocks, profile, wow, ctx.Ct, out how) is { } problem) return ctx.Fail($"stacks --sample: {problem}");
         }
 
+        if (Win32.HasEnded(process, out _) && clocks.Ended == 0) clocks.Look(); // it ended right after the last one
         var (used, over) = clocks.Time;
         var ended = clocks.Ended != 0 ? $"; then it ENDED (at {DateTime.FromFileTimeUtc(clocks.Ended).ToLocalTime().ToString("HH:mm:ss", System.Globalization.CultureInfo.InvariantCulture)})" : "";
         var cpu = used / (double)Math.Max(1, over.Ticks) * 100;

@@ -2849,10 +2849,17 @@ Write-Output 'script-done'
                     Copy-Item $lnk $menuLnk
                     $unLnk = Join-Path ([Environment]::GetFolderPath('Programs')) 'Uninstall ApVerify Probe App.lnk'
                     $sc2 = $shell.CreateShortcut($unLnk); $sc2.TargetPath = "$env:WINDIR\System32\where.exe"; $sc2.Save()
+                    # And one that only the list of installed programs knows, with a comma in its path and the number of its icon.
+                    $unKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\ApVerifyProbe'; $commaExe = "$work\Probe, Inc\ApVerifyProbe.exe"
+                    New-Item -ItemType Directory (Split-Path $commaExe) -Force | Out-Null; Copy-Item "$env:WINDIR\System32\winver.exe" $commaExe
+                    New-Item $unKey -Force | Out-Null; Set-ItemProperty $unKey DisplayName 'ApVerifyProbe'; Set-ItemProperty $unKey DisplayIcon "`"$commaExe`",0"
+                    $tr = (AP -t verify triage ApVerifyProbe).Out
+                    Check 'triage finds an installed program whose path has a comma in it' ($tr -match "(?m)^\s+found\s+$([regex]::Escape($commaExe))") $tr
+                    Remove-Item $unKey -Recurse -Force
                     $tr = (AP -t verify triage ApVerifyProbe).Out
                     Check 'triage for an app that is not running: where it may be installed and how to start it' ($tr -match "(?m)^process\s+'ApVerifyProbe' is NOT running" -and $tr -match "(?m)^\s+maybe\s+$([regex]::Escape("$env:WINDIR\System32\winver.exe"))\s+\(shortcut\)" -and $tr -match "start --lnk `"$([regex]::Escape($menuLnk))`"" -and $tr -match 'If winver\.exe above is the app') $tr
                     Check 'triage does not offer an uninstaller as the app' ($tr -notmatch 'Uninstall ApVerify' -and $tr -notmatch 'where\.exe') $tr
-                } finally { Remove-Item $menuLnk, $unLnk -Force -ErrorAction SilentlyContinue }
+                } finally { Remove-Item $menuLnk, $unLnk, 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\ApVerifyProbe' -Recurse -Force -ErrorAction SilentlyContinue }
                 $tr = (AP -t verify triage NoSuchAppForVerifyZz).Out
                 Check 'triage for a name nothing is installed under says that nothing was found' ($tr -match "'NoSuchAppForVerifyZz' is not running, and nothing by that name was found") $tr
 

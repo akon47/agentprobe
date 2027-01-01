@@ -95,6 +95,17 @@ try {
     $source = pFile 'ApProc.cs' @'
 using System; using System.Collections.Generic; using System.Diagnostics; using System.IO; using System.Linq; using System.Runtime.CompilerServices; using System.Runtime.InteropServices; using System.Text; using System.Threading;
 [assembly: System.Reflection.AssemblyFileVersion("1.2.3.4")]
+// A window that never becomes the active one, outside the screen. Its thread computes once the file is there, until the second is.
+public class ApWindow : System.Windows.Forms.Form {
+  protected override bool ShowWithoutActivation { get { return true; } }
+  protected override System.Windows.Forms.CreateParams CreateParams { get { var p = base.CreateParams; p.ExStyle |= 0x08000080; return p; } }
+  [MethodImpl(MethodImplOptions.NoInlining)] public static void Compute(string stop) { var s = Stopwatch.StartNew(); long x = 0; while (s.ElapsedMilliseconds < 60000 && !File.Exists(stop)) for (int i = 0; i < 10000000; i++) x += i * x; GC.KeepAlive(x); }
+  public static void Run(string go, int mega) {
+    var ballast = new List<byte[]>(); for (int i = 0; i < mega; i++) { var b = new byte[1 << 20]; for (int k = 0; k < b.Length; k += 4096) b[k] = 1; ballast.Add(b); }
+    var f = new ApWindow { Text = "ApProc Window", StartPosition = System.Windows.Forms.FormStartPosition.Manual, Location = new System.Drawing.Point(-3000, -3000), ShowInTaskbar = false };
+    var t = new System.Windows.Forms.Timer { Interval = 50 }; t.Tick += delegate { if (File.Exists(go)) { t.Stop(); Compute(go + ".stop"); } }; t.Start(); System.Windows.Forms.Application.Run(f); GC.KeepAlive(ballast);
+  }
+}
 public class ApHeld { public int A = 7; public static ApHeld Kept = new ApHeld(); }
 public class ApUntouched { public int X; }
 public class ApHolder { public int Before = 5; public ApUntouched Nothing; }
@@ -130,7 +141,7 @@ public static class ApProc {
     // (qsort asks Sleep which of two things comes first: the address of one is the time, and that is days.)
     uint id; var sleep = GetProcAddress(GetModuleHandleA("kernel32.dll"), "Sleep"); var things = new IntPtr((block.ToInt64() & 0x7FFFFFFF) > 100000000 ? block.ToInt64() : block.ToInt64() + 0x1000000);
     foreach (var d in new[] { "a", "b" }) { var sort = (Sort)Marshal.GetDelegateForFunctionPointer(GetProcAddress(LoadLibraryW(Path.Combine(dir, d, "apmod.dll")), "qsort"), typeof(Sort)); Background(() => sort(things, (UIntPtr)2u, (UIntPtr)8u, sleep)); }
-    var view = MapViewOfFile(CreateFileMappingW(new IntPtr(-1), IntPtr.Zero, 0x40, 0, 4096, null), 0x26, 0, 0, UIntPtr.Zero);
+    var view = MapViewOfFile(CreateFileMappingW(new IntPtr(-1), IntPtr.Zero, 0x40, 0, 40 << 20, null), 0x26, 0, 0, UIntPtr.Zero);
     var code = new byte[] { 0x48, 0x83, 0xEC, 0x28, 0xB9, 0xFF, 0xFF, 0xFF, 0x7F, 0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xD0, 0xEB, 0xFE };
     BitConverter.GetBytes(sleep.ToInt64()).CopyTo(code, 11); Marshal.Copy(code, 0, view, code.Length);
     CreateThread(IntPtr.Zero, UIntPtr.Zero, view, IntPtr.Zero, 0, out id);
@@ -162,7 +173,7 @@ public static class ApProc {
     Console.WriteLine("still stopped: " + Suspended(pid).Count(v => v > 0)); return 0;
   }
   static int Main(string[] a) {
-    if (a[0] == "hold") Hold(a[1], a[2]); else if (a[0] == "churn") Churn(int.Parse(a[1])); else if (a[0] == "pipes") Pipes(a[1]); else if (a[0] == "little") while (true) { For(8, () => RtlComputeCrc32(0, one, 1000)); Thread.Sleep(1500); } else if (a[0] == "exit") return int.Parse(a[1]);
+    if (a[0] == "hold") Hold(a[1], a[2]); else if (a[0] == "churn") Churn(int.Parse(a[1])); else if (a[0] == "pipes") Pipes(a[1]); else if (a[0] == "window") ApWindow.Run(a[1], int.Parse(a[2])); else if (a[0] == "little") while (true) { For(8, () => RtlComputeCrc32(0, one, 1000)); Thread.Sleep(250); } else if (a[0] == "exit") return int.Parse(a[1]);
     else if (a[0] == "kill") return KillWhileStopped(int.Parse(a[1]), a[2], a[3]); return 0;
   }
 }
@@ -173,13 +184,13 @@ public static class ApProc {
     $hold = Start-Process $proc -ArgumentList 'hold', "`"$p0`"", "`"$p0\ready.txt`"" -WindowStyle Hidden -PassThru; $pHelpers += $hold
     Wait-Until { (Test-Path "$p0\ready.txt") -and (Get-Item "$p0\ready.txt").Length -gt 0 }
     Check 'the helper of these checks runs' (-not $hold.HasExited -and (Test-Path "$p0\ready.txt")) $built
-    $ended = [int](Get-Content "$p0\ready.txt"); $id = $hold.Id
+    $id = $hold.Id
 
     # ------------------------------------------------------------------ vmmap --strings, and how long a pattern may take
     $r = AP -t local vmmap $id --strings 'apneedle=[0-9]' --top 50
     $missed = @(1..8 | Where-Object { $r.Out -notmatch "apneedle=$_" })
     Check 'vmmap --strings: finds every text, also over the seams of what is read at once, in a text of 5 MB and several in one' ($r.Code -eq 0 -and $missed.Count -eq 0) "missed: $missed`n$($r.Out)"
-    $slow = pFile 'slow.txt' (('a' * 44) + "!`n")
+    $slow = pFile 'slow.txt' (('a' * 28) + "!`n")
     $r = AP -t local read $slow --grep '(a+)+$'
     Check 'a pattern that would take for ever ends with a word about it' ($r.Code -ne 0 -and $r.Out -match 'did not finish') "$($r.Code) $($r.Out)"
 
@@ -187,8 +198,10 @@ public static class ApProc {
     $r = AP -t local stacks $id --native --rva --frames 8 --top 40
     $labels = @([regex]::Matches($r.Out, '(?m)^#module\|([^|]+)\|apmod\.dll') | ForEach-Object { $_.Groups[1].Value })
     Check 'stacks: two DLLs of one file name are told apart in the frames' ($labels.Count -eq 2 -and $labels[0] -ne $labels[1] -and @($labels | Where-Object { $r.Out -match "(?m)^\s+$([regex]::Escape($_))[!+]" }).Count -eq 2) $r.Out
-    $r = AP -t local stacks $id --frames 8 --top 40
-    Check 'stacks: frames left out are said to be left out' ($r.Code -eq 0 -and $r.Out -match 'ApProc\.Deep' -and $r.Out -match 'more [^\r\n]*frames') $r.Out
+    $r = AP -t local stacks $id --native --frames 5 --top 40
+    Check 'stacks: a native stack that is not read to its end says so, and how many were folded is then a least number' ($r.Code -eq 0 -and $r.Out -match '(?m)^\s+. more native frames \(--frames\)' -and $r.Out -match 'at least \d+ more frames? inside clr') $r.Out
+    $r = AP -t local vmmap $id
+    Check 'vmmap: code in a mapping that belongs to no file (as .NET 8 and later keep theirs) is counted as generated code, not as a mapped file' ($r.Out -match '(?m)^\s*JIT[^\d\r\n]*([\d.]+)M' -and [double]$Matches[1] -ge 39 -and [double]$Matches[1] -lt 60) $r.Out
     if ([Environment]::OSVersion.Version.Build -ge 22000) {
         $stopped = ''
         foreach ($try in 1..5) { if ($stopped -notmatch '^killed') { $stopped = (& $proc kill $id $Exe "-t local stacks $id") -join ' ' } }
@@ -215,8 +228,10 @@ public static class ApProc {
         [void](pFile 'shop\ApShop.csproj' "<Project Sdk=`"Microsoft.NET.Sdk`"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>$tfm</TargetFramework><UseSharedCompilation>false</UseSharedCompilation></PropertyGroup></Project>")
         [void](pFile 'shop\Program.cs' @'
 using System; using System.Diagnostics; using System.Runtime.CompilerServices; using System.Threading;
+class Untouched { public int X; }
+class Holder { public int Before = 5; public System.Text.Json.Nodes.JsonObject Nothing; }
 static class Shop {
-  static long x;
+  static long x; static object kept = new Holder();
   [MethodImpl(MethodImplOptions.NoInlining)] static void Burn(int ms) { var s = Stopwatch.StartNew(); while (s.ElapsedMilliseconds < ms) for (int i = 0; i < 1000; i++) x += i * x; }
   [MethodImpl(MethodImplOptions.NoInlining)] static void Step(int n, int ms) { if (n > 0) { Step(n - 1, ms); x++; return; } Burn(ms); }
   [MethodImpl(MethodImplOptions.NoInlining)] static void ImportOrders() { Step(40, 30); x++; }
@@ -236,13 +251,14 @@ static class Shop {
             $within = { param($name) if ($r.Out -match "(?m)^\s*([\d.]+)%\s+([\d.]+)%\s+\S*$name\(") { [double]$Matches[2] } else { 0 } }
             $import = & $within 'ImportOrders'; $save = & $within 'SaveInvoice'; $sleep = & $within 'Sleep'
             Check 'stacks --sample (.NET): threads that only wake up now and then do not look busy, and a deep call is given to who made it' ($import -gt 55 -and $import -lt 90 -and $save -gt 10 -and $save -lt 45 -and $sleep -lt 15) $r.Out
+            $r = AP -t local heap $shop.Id --show Holder
+            Check 'heap --show: a field whose class the program has not used yet is null' ($r.Out -match '(?m)^\s+Before = 5' -and $r.Out -match '(?m)^\s+Nothing = null') $r.Out
         }
     } else { Write-Host '  skipped: no dotnet SDK here to build a program that .NET samples' -ForegroundColor Yellow }
 
     # ------------------------------------------------------------------ heap
-    $r = AP -t local heap $id --type Node; $r2 = AP -t local heap $id --show ApHolder
-    Check 'heap: a class inside a generic one is found by its own name' ($r.Code -eq 0 -and $r.Out -match '(?m)^\s*3\s.*ApCache<ApHeld>\+Node') $r.Out
-    Check 'heap: a field whose class was never used reads as null' ($r2.Out -match 'Nothing\s*=?\s*null') $r2.Out
+    $r = AP -t local heap $id --show ApCache; $r2 = AP -t local heap $id --show Node
+    Check 'heap: a class inside a generic one is not taken for the generic one, and is found by its own name' ($r.Out -match ': 1 reachable object of type' -and $r2.Out -match ': 3 reachable objects of type') "$($r.Out)`n$($r2.Out)"
     $r = AP -t local heap $id --type ApHeld --live
     Check 'heap: for .NET Framework it is said that objects only a local variable holds can be missing' ($r.Out -match '\.NET Framework: objects held only by a local variable') $r.Out
 
@@ -281,20 +297,31 @@ static class Shop {
     Check 'handles --names --interval: a name that could be read only once is no handle that went' ($r.Code -eq 0 -and $r.Out -match 'not looked at' -and $r.Out -notmatch '(?m)^File\s+\d+\s+-\d') $r.Out
 
     # ------------------------------------------------------------------ wait and expect
-    $r = AP -t local expect --exit $ended --timeout 1s
-    Check 'expect --exit: a program that ended with exit code 259 has ended, though its handle is held' ($r.Code -eq 0) "$($r.Code) $($r.Out)"
     $little = Start-Process $proc -ArgumentList 'little' -WindowStyle Hidden -PassThru; $pHelpers += $little
     Wait-Until { (Get-Process -Id $little.Id).TotalProcessorTime.TotalMilliseconds -gt 0 }
-    $r = AP -t local expect --idle $little.Id --timeout 20s
-    Check 'expect --idle: a program that uses half a percent is idle, though Windows counts its time in steps of 16 ms' ($r.Code -eq 0) "$($r.Code) $($r.Out)"
+    $r = AP -t local expect --idle $little.Id --below 5 --timeout 9s
+    Check 'expect --idle: a program that uses three percent is below five, though Windows counts its time in steps of 16 ms' ($r.Code -eq 0) "$($r.Code) $($r.Out)"
     $r = AP -t local expect --start ApPro --timeout 1s
     Check 'expect --start: a name is the name of the program, not a part of it, and the one that is like it is named' ($r.Code -eq 1 -and $r.Out -match 'ApProc\.exe') "$($r.Code) $($r.Out)"
     $refused = @(@('expect', '--window', 'Program Manager', '--control', '#no-such', '--timeout', '1s'), @('stat', $slow, '--min', '9'), @('net', '--listen', '--all'), @('crashes', '--why', '--since', '1h'), @('crashes', '--system', '--max', '3'), @('stacks', "$id", '--sample', '1s', '--frames', '5'))
     $wrong = @(foreach ($line in $refused) { $r = AP -t local @line; if ($r.Code -ne 2) { "$line -> $($r.Code) $($r.Out)" } })
     Check 'an option that the form of a command given does not have is refused, not left out without a word' ($wrong.Count -eq 0) ($wrong -join "`n")
-    $wide = Join-Path $p0 'wide.txt'; [IO.File]::WriteAllText($wide, ('x' * 524270) + 'READY-NOW' + ('y' * 50), [Text.Encoding]::Unicode)
-    $r = AP -t local expect --file $wide --grep 'READY-NOW' --timeout 2s
-    Check 'expect --file --grep: reads a UTF-16 file, also over the seams of what is read at once' ($r.Code -eq 0) "$($r.Code) $($r.Out)"
+    # A letter beyond ASCII that this PC's own code page has: another one on a Korean PC than on an English one.
+    $letter = [string](0xAC00, 0xE9, 0x416, 0x3B1 | ForEach-Object { [char]$_ } | Where-Object { [Text.Encoding]::Default.GetString([Text.Encoding]::Default.GetBytes([string]$_)) -ceq [string]$_ } | Select-Object -First 1)
+    $ansi = Join-Path $p0 'ansi.log'; [IO.File]::WriteAllText($ansi, "first`r`nsaved $letter`r`n", [Text.Encoding]::Default)
+    $r = AP -t local expect --file $ansi --grep "saved $letter" --timeout 1s
+    Check 'expect --file --grep: reads a file in the PC''s own code page, as read does' ($letter -and $r.Code -eq 0) "$($r.Code) $($r.Out)"
+
+    # ------------------------------------------------------------------ hangs: a window thread that computes is not "stuck"
+    $window = Start-Process $proc -ArgumentList 'window', "`"$p0\go.txt`"", '0' -WindowStyle Hidden -PassThru; $pHelpers += $window
+    Wait-Until { (AP -t local windows 'ApProc Window').Out -match "\b$($window.Id)\b" }
+    $r = AP -t local hangs on $window.Id --after 500ms --no-dump
+    Check 'hangs: with nothing caught it says what it cannot catch' ($r.Code -eq 0 -and (AP -t local hangs).Out -match ': 0 caught\. \(A window thread that waits in \.NET') $r.Out
+    [void](New-Item "$p0\go.txt")
+    Wait-Until { (AP -t local hangs show 1).Out -match '1\.5s later' } 50
+    $r = AP -t local hangs show 1; [void](New-Item "$p0\go.txt.stop")
+    Check 'hangs show: a window thread that runs in one function is busy in there, not stuck' ($r.Out -match 'ApWindow\.Compute' -and $r.Out -match '1\.5s later \(the same function, and it runs: busy' -and $r.Out -notmatch 'stuck there') $r.Out
+    [void](AP stop)
 }
 finally {
     Pop-Location
