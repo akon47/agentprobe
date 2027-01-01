@@ -12,6 +12,7 @@ Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
 Add-Type -Namespace H -Name W -MemberDefinition '[DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow(); [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr h, int i); [DllImport("user32.dll")] public static extern int SetWindowLong(IntPtr h, int i, int v); [DllImport("user32.dll")] public static extern uint SetWindowDisplayAffinity(IntPtr h, uint a);'
 $script:mine = @()
 function Show([string]$title, [string]$body, [int]$width = 300, [int]$height = 300, [int]$left = -20000, [int]$top = -20000, [bool]$front = $false) {
+    if ($left -lt -10000) { $left += 800 * $script:mine.Count }   # none over another
     $w = [Windows.Markup.XamlReader]::Parse("<Window xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml' Title='$title $tag' Width='$width' Height='$height' Left='$left' Top='$top' Topmost='$front' WindowStartupLocation='Manual' ShowActivated='False' ShowInTaskbar='False'>$body</Window>")
     $w.Add_SourceInitialized({ param($s, $e) $h = (New-Object Windows.Interop.WindowInteropHelper $s).Handle; [void][H.W]::SetWindowLong($h, -20, [H.W]::GetWindowLong($h, -20) -bor 0x08000000); $script:mine += $h })
     $w.Show(); $w

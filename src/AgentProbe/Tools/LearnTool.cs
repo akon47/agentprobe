@@ -665,14 +665,14 @@ internal static partial class UiaTools
         if (top != 0)
         {
             const int most = 3000;
-            var nodes = Walk(automation, top, 40, most, true, out _, System.Diagnostics.Stopwatch.GetTimestamp() + System.Diagnostics.Stopwatch.Frequency);
+            var nodes = Walk(automation, top, 40, most, true, out _, System.Diagnostics.Stopwatch.GetTimestamp() + (2 * System.Diagnostics.Stopwatch.Frequency));
             var partly = _walkTimedOut || _walkFailed != 0 || nodes.Count >= most;
             var same = FindAll(nodes, spec, out var unseen);
             var place = same.FindIndex(n => n.Rect.Left == hit.Rect.Left && n.Rect.Top == hit.Rect.Top && n.Type == hit.Type);
             if (same.Count > 1 && place > 0) nth = $" --nth {place + 1}";
 
             // Counted in a part of the window, or not found among the ones of that name: the number is not known.
-            var unsure = partly ? "the window has more controls than were counted in a second, so which of several with that name the next step means (--nth) may be off"
+            var unsure = partly ? "the window has more controls than were counted in 2 seconds, so which of several with that name the next step means (--nth) may be off"
                 : same.Count > 1 && place < 0 ? $"{same.Count} controls have that name, and which of them was clicked could not be told: the next step takes the first, check --nth"
                 : null;
             if (unsure != null) Check(unsure);
