@@ -105,7 +105,7 @@ try {
 
     Send-Keys 'home'; Wait-Until { (Get-Screen) -match 'Connected now' } 10
     $link = 'http://127\.0\.0\.1:\d+/\?k=[0-9A-F]+'; $old = [regex]::Match((AP home).Out, $link).Value
-    $r = AP stop; $script:back = $false; Wait-Until { $script:back = Test-DbDaemon; $script:back } 7; $screen = Get-Screen
+    $r = AP stop; $script:back = $false; Wait-Until { $script:back = Test-DbDaemon; $script:back } 7; Wait-Until { (Get-Screen) -match 'background process was stopped' } 20; $screen = Get-Screen
     Check 'start screen: `stop` from elsewhere is not undone by it, and it says so' ($r.Code -eq 0 -and -not $script:back -and $screen -match 'background process was stopped') "$($r.Out); running again: $script:back; $screen"
     $new = [regex]::Match((AP home).Out, $link).Value
     Start-Sleep -Milliseconds 3800; Wait-Until { (Get-Screen) -match 'Connected now' } 10; Send-Keys '<esc>'; [void]$dbScreen.WaitForExit(20000); $screen = (Get-Screen) -replace ' ', ''

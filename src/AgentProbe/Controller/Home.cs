@@ -1087,7 +1087,7 @@ internal static partial class Home
                     if (_refreshPaused || _refreshStop.IsCancellationRequested) continue;
                     if (facts == null)
                     {
-                        if (_c.Running && await Cli.BackgroundProcessGoneAsync(TimeSpan.Zero)) (_c.Running, _layout) = (false, true);
+                        if (_c.Running && await Cli.BackgroundProcessGoneAsync(TimeSpan.FromSeconds(1))) (_c.Running, _layout) = (false, true);
                         continue;
                     }
 
