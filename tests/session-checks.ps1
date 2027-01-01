@@ -159,7 +159,7 @@ while ($true) {
             $cd = Join-Path $m 'cnt'; New-Item -ItemType Directory $cd | Out-Null
             "<Project Sdk=`"Microsoft.NET.Sdk`"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net$((dotnet --version) -replace '^(\d+)\..*$', '$1').0</TargetFramework></PropertyGroup></Project>" | Set-Content "$cd\apcount.csproj"
             'using System; using System.Threading; class P { static void Main() { var end = DateTime.UtcNow.AddMinutes(5); while (DateTime.UtcNow < end) { try { throw new InvalidOperationException(); } catch { } Thread.Sleep(100); } } }' | Set-Content "$cd\p.cs"
-            $built = & dotnet build $cd -c Release -o "$cd\out" 2>&1 | Out-String
+            $built = & dotnet build $cd -c Release --disable-build-servers -o "$cd\out" 2>&1 | Out-String
             if (Test-Path "$cd\out\apcount.exe") {
                 $counted = Start-Process "$cd\out\apcount.exe" -WindowStyle Hidden -PassThru; $script:extra += $counted
                 Wait-Until { (AP -t gpu-rig counters $counted.Id --for 2s).Code -eq 0 } 20

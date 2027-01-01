@@ -24,26 +24,35 @@ internal sealed unsafe partial class DebugCapture : IDisposable
 
     public bool Global { get; private set; }
 
-    public string? Warning { get; private set; }
+    /// <summary>Lines are shared with another viewer: what this has is not all there was.</summary>
+    public string? Split { get; private set; }
+
+    /// <summary>Why --global could not be had.</summary>
+    public string? NoGlobal { get; private set; }
+
+    public IEnumerable<string> Warnings => new[] { Split, NoGlobal }.OfType<string>();
 
     public DateTime StartedUtc { get; } = DateTime.UtcNow;
 
-    public void Start(bool global)
+    /// <summary>False when the channel could not be opened: then nothing is captured at all.</summary>
+    public bool Start(bool global)
     {
-        StartListener("");
+        if (!StartListener("")) return false;
         if (global) AddGlobal();
+        return true;
     }
 
     /// <summary>
     /// Listens to services and other sessions too; also on a capture that already runs. False, with
-    /// <see cref="Warning"/> saying why, when that could not be done.
+    /// <see cref="NoGlobal"/> saying why, when that could not be done.
     /// </summary>
     public bool AddGlobal()
     {
         if (Global) return true;
         if (Process.GetCurrentProcess().SessionId == 0) return Global = true; // the session of the services: its own channel is the global one
         if (Win32.EnablePrivilege("SeCreateGlobalPrivilege") || Environment.IsPrivilegedProcess) Global = StartListener("Global\\");
-        else Warning = "--global (services / other sessions) needs agentprobe elevated on the target; capturing this session only.";
+        else NoGlobal = "--global (services / other sessions) needs agentprobe elevated on the target; capturing this session only.";
+        if (Global) NoGlobal = null;
         return Global;
     }
 
@@ -66,12 +75,15 @@ internal sealed unsafe partial class DebugCapture : IDisposable
         var view = mapping != 0 ? Win32.MapViewOfFile(mapping, 4, 0, 0, 0) : 0;
         if (bufferReady == 0 || dataReady == 0 || view == 0)
         {
-            Warning = $"could not open the {(prefix.Length > 0 ? "global " : "")}debug output channel.";
+            if (prefix.Length > 0) NoGlobal = "--global: could not open the global debug output channel; capturing this session only.";
+            if (view != 0) Win32.UnmapViewOfFile(view);
+            foreach (var handle in new[] { mapping, bufferReady, dataReady })
+                if (handle != 0) Win32.CloseHandle(handle);
             return false;
         }
 
         if (existed)
-            Warning = $"another debug-output viewer (DebugView, an IDE) is already listening on this PC{(prefix.Length > 0 ? " to services and other sessions" : "")}; lines are split between the two. Close it for complete output.";
+            Split = $"another debug-output viewer (DebugView, an IDE) was already listening on this PC when this began{(prefix.Length > 0 ? " to listen to services and other sessions" : "")}; lines are split between the two. For all of them close it, then `dbg stop` and `dbg start`.";
 
         Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
         var ansi = Encoding.GetEncoding((int)Win32.GetACP());
@@ -181,11 +193,13 @@ internal static class DebugOutputTools
             """, DbgAsync) { Quiet = true },
     ];
 
+    /// <summary>One start or stop at a time: of two at once, one would run on with nobody to stop it, and take half of the lines.</summary>
+    private static readonly Lock One = new();
+
     private static Task<int> DbgAsync(ToolContext ctx, string[] args)
     {
         var a = ArgParser.Parse(args, "all", "global", "no-fold");
         var sub = a.Positionals.Count > 0 ? a.Positionals[0].ToLowerInvariant() : "";
-        var capture = ctx.Runtime.DebugCapture;
         if (sub is not ("" or "start" or "stop")) return Task.FromResult(ctx.Fail($"dbg: unknown subcommand '{sub}'. Use start, stop, or nothing for the new lines. Nothing was read."));
 
         // The options first: a call that is refused must not have taken the new lines, which the next call would no longer get.
@@ -208,20 +222,38 @@ internal static class DebugOutputTools
         var named = a.Get("name") is { } n ? ProcessTools.NeedName(n) : null;
         if (sub == "stop")
         {
-            capture?.Dispose();
-            ctx.Runtime.DebugCapture = null;
-            ctx.Out.WriteLine(capture == null ? "debug capture was not running" : "debug capture stopped");
+            DebugCapture? running;
+            lock (One)
+            {
+                running = ctx.Runtime.DebugCapture;
+                ctx.Runtime.DebugCapture = null;
+                running?.Dispose();
+            }
+
+            ctx.Out.WriteLine(running == null ? "debug capture was not running" : "debug capture stopped");
             return Task.FromResult(0);
         }
 
-        if (capture == null)
+        DebugCapture? capture;
+        var begun = false;
+        lock (One)
         {
-            capture = new DebugCapture();
-            capture.Start(a.Flag("global"));
-            ctx.Runtime.DebugCapture = capture;
+            capture = ctx.Runtime.DebugCapture;
+            if (capture == null)
+            {
+                capture = new DebugCapture();
+                begun = capture.Start(a.Flag("global"));
+                if (begun) ctx.Runtime.DebugCapture = capture;
+                else capture = null;
+            }
+        }
+
+        if (capture == null) return Task.FromResult(ctx.Fail("dbg: could not open the debug output channel, so nothing is captured: another viewer (DebugView, an IDE) that runs as administrator keeps it to itself. Close it, or have agentprobe elevated on the target."));
+        if (begun)
+        {
             ctx.Runtime.Audit.Write("debug output capture started");
             ctx.Out.WriteLine("debug capture started: output from now on is recorded. Reproduce the problem, then run `dbg` again.");
-            if (capture.Warning != null) ctx.Out.WriteLine("! " + capture.Warning);
+            foreach (var w in capture.Warnings) ctx.Out.WriteLine("! " + w);
             return Task.FromResult(0);
         }
 
@@ -229,20 +261,23 @@ internal static class DebugOutputTools
         var widened = "";
         if (a.Flag("global") && !capture.Global)
         {
-            if (capture.AddGlobal())
+            bool added;
+            lock (One) added = capture.AddGlobal();
+            if (added)
             {
                 ctx.Runtime.Audit.Write("debug output capture: services and other sessions too (--global)");
                 widened = "from now on the output of services and other sessions is recorded too (--global)";
             }
             else
             {
-                widened = "! " + capture.Warning;
+                widened = "! " + capture.NoGlobal;
             }
         }
 
         if (sub == "start")
         {
             ctx.Out.WriteLine($"debug capture already running for {Format.Duration(DateTime.UtcNow - capture.StartedUtc)}{(widened.Length > 0 ? "; " + widened.TrimStart('!', ' ') : "")}");
+            if (capture.Split != null) ctx.Out.WriteLine("! " + capture.Split);
             return Task.FromResult(0);
         }
 
@@ -265,7 +300,8 @@ internal static class DebugOutputTools
         if (dropped > 0) ctx.Out.WriteLine(a.Flag("all") ? $"[the {dropped} oldest lines are no longer in the buffer: they are not in this]" : $"[{dropped} older lines were dropped from the buffer before being read]");
         if (total == 0) ctx.Out.WriteLine(lines.Count == 0 ? "[no new debug output]" : $"[{lines.Count} {(a.Flag("all") ? "" : "new ")}lines, none match the filter]");
         else if (total > result.Count) ctx.Out.WriteLine($"[{total} lines matched; showing the last {result.Count}]");
-        if (capture.Warning != null && total == 0 && widened.Length == 0) ctx.Out.WriteLine("! " + capture.Warning);
+        if (capture.Split != null) ctx.Out.WriteLine("! " + capture.Split);
+        if (capture.NoGlobal != null && total == 0 && widened.Length == 0) ctx.Out.WriteLine("! " + capture.NoGlobal);
         return Task.FromResult(0);
     }
 }
