@@ -2944,9 +2944,10 @@ Write-Output 'script-done'
 
                 # A crash that Windows logs is added to a command's answer without being asked for, and only once.
                 $crashAt = Get-Date
-                $crashOut = (AP -t verify exec 'powershell -NoProfile -Command "[Environment]::FailFast(''agentprobe-verify'')"; exit 0').Out
-                $logged = $null; 1..20 | ForEach-Object { if (-not $logged) { Start-Sleep 1; $logged = Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Id = 1000; StartTime = $crashAt } -ErrorAction SilentlyContinue | Where-Object { $_.Message -match 'powershell\.exe' } | Select-Object -First 1 } }
-                if (-not $logged) { Write-Host '  skipped: Windows did not log the crash of the test process here, so there is nothing to report.' -ForegroundColor Yellow }
+                # On a PC whose Windows Error Reporting is off, this crash leaves an error box on the screen: not where someone works.
+                $crashOut = if ($SkipInput) { '' } else { (AP -t verify exec 'powershell -NoProfile -Command "[Environment]::FailFast(''agentprobe-verify'')"; exit 0').Out }
+                $logged = $null; 1..20 | ForEach-Object { if (-not $logged -and -not $SkipInput) { Start-Sleep 1; $logged = Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Id = 1000; StartTime = $crashAt } -ErrorAction SilentlyContinue | Where-Object { $_.Message -match 'powershell\.exe' } | Select-Object -First 1 } }
+                if (-not $logged) { Write-Host '  skipped: no crash of the test process here (-SkipInput), or Windows did not log it, so there is nothing to report.' -ForegroundColor Yellow }
                 else {
                     $next = (AP -t verify exec 'Write-Output after-crash').Out; $again = (AP -t verify exec 'Write-Output once-more').Out
                     $said = [regex]::Matches("$crashOut`n$next`n$again", 'Windows logged this on the target since the last command: \S+ \S+ CRASH powershell\.exe').Count
