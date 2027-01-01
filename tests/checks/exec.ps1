@@ -1,7 +1,7 @@
 # Checks of exec, start, logs, kill, freeze, limit, hold and http, with an instance, helpers and a small web server of
 # their own. No check here gives `kill` a name that would mean other people's processes if a fix were missing.
 $xInstance = $env:AGENTPROBE_INSTANCE; $xPort = $env:AGENTPROBE_PORT
-$env:AGENTPROBE_INSTANCE = 'verifyexec'; $env:AGENTPROBE_PORT = '49920'
+$env:AGENTPROBE_INSTANCE = 'verifyexec'; $env:AGENTPROBE_PORT = '47920'
 $x = Join-Path $work 'exec'; New-Item -ItemType Directory $x | Out-Null
 $xHelpers = @()
 $xTag = Get-Random -Minimum 10000 -Maximum 99999   # in the names and arguments of the helpers, so that only they are found

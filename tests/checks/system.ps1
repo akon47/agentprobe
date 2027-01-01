@@ -2,7 +2,7 @@
 # about more than they had looked at. In the session on this PC (-t local), as an instance of its own. Nothing on the PC
 # is changed but keys made here under HKCU; no window takes the focus and no input is sent.
 $sysInstance = $env:AGENTPROBE_INSTANCE; $sysPort = $env:AGENTPROBE_PORT
-$env:AGENTPROBE_INSTANCE = 'fix-sys-checks'; $env:AGENTPROBE_PORT = '50041'
+$env:AGENTPROBE_INSTANCE = 'fix-sys-checks'; $env:AGENTPROBE_PORT = '48041'
 $y = Join-Path $work 'system'; New-Item -ItemType Directory $y | Out-Null
 $sysTag = [Guid]::NewGuid().ToString('N').Substring(0, 8)
 $sysKey = "Software\agentprobe-system-$sysTag"
@@ -37,10 +37,10 @@ try {
     # ------------------------------------------------------------------ net
     $r = AP -t local net --name "NoSuchApp$sysTag"; $gone = Start-Process cmd -ArgumentList '/c exit' -WindowStyle Hidden -PassThru; $gone.WaitForExit(); $r2 = AP -t local net --pid $gone.Id
     Check 'net --name and --pid of a process that is not there: said, not "0"' ($r.Code -eq 2 -and $r2.Code -eq 2 -and ($r.Out + $r2.Out) -notmatch 'listening') "$($r.Out)`n$($r2.Out)"
-    $web = New-Object Net.HttpListener; $web.Prefixes.Add('http://localhost:50043/'); $webOn = $false
+    $web = New-Object Net.HttpListener; $web.Prefixes.Add('http://localhost:48043/'); $webOn = $false
     try { $web.Start(); $webOn = $true } catch { Write-Host "  skipped: HttpListener does not start here ($($_.Exception.Message))" -ForegroundColor Yellow }
     if ($webOn) {
-        $r = AP -t local net --pid $PID --listen; $r2 = AP -t local net --port 50043 --listen; $web.Stop()
+        $r = AP -t local net --pid $PID --listen; $r2 = AP -t local net --port 48043 --listen; $web.Stop()
         Check 'net: a web server on HTTP.sys is not said to listen on nothing' ($r.Out -match 'listening \(tcp\): 0 .*HTTP\.sys' -and $r2.Out -match '(?s)System\(4\).*HTTP\.sys') "$($r.Out)`n$($r2.Out)"
     }
     $many = New-Object Net.Sockets.TcpListener ([Net.IPAddress]::Loopback), 0; $many.Start(400); $sysListen += $many

@@ -2,7 +2,7 @@
 # breaks, files that come from another PC, names and other things kept on disk. The PCs are stand-ins (standin.cs) that
 # speak the protocol, so several of them fit on this one; only the last part shares this PC itself.
 $dcInstance = $env:AGENTPROBE_INSTANCE; $dcPort = $env:AGENTPROBE_PORT; $dcCheck = $env:AGENTPROBE_NO_UPDATE_CHECK; $dcTarget = $env:AGENTPROBE_TARGET
-$env:AGENTPROBE_INSTANCE = 'fixdaemon'; $env:AGENTPROBE_PORT = '49900'; $env:AGENTPROBE_NO_UPDATE_CHECK = '1'; $env:AGENTPROBE_TARGET = $null
+$env:AGENTPROBE_INSTANCE = 'fixdaemon'; $env:AGENTPROBE_PORT = '47900'; $env:AGENTPROBE_NO_UPDATE_CHECK = '1'; $env:AGENTPROBE_TARGET = $null
 $dcState = "$env:LOCALAPPDATA\agentprobe-fixdaemon"; $dcShareState = "$env:LOCALAPPDATA\agentprobe-fixdaemonshare"
 $dc = Join-Path $work 'daemon-checks'; New-Item -ItemType Directory $dc | Out-Null
 $dcPcs = @(); $dcDev = $null; $dcShare = $null

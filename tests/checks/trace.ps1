@@ -2,7 +2,7 @@
 # session on this PC (-t local), as an instance of its own. The .NET runtime that is traced is a stand-in that speaks the
 # protocol of its diagnostics port, so nothing depends on a .NET SDK; no window takes the focus and no input is sent.
 $trInstance = $env:AGENTPROBE_INSTANCE; $trPort = $env:AGENTPROBE_PORT
-$env:AGENTPROBE_INSTANCE = 'fix-trace-checks'; $env:AGENTPROBE_PORT = '50061'
+$env:AGENTPROBE_INSTANCE = 'fix-trace-checks'; $env:AGENTPROBE_PORT = '48061'
 Add-Type -TypeDefinition @'
 using System; using System.Collections.Generic; using System.IO; using System.IO.Pipes; using System.Runtime.InteropServices; using System.Text; using System.Threading;
 namespace ApVerify

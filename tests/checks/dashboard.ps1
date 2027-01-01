@@ -2,8 +2,8 @@
 # with a key made for the run, and go to copies of the exe. The PCs are stand-ins (standin.cs); the dashboard's page is
 # run in a browser without a window, against answers that are made up in the page itself (dashboard-page.js).
 $dbBefore = @{}; foreach ($n in 'INSTANCE', 'PORT', 'NO_UPDATE_CHECK', 'TARGET', 'LANG', 'UPDATE_URL', 'UPDATE_KEY') { $dbBefore[$n] = [Environment]::GetEnvironmentVariable("AGENTPROBE_$n") }
-$env:AGENTPROBE_INSTANCE = 'fixdash'; $env:AGENTPROBE_PORT = '50020'; $env:AGENTPROBE_NO_UPDATE_CHECK = '1'; $env:AGENTPROBE_TARGET = $null; $env:AGENTPROBE_LANG = 'en'
-$dbState = "$env:LOCALAPPDATA\agentprobe-fixdash"; $dbFeedPort = 50030; $dbExe = $Exe
+$env:AGENTPROBE_INSTANCE = 'fixdash'; $env:AGENTPROBE_PORT = '48020'; $env:AGENTPROBE_NO_UPDATE_CHECK = '1'; $env:AGENTPROBE_TARGET = $null; $env:AGENTPROBE_LANG = 'en'
+$dbState = "$env:LOCALAPPDATA\agentprobe-fixdash"; $dbFeedPort = 48030; $dbExe = $Exe
 $db = Join-Path $work 'dashboard-checks'; $dbDev = "$db\dev\agentprobe.exe"; $dbPcs = @(); $dbFeed = $null; $dbScreen = $null
 if (Test-Path $dbState) { Remove-Item $dbState -Recurse -Force }   # of a run that was cut off
 New-Item -ItemType Directory $db, "$db\dev", "$db\feed" | Out-Null

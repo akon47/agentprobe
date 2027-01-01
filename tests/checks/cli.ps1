@@ -7,7 +7,7 @@ Check 'version answers with one line and exit 0' ($r.Code -eq 0 -and $r.Out.Trim
 # An instance of its own, as the whole suite has one: some of these stop the background process.
 $cInstance = $env:AGENTPROBE_INSTANCE; $cPort = $env:AGENTPROBE_PORT; $cTarget = $env:AGENTPROBE_TARGET; $cCheck = $env:AGENTPROBE_NO_UPDATE_CHECK
 # A port nobody has: Windows gives ports of this range to outgoing connections, too.
-function cListen { foreach ($port in 49960..49979) { try { $l = New-Object Net.Sockets.TcpListener ([Net.IPAddress]::Any), $port; $l.ExclusiveAddressUse = $true; $l.Start(); return $l } catch { } } }
+function cListen { foreach ($port in 47960..47979) { try { $l = New-Object Net.Sockets.TcpListener ([Net.IPAddress]::Any), $port; $l.ExclusiveAddressUse = $true; $l.Start(); return $l } catch { } } }
 $taken = cListen; $cOwn = "$($taken.LocalEndpoint.Port)"; $taken.Stop()
 $env:AGENTPROBE_INSTANCE = 'fix-cli'; $env:AGENTPROBE_PORT = $cOwn; $env:AGENTPROBE_TARGET = $null; $env:AGENTPROBE_NO_UPDATE_CHECK = '1'
 foreach ($s in 'fix-cli', 'fix-cli-b', 'fix-cli-c') { Remove-Item "$env:LOCALAPPDATA\agentprobe-$($s -replace '-')" -Recurse -Force -ErrorAction SilentlyContinue }   # names and keys of an earlier run

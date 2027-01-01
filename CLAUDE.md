@@ -42,6 +42,7 @@ tests\verify.ps1 -Session                                # the test suite, about
   the check or in the product: no retry until it is green.
 - A check must not depend on how long the suite has run, on the PC's language, rights or other programs, nor take the
   focus from the person at the PC (`Start-Minimized`). Helpers that other checks need later live longer than the suite.
+  A fixed port is below 49152: Windows gives the ones above to any program.
 
 ## Rules
 

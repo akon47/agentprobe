@@ -1,7 +1,7 @@
 # keep, changes, read, ls, stat, locks, pull and bundle: what they said about files when that was not so.
 # In the session on this PC (-t local), as an instance of its own; no window takes the focus and no input is sent.
 $filesInstance = $env:AGENTPROBE_INSTANCE; $filesPort = $env:AGENTPROBE_PORT
-$env:AGENTPROBE_INSTANCE = 'fixfiles'; $env:AGENTPROBE_PORT = '49940'
+$env:AGENTPROBE_INSTANCE = 'fixfiles'; $env:AGENTPROBE_PORT = '47940'
 $f = Join-Path $work 'files'; New-Item -ItemType Directory $f | Out-Null
 $filesKey = "Software\agentprobe-files-$([Guid]::NewGuid().ToString('N').Substring(0, 8))"
 $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value

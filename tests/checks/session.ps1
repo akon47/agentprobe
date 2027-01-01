@@ -2,7 +2,7 @@
 # crashes), what end does to running commands, and how a session comes back. One share of its own, which starts the way it
 # does after a restart (`share --resume`), so that no approval and no network search is needed.
 $scInstance = $env:AGENTPROBE_INSTANCE; $scPort = $env:AGENTPROBE_PORT; $scCheck = $env:AGENTPROBE_NO_UPDATE_CHECK; $scTarget = $env:AGENTPROBE_TARGET; $scTemp = $env:TEMP; $scTmp = $env:TMP
-$env:AGENTPROBE_INSTANCE = 'fixsession'; $env:AGENTPROBE_PORT = '49980'; $env:AGENTPROBE_NO_UPDATE_CHECK = '1'; $env:AGENTPROBE_TARGET = $null
+$env:AGENTPROBE_INSTANCE = 'fixsession'; $env:AGENTPROBE_PORT = '47980'; $env:AGENTPROBE_NO_UPDATE_CHECK = '1'; $env:AGENTPROBE_TARGET = $null
 $scStates = 'fixsession', 'fixsessionshare' | ForEach-Object { Join-Path $env:LOCALAPPDATA "agentprobe-$_" }
 $sc = Join-Path $work 'session-checks'; $sct = Join-Path $sc 'temp'; New-Item -ItemType Directory $sc, $sct | Out-Null
 $scId = [Guid]::NewGuid().ToString('N').Substring(0, 8); $scMe = '*' + [Security.Principal.WindowsIdentity]::GetCurrent().User.Value

@@ -1,7 +1,7 @@
 # ps, top, stacks, heap, handles, wait, expect, hangs, dump and deps: what they said about programs when that was not so.
 # In the session on this PC (-t local), as an instance of its own; no window takes the focus and no input is sent.
 $pInstance = $env:AGENTPROBE_INSTANCE; $pPort = $env:AGENTPROBE_PORT
-$env:AGENTPROBE_INSTANCE = 'fixprocess'; $env:AGENTPROBE_PORT = '50010'
+$env:AGENTPROBE_INSTANCE = 'fixprocess'; $env:AGENTPROBE_PORT = '48010'
 $p0 = Join-Path $work 'process'; New-Item -ItemType Directory $p0 | Out-Null
 $pHelpers = @()
 function pFile([string]$name, [string]$text) { $at = Join-Path $p0 $name; [void][IO.Directory]::CreateDirectory((Split-Path $at)); [IO.File]::WriteAllText($at, $text, (New-Object Text.UTF8Encoding $false)); $at }

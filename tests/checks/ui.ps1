@@ -2,7 +2,7 @@
 # something else. The windows used here are of one helper program of this file, lie outside the desktop and never take the
 # focus; what needs the real mouse or a picture of the screen runs only without -SkipInput.
 $uiInstance = $env:AGENTPROBE_INSTANCE; $uiPort = $env:AGENTPROBE_PORT
-$env:AGENTPROBE_INSTANCE = 'fix-ui-checks'; $env:AGENTPROBE_PORT = '50081'
+$env:AGENTPROBE_INSTANCE = 'fix-ui-checks'; $env:AGENTPROBE_PORT = '48081'
 $u = Join-Path $work 'ui'; New-Item -ItemType Directory $u | Out-Null
 $uiTag = [Guid]::NewGuid().ToString('N').Substring(0, 8)
 Add-Type -Namespace ApVerify -Name Halt -MemberDefinition '[DllImport("ntdll.dll")] public static extern int NtSuspendProcess(IntPtr p); [DllImport("ntdll.dll")] public static extern int NtResumeProcess(IntPtr p);'
