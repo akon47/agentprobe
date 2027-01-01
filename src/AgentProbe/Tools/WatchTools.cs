@@ -164,8 +164,16 @@ internal sealed class Watcher : IDisposable
         }
     }
 
+    private readonly Dictionary<int, long> _named = []; // a pid that was given -> when its process was created
+
+    /// <summary>Is it still the process whose pid was given? Windows gives the pid of an ended one to another.</summary>
+    private bool Same(ProcessEntry p) => _named.TryAdd(p.Pid, p.CreateTime) || _named[p.Pid] == p.CreateTime;
+
+    /// <summary>What a look every now and then cannot see, for a report that says nothing was seen.</summary>
+    private string Unseen => $"one that lived shorter than {Format.Duration(_interval)}, the time between two looks, may not have been seen";
+
     private bool IsFocus(ProcessEntry p)
-        => _focus.Any(f => int.TryParse(f, out var pid) ? p.Pid == pid : p.Name.Contains(f.Replace(".exe", ""), StringComparison.OrdinalIgnoreCase));
+        => _focus.Any(f => int.TryParse(f, out var pid) ? p.Pid == pid && Same(p) : p.Name.Contains(f.Replace(".exe", ""), StringComparison.OrdinalIgnoreCase));
 
     private void Sample(bool first)
     {
@@ -283,8 +291,10 @@ internal sealed class Watcher : IDisposable
                 tr.Exited = DateTime.UtcNow;
                 var code = "";
                 var crashed = false;
+                long ended = 0;
                 if (tr.Handle != 0)
                 {
+                    if (!Win32.GetProcessTimes(tr.Handle, out _, out ended, out _, out _)) ended = 0;
                     if (Win32.GetExitCodeProcess(tr.Handle, out var exit) && exit != Win32.STILL_ACTIVE)
                     {
                         code = " code " + ProcessDetails.ExitCodeName(exit);
@@ -296,7 +306,9 @@ internal sealed class Watcher : IDisposable
                     _handles--;
                 }
 
-                var lived = tr.CreateTime > 0 ? " after " + Format.Duration(DateTime.UtcNow - DateTime.FromFileTimeUtc(tr.CreateTime)) : "";
+                // Without its own word for it, only the time of this look is known: it ended at some point since the last one.
+                var lived = tr.CreateTime <= 0 ? "" : ended >= tr.CreateTime ? " after " + Format.Duration(TimeSpan.FromTicks(ended - tr.CreateTime))
+                    : " after at most " + Format.Duration(DateTime.UtcNow - DateTime.FromFileTimeUtc(tr.CreateTime));
                 _events.Add((DateTime.UtcNow, $"exit  {tr.Name}({tr.Pid}){code}{lived}", tr.Related || crashed, code.Length == 0));
 
                 // Its exit is told; only a watched one is read after that (the report lists it as exited). The others
@@ -429,7 +441,7 @@ internal sealed class Watcher : IDisposable
             var sb = new StringBuilder();
             var elapsed = DateTime.UtcNow - _started;
             sb.Append($"watching {Description} for {Format.Duration(elapsed)} ({_samples} samples)\n");
-            sb.Append($"system   cpu avg {Format.Pct(_cpu.Avg)}% max {Format.Pct(_cpu.Max)}%   ram {Range(_ram, v => v.ToString("0") + "%")}   commit {Range(_commit, v => v.ToString("0") + "%")}\n");
+            sb.Append($"system   cpu {(_cpu.Points.Count > 0 ? $"avg {Format.Pct(_cpu.Avg)}% max {Format.Pct(_cpu.Max)}%" : "not measured yet (it takes two samples)")}   ram {Range(_ram, v => v.ToString("0") + "%")}   commit {Range(_commit, v => v.ToString("0") + "%")}\n");
 
             foreach (var tr in _procs.Values.Where(p => p.Focus).OrderByDescending(p => p.Private.Last))
             {
@@ -448,7 +460,7 @@ internal sealed class Watcher : IDisposable
                 sb.Append($"{tr.Name}({tr.Pid}){state}  {string.Join("  ", parts.Where(p => p.Length > 0))}\n");
             }
 
-            if (_focus.Count > 0 && !_procs.Values.Any(p => p.Focus)) sb.Append($"(no process matching {string.Join(", ", _focus)} has been seen yet)\n");
+            if (_focus.Count > 0 && !_procs.Values.Any(p => p.Focus)) sb.Append($"(no process matching {string.Join(", ", _focus)} has been seen yet; {Unseen})\n");
 
             // Everything else: only what moved noticeably.
             var movers = _procs.Values.Where(p => !p.Focus && p.Exited == null && p.Latest != null)
@@ -488,11 +500,11 @@ internal sealed class Watcher : IDisposable
             }
             else if (leftOut > 0)
             {
-                sb.Append($"no events for {string.Join(", ", _focus)} or anything they started, and no crash or hang was seen {since} ({note})\n");
+                sb.Append($"no events for {string.Join(", ", _focus)} or anything they started, and no crash or hang was seen {since} ({Unseen}; {note})\n");
             }
             else
             {
-                sb.Append($"no process start/exit or hang events {since}\n");
+                sb.Append($"no process start/exit or hang events {since} ({Unseen})\n");
             }
 
             if (dropped > 0)
@@ -524,7 +536,7 @@ internal static class WatchTools
     [
         new("watch", "Monitor", "Monitor in the background; report trends, leaks, crashes and hangs on demand",
             """
-            watch start [process names or pids ...] [--interval 2s]
+            watch start [process names or pids ...] [--interval 2s]     (250ms to 1d)
             watch [--all-events]     report so far: trends for watched processes + events since the previous report
             watch stop [--all-events]  final report and stop
               Named processes get full tracking: private bytes, handles, GDI/USER objects, threads, CPU, and for a
@@ -541,11 +553,15 @@ internal static class WatchTools
               processes, most of them when the target is not elevated) the report says how many such exits it
               left out. A child whose parent lived shorter than the interval is not recognised as started by a
               watched process. Without names every event is listed.
+              A process that lives shorter than the interval may not be seen at all.
               There is one watch at a time: `watch start` ends the one that runs, and says so.
               Start it BEFORE the test, run the test, then ask for the report: one cheap call instead of polling
               `ps` in a loop.
             """, WatchAsync) { Quiet = true },
     ];
+
+    /// <summary>One start or stop at a time: of two at once, one would go on with nobody to stop it.</summary>
+    private static readonly Lock One = new();
 
     private static Task<int> WatchAsync(ToolContext ctx, string[] args)
     {
@@ -556,23 +572,33 @@ internal static class WatchTools
         {
             case "start":
                 var interval = a.GetDuration("interval") ?? TimeSpan.FromSeconds(2); // before the running watch is ended: a bad value changes nothing
+                if (interval > TimeSpan.FromDays(1)) return Task.FromResult(ctx.Fail("watch start: --interval is at most 1d. Nothing was changed."));
                 foreach (var name in a.Positionals.Skip(1)) ProcessTools.NeedName(name);
-                if (watcher != null && a.Flag("if-none"))
-                    return Task.FromResult(ctx.Fail($"a watch is running already (of {watcher.Description}) and would be lost: `watch stop` ends it and gives its report."));
-                if (watcher != null) ctx.Out.WriteLine($"[the watch that was running (of {watcher.Description}) has ended and what it recorded is gone; `watch stop` first would have given its report]");
-                watcher?.Dispose();
-                ctx.Runtime.Watcher = null;
                 if (interval < TimeSpan.FromMilliseconds(250)) interval = TimeSpan.FromMilliseconds(250);
-                watcher = new Watcher(a.Positionals.Skip(1).ToList(), interval);
-                ctx.Runtime.Watcher = watcher;
+                lock (One)
+                {
+                    watcher = ctx.Runtime.Watcher;
+                    if (watcher != null && a.Flag("if-none"))
+                        return Task.FromResult(ctx.Fail($"a watch is running already (of {watcher.Description}) and would be lost: `watch stop` ends it and gives its report."));
+                    if (watcher != null) ctx.Out.WriteLine($"[the watch that was running (of {watcher.Description}) has ended and what it recorded is gone; `watch stop` first would have given its report]");
+                    watcher?.Dispose();
+                    ctx.Runtime.Watcher = null;
+                    ctx.Runtime.Watcher = watcher = new Watcher(a.Positionals.Skip(1).ToList(), interval);
+                }
+
                 ctx.Runtime.Audit.Write("watch started: " + watcher.Description);
                 ctx.Out.WriteLine($"watching {watcher.Description}. Run the scenario, then `agentprobe watch` for the report.");
                 return Task.FromResult(0);
             case "stop":
+                lock (One)
+                {
+                    watcher = ctx.Runtime.Watcher;
+                    ctx.Runtime.Watcher = null;
+                }
+
                 if (watcher == null) return Task.FromResult(ctx.Fail("watch: not running."));
                 ctx.Out.Write(watcher.Report(final: true, a.Flag("all-events")));
                 watcher.Dispose();
-                ctx.Runtime.Watcher = null;
                 return Task.FromResult(0);
             case "report" or "status":
                 if (watcher == null) return Task.FromResult(ctx.Fail("watch: not running. Start it with: watch start [process ...]"));
