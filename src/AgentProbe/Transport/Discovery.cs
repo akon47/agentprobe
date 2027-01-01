@@ -271,8 +271,12 @@ internal static class Discovery
     public static (string host, int port) SplitHostPort(string value, int defaultPort)
     {
         var i = value.LastIndexOf(':');
-        return i > 0 && int.TryParse(value[(i + 1)..], out var p) ? (value[..i], p) : (value, defaultPort);
+        return i > 0 && int.TryParse(value[(i + 1)..], out var p) && p is > 0 and <= IPEndPoint.MaxPort ? (value[..i], p) : (value, defaultPort);
     }
+
+    /// <summary>Does the address end in a number after a colon that is no port? (It is refused before anything is searched.)</summary>
+    public static bool HasBadPort(string value) =>
+        value.LastIndexOf(':') is > 0 and var i && long.TryParse(value[(i + 1)..], out var p) && p is < 1 or > IPEndPoint.MaxPort && value.IndexOf(':') == i;
 
     private static IEnumerable<NetworkInterface> SafeInterfaces()
     {

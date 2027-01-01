@@ -16,9 +16,12 @@ internal static class TargetIdentity
     private static string FilePath => Path.Combine(AppInfo.StateDir, "target.key");
 
     /// <param name="kept">False when the key could not be stored: the next session then has another one, and the developer PC is told so.</param>
-    public static Identity Load(out bool kept)
+    public static Identity Load(out bool kept) => Load(out kept, again: true);
+
+    private static Identity Load(out bool kept, bool again)
     {
         var hardware = Hardware();
+        var unusable = false;
         try
         {
             if (File.Exists(FilePath))
@@ -31,6 +34,7 @@ internal static class TargetIdentity
                 }
 
                 // Made on other hardware: this disk was cloned from another PC. Two PCs must not share a key.
+                unusable = true;
             }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -42,15 +46,15 @@ internal static class TargetIdentity
         }
         catch (Exception ex) when (ex is CryptographicException or System.ComponentModel.Win32Exception)
         {
-            // cannot be decrypted (another account, a damaged file): replaced below
+            unusable = true; // cannot be decrypted (another account, a damaged file): replaced below
         }
 
         var id = Identity.Create();
         try
         {
-            Directory.CreateDirectory(AppInfo.StateDir);
-            File.WriteAllBytes(FilePath, Dpapi.Protect([.. hardware, .. id.ExportPrivateKey()]));
-            kept = true;
+            if (unusable) File.Delete(FilePath); // not otherwise: another process may have stored its key since
+            kept = Identity.StoreNew(FilePath, Dpapi.Protect([.. hardware, .. id.ExportPrivateKey()]));
+            if (!kept && again) return Load(out kept, again: false); // another process has just made one: that one is the key
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
         {

@@ -8,7 +8,7 @@ namespace AgentProbe.Transport;
 /// </summary>
 internal sealed class Msg
 {
-    /// <summary>hello | run | cancel | upload | out | exit | blob</summary>
+    /// <summary>hello | run | cancel | upload | out | exit | blob | stored</summary>
     public string Type { get; set; } = "";
 
     /// <summary>Request id chosen by the controller; replies carry the same id.</summary>
@@ -32,6 +32,12 @@ internal sealed class Msg
     public long Size { get; set; }
 
     public bool Zip { get; set; }
+
+    /// <summary>
+    /// For <c>run</c>: this developer PC answers a file with <c>stored</c> (Code 0: it is on its disk, else it could not
+    /// be saved). For <c>blob</c>: the target waits for that answer. Older versions know neither, on either side.
+    /// </summary>
+    public bool Confirm { get; set; }
 
     /// <summary>
     /// For <c>run</c>: a housekeeping request (a dashboard refresh), not something a person or agent asked for.
