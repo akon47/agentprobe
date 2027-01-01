@@ -55,6 +55,8 @@ internal static class HeapTools
               call). --live, --why and --show walk every reference and take longer on a large heap; when
               --timeout ends them early the output says INCOMPLETE. For .NET Framework and .NET (Core) processes that are 64-bit like
               agentprobe: a 32-bit process cannot be read this way (see `dump --full --keep-remote`).
+              .NET Framework does not always tell of an object that only a local variable of a running method holds:
+              what walks the references (--live, --why, --show, --windows, --save, --diff) can miss it, and says so.
             """, HeapAsync),
     ];
 
@@ -300,6 +302,10 @@ internal static class HeapTools
             if (clr == null) return ctx.Fail($"heap: no .NET runtime is loaded in {p.Name} (pid {p.Pid}): it is not a managed process (or has not started managed code yet).");
             using var runtime = clr.CreateRuntime();
             var heap = runtime.Heap;
+
+            // .NET Framework does not name every register and stack slot that holds an object while an optimised
+            // method runs (seen with 4.8; a debug build and .NET Core do not have this gap).
+            var stackGap = live && clr.Flavor == ClrFlavor.Desktop ? "; .NET Framework: objects held only by a local variable of a running method can be MISSING" : "";
             if (!heap.CanWalkHeap) return ctx.Fail("heap: the snapshot caught the process in the middle of a garbage collection, when its heap cannot be read. Run it again.");
             ctx.Runtime.Audit.Write($"heap of {p.Name} ({p.Pid}) read from a snapshot{(live ? " (reachable objects)" : "")}");
 
@@ -428,7 +434,7 @@ internal static class HeapTools
                     if (found == 0)
                     {
                         ctx.Out.WriteLine(complete
-                            ? $"{p.Name} (pid {p.Pid}): no reachable object whose type contains '{why}' ({objects:N0} reachable objects looked at). If `heap --type {why}` still counts some, they are garbage waiting for a collection."
+                            ? $"{p.Name} (pid {p.Pid}): no reachable object whose type contains '{why}' ({objects:N0} reachable objects looked at). If `heap --type {why}` still counts some, they are {(stackGap.Length == 0 ? "garbage waiting for a collection" : "garbage, or held only by a local variable of a running method, which .NET Framework does not always tell")}."
                             : $"{p.Name} (pid {p.Pid}): INCOMPLETE, stopped after {Format.Duration(sw.Elapsed)} and {objects:N0} objects without meeting a type that contains '{why}'. That is not a 'no': raise --timeout.");
                         return complete ? 0 : 124;
                     }
@@ -443,7 +449,7 @@ internal static class HeapTools
                 var stopped = complete ? "" : $"; INCOMPLETE: stopped after {Format.Duration(sw.Elapsed)}, there may be more (raise --timeout)";
                 if (showObjects.Count == 0)
                 {
-                    ctx.Out.WriteLine($"{p.Name} (pid {p.Pid}, {flavor}): no reachable object of type '{show}' ({objects:N0} reachable objects looked at; snapshot taken in {snapshotMs} ms){stopped}");
+                    ctx.Out.WriteLine($"{p.Name} (pid {p.Pid}, {flavor}): no reachable object of type '{show}' ({objects:N0} reachable objects looked at; snapshot taken in {snapshotMs} ms{stackGap}){stopped}");
                     if (showNear.Count > 0)
                         ctx.Out.WriteLine("types whose name contains it: " + string.Join(", ", showNear.OrderByDescending(n => n.Value).Take(8).Select(n => $"{Format.Clip(n.Key, 90)} ({n.Value:N0})")) + (showNear.Count > 8 ? $" (+{showNear.Count - 8} more)" : ""));
                     return complete ? 0 : 124;
@@ -452,7 +458,7 @@ internal static class HeapTools
                 var shownObjects = Math.Clamp(a.GetInt("top", 5), 1, 50);
                 var wantedFields = a.Get("fields")?.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
                 ctx.Out.WriteLine($"{p.Name} (pid {p.Pid}, {flavor}): {showCount:N0} reachable object{(showCount == 1 ? "" : "s")} of type '{show}'" +
-                                  (showCount > shownObjects ? $", the first {Math.Min(shownObjects, showObjects.Count)} shown (--top)" : "") + $"; snapshot taken in {snapshotMs} ms{stopped}");
+                                  (showCount > shownObjects ? $", the first {Math.Min(shownObjects, showObjects.Count)} shown (--top)" : "") + $"; snapshot taken in {snapshotMs} ms{stopped}{stackGap}");
                 var number = 0;
                 foreach (var address in showObjects.Take(shownObjects)) ctx.Out.Write(Fields(heap.GetObject(address), ++number, wantedFields));
                 return complete ? 0 : 124;
@@ -478,7 +484,7 @@ internal static class HeapTools
             {
                 if (!complete) return ctx.Fail($"heap --save: stopped after {Format.Duration(sw.Elapsed)}, before all objects were counted: nothing was saved (raise --timeout).");
                 lock (Saved) Saved[save] = (p.Pid, p.CreateTime, DateTime.UtcNow, stats.ToDictionary(s => s.Key, s => (s.Value.Count, s.Value.Bytes)));
-                ctx.Out.WriteLine($"saved '{save}': {objects:N0} reachable objects of {stats.Count:N0} types, {Format.Bytes(bytes)} ({p.Name} pid {p.Pid}, snapshot taken in {snapshotMs} ms). Later: heap {p.Pid} --diff {save}");
+                ctx.Out.WriteLine($"saved '{save}': {objects:N0} reachable objects of {stats.Count:N0} types, {Format.Bytes(bytes)} ({p.Name} pid {p.Pid}, snapshot taken in {snapshotMs} ms{stackGap}). Later: heap {p.Pid} --diff {save}");
                 return 0;
             }
 
@@ -488,7 +494,7 @@ internal static class HeapTools
                     .Select(n => (name: n, now: stats.GetValueOrDefault(n)?.Count ?? 0, was: before.types.GetValueOrDefault(n).count, size: (stats.GetValueOrDefault(n)?.Bytes ?? 0) - before.types.GetValueOrDefault(n).bytes))
                     .Where(x => x.now != x.was).ToList();
                 var total = objects - before.types.Values.Sum(v => v.count);
-                ctx.Out.WriteLine($"{p.Name} (pid {p.Pid}, {flavor}): {total:+#,0;-#,0;0} reachable objects since '{diff}' {Format.Duration(DateTime.UtcNow - before.at)} ago, {changes.Count:N0} types changed; snapshot taken in {snapshotMs} ms" +
+                ctx.Out.WriteLine($"{p.Name} (pid {p.Pid}, {flavor}): {total:+#,0;-#,0;0} reachable objects since '{diff}' {Format.Duration(DateTime.UtcNow - before.at)} ago, {changes.Count:N0} types changed; snapshot taken in {snapshotMs} ms{stackGap}" +
                                   (complete ? "" : $"; INCOMPLETE: stopped after {Format.Duration(sw.Elapsed)}, so the counts of now are too low (raise --timeout)"));
                 var d = new Table(">CHANGE", ">NOW", ">BYTES", "TYPE");
                 foreach (var x in changes.OrderBy(x => x.now > x.was ? 0 : 1).ThenByDescending(x => Math.Abs(x.size)).Take(top))
@@ -505,7 +511,7 @@ internal static class HeapTools
             {
                 ctx.Out.WriteLine($"{p.Name} (pid {p.Pid}, {flavor}): {shown.Sum(s => s.Value.Count):N0} reachable window objects of {shown.Count:N0} types" +
                                   (asked.Length > 0 ? $" matching {asked}" : "") +
-                                  $" (WPF Window, WinForms Form and types derived from them; {objects:N0} reachable objects looked at); snapshot taken in {snapshotMs} ms{incomplete}");
+                                  $" (WPF Window, WinForms Form and types derived from them; {objects:N0} reachable objects looked at); snapshot taken in {snapshotMs} ms{incomplete}{stackGap}");
                 if (shown.Count == 0) return complete ? 0 : 124;
                 var w = new Table(">COUNT", ">SHOWN", ">CLOSED", "TYPE");
                 foreach (var s in shown.Take(top))
@@ -528,7 +534,7 @@ internal static class HeapTools
 
             ctx.Out.WriteLine($"{p.Name} (pid {p.Pid}, {flavor}): {objects:N0} {(live ? "reachable " : "")}objects, {Format.Bytes(bytes)}" +
                               (live ? "" : " on the managed heap, garbage not yet collected included (--live leaves it out)") +
-                              $"; snapshot taken in {snapshotMs} ms" + incomplete);
+                              $"; snapshot taken in {snapshotMs} ms{incomplete}{stackGap}");
             if (shown.Count == 0)
             {
                 if (asked.Length == 0)
@@ -663,6 +669,15 @@ internal static class HeapTools
                     return s == null ? "null" : Text(s);
                 }
 
+                case ClrElementType.Struct when f.Size == 0 && f.Type?.Name == "System.Void":
+                {
+                    // A reference whose class the runtime has not loaded yet comes as this. Null, as long as nobody
+                    // has made such an object.
+                    var raw = new byte[8];
+                    if (f.ContainingType is not { } holder || holder.Heap.Runtime.DataTarget.DataReader.Read(f.GetAddress(address, interior), raw) != 8) return "(memory not readable)";
+                    return BitConverter.ToUInt64(raw) == 0 ? "null" : "(of a type that is not known: not read)";
+                }
+
                 case ClrElementType.Struct:
                 {
                     var typeName = Format.Clip(f.Type?.Name ?? "struct", 100);
@@ -715,11 +730,8 @@ internal static class HeapTools
     private static bool IsType(string typeName, string asked)
     {
         if (typeName.Equals(asked, StringComparison.OrdinalIgnoreCase)) return true;
-        var generic = typeName.IndexOf('<');
-        var bare = generic < 0 ? typeName : typeName[..generic];
-        if (bare.Equals(asked, StringComparison.OrdinalIgnoreCase)) return true;
-        var dot = bare.LastIndexOfAny(['.', '+']);
-        return dot >= 0 && bare[(dot + 1)..].Equals(asked, StringComparison.OrdinalIgnoreCase);
+        var (full, _, own) = NameParts(typeName); // not cut at the first '<': Cache<Item>+Node is a Node, not a Cache
+        return full.Equals(asked, StringComparison.OrdinalIgnoreCase) || own.Equals(asked, StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>The references from a root down to <paramref name="found"/>, one object per line, with the field that holds each next one.</summary>
