@@ -99,11 +99,12 @@ using System; using System.Collections.Generic; using System.Diagnostics; using 
 public class ApWindow : System.Windows.Forms.Form {
   protected override bool ShowWithoutActivation { get { return true; } }
   protected override System.Windows.Forms.CreateParams CreateParams { get { var p = base.CreateParams; p.ExStyle |= 0x08000080; return p; } }
-  [MethodImpl(MethodImplOptions.NoInlining)] public static void Compute(string stop) { var s = Stopwatch.StartNew(); long x = 0; while (s.ElapsedMilliseconds < 60000 && !File.Exists(stop)) for (int i = 0; i < 10000000; i++) x += i * x; GC.KeepAlive(x); }
+  static volatile bool enough; // set by another thread: the one that computes is never found in anything else
+  [MethodImpl(MethodImplOptions.NoInlining)] public static void Compute() { long x = 0; while (!enough) for (int i = 0; i < 10000000; i++) x += i * x; GC.KeepAlive(x); }
   public static void Run(string go, int mega) {
     var ballast = new List<byte[]>(); for (int i = 0; i < mega; i++) { var b = new byte[1 << 20]; for (int k = 0; k < b.Length; k += 4096) b[k] = 1; ballast.Add(b); }
     var f = new ApWindow { Text = "ApProc Window", StartPosition = System.Windows.Forms.FormStartPosition.Manual, Location = new System.Drawing.Point(-3000, -3000), ShowInTaskbar = false };
-    var t = new System.Windows.Forms.Timer { Interval = 50 }; t.Tick += delegate { if (File.Exists(go)) { t.Stop(); Compute(go + ".stop"); } }; t.Start(); System.Windows.Forms.Application.Run(f); GC.KeepAlive(ballast);
+    var t = new System.Windows.Forms.Timer { Interval = 50 }; t.Tick += delegate { if (File.Exists(go)) { t.Stop(); new Thread(() => { var s = Stopwatch.StartNew(); while (s.ElapsedMilliseconds < 60000 && !File.Exists(go + ".stop")) Thread.Sleep(50); enough = true; }) { IsBackground = true }.Start(); Compute(); } }; t.Start(); System.Windows.Forms.Application.Run(f); GC.KeepAlive(ballast);
   }
 }
 public class ApHeld { public int A = 7; public static ApHeld Kept = new ApHeld(); }
@@ -165,9 +166,10 @@ public static class ApProc {
   }
   [DllImport("user32", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowW(string type, string title);
   [DllImport("user32")] static extern bool IsHungAppWindow(IntPtr window);
-  // What Windows says of the window that hangs, all the time while agentprobe looks at its program.
+  // What Windows says of the window that hangs, all the time while agentprobe looks at its program. It says so only
+  // some seconds after the window stopped answering: that is waited for.
   static void HungMeanwhile(string exe, string args) {
-    var w = FindWindowW(null, "ApProc Window"); bool before = IsHungAppWindow(w); int answers = 0;
+    var w = FindWindowW(null, "ApProc Window"); for (var s = Stopwatch.StartNew(); s.ElapsedMilliseconds < 20000 && !IsHungAppWindow(w);) Thread.Sleep(50); bool before = IsHungAppWindow(w); int answers = 0;
     var p = Process.Start(new ProcessStartInfo(exe, args) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true }); var text = p.StandardOutput.ReadToEndAsync();
     while (!p.HasExited) { if (!IsHungAppWindow(w)) answers++; Thread.Sleep(2); }
     Console.WriteLine("hung before: " + before + ", looks that said it answers: " + answers + ", " + (text.Result.Contains("paused") ? "paused" : "not paused") + "\n" + text.Result);
