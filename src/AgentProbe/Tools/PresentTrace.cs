@@ -29,29 +29,33 @@ internal static class PresentTrace
     /// <summary>One measurement at a time: the session has one name.</summary>
     private static readonly SemaphoreSlim One = new(1, 1);
 
-    public static async Task<(List<Present> presents, string? lost, string? problem)> WatchAsync(TimeSpan length, CancellationToken ct)
+    /// <returns>Also from when to when it was listened, in the time of <see cref="Present.At"/>.</returns>
+    public static async Task<(List<Present> presents, string? lost, string? problem, long from, long to)> WatchAsync(TimeSpan length, CancellationToken ct)
     {
         await One.WaitAsync(ct);
         try
         {
             _presents = [];
             Open.Clear();
-            if (Begin(out var session, out var trace) is { } problem) return ([], null, problem);
+            if (Begin(out var session, out var trace) is { } problem) return ([], null, problem, 0, 0);
             var pump = new Thread(() => Pump(trace)) { IsBackground = true, Name = "etw-presents" };
             pump.Start();
             string? lost;
+            var from = DateTime.UtcNow.ToFileTimeUtc();
+            long to;
             try
             {
                 await Task.Delay(length, ct);
             }
             finally
             {
+                to = DateTime.UtcNow.ToFileTimeUtc();
                 lost = End(session);
                 pump.Join(5000); // what is still in the buffers is delivered first
                 AccessTracer.CloseTrace(trace);
             }
 
-            return (_presents, lost, null);
+            return (_presents, lost, null, from, to);
         }
         finally
         {
