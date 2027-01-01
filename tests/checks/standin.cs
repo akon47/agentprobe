@@ -252,6 +252,7 @@ namespace ApVerify
                         new Thread(() => { try { Run(w, id, (string)m["tool"]); } catch (Exception) { } }) { IsBackground = true }.Start();
                     }
                     else if (type == "stored") { Note("stored " + (m.ContainsKey("code") ? m["code"] : 0)); lock (_stored) if (_stored.ContainsKey(id)) _stored[id].Set(); }
+                    else if (type == "hello") { } // how the developer PC calls itself: no command
                     else if (type != "data") Note(type);
                     else if ((bool)m["eof"]) { Note("file arrived"); Say(w, id, "out", "stored it\n", 0); Say(w, id, "exit", null, 0); }
                 }

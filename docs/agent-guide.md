@@ -128,7 +128,7 @@ agentprobe kill app            # by force
   (`agentprobe.exe : ...`, `NativeCommandError`): the text after `agentprobe.exe :` is the message.
 - Start a GUI app with `start --exe`, not as a command. stdin is closed: pass `-Force`/`-Confirm:$false`/`/quiet`.
 - The default folder is the session workspace: `agentprobe push .\bin\Release build` puts a folder there. It is
-  deleted at `end`. One file pushed to a name without an extension goes into a folder of that name
+  deleted at `end`. A new file has the permissions of the folder it is pushed into, a replaced one keeps its own. One file pushed to a name without an extension goes into a folder of that name
   (`push .\pub\Probe.exe probe` gives `probe\Probe.exe`); the answer says where it went. A pushed `.ps1` that is
   UTF-8 with non-ASCII text and no byte-order mark gets one (Windows PowerShell 5.1 reads it wrongly without), and
   the answer says so. Rights are those of whoever started agentprobe on the target; only the person there can raise them (`elevate` asks).
@@ -345,7 +345,7 @@ agentprobe wait --idle MyApp --below 25                              # "finished
 - A command that takes minutes can outlive the connection (a VPN that changes the address, a network blip): it goes
   on there, and `exec` ends with exit 75. `exec --reattach 5m` waits that long for the target to connect again and
   for the command to end, and then answers with the rest of its output and its exit code: no `list`, `history` and
-  `result` afterwards. If agentprobe was started anew there, the output is lost with the old session and that is said. `result <#> --wait 5m` does the same for a run that is already cut off.
+  `result` afterwards. If agentprobe was started anew there, the output is lost with the old session and that is said. `result <#> --wait 5m` does the same for a run that is already cut off (exit 124: it still runs).
 - `close <app>` ends an app as its X button does, so it can save its settings, and waits for it: the answer gives
   its exit code, or what keeps it from ending (the question it asks, with its text and buttons; a window it hid
   while it runs on). An app whose window is disabled under a dialog is not asked at all: answer the dialog first.
@@ -546,7 +546,8 @@ agentprobe history                        # confirm where you were
 ```
 Unattended targets need Windows auto-logon; background jobs do not survive a reboot, the workspace does.
 Settings this session changed (`crashdumps on`, `keep`, a firewall rule) are put back before the reboot, and the
-answer names them: turn them on again afterwards if you still need them.
+answer names them: turn them on again afterwards if you still need them. With `keep` in use, commands and jobs that
+still run are ended first: they could write those settings again.
 History also survives a reboot of the target and an update of agentprobe there (those entries have no output any
 more). `orphaned` runs finished after the connection dropped; `agentprobe result <#>` returns their output.
 `history` keeps the last 300 commands (60 of them across a reboot or an update), and `result` the end of each one's
