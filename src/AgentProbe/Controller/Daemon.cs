@@ -319,12 +319,16 @@ internal sealed partial class Daemon
             // nor the commands meant for the first one go to it unseen.
             var key = machineId;
             var own = machineId + ":" + conn.Fingerprint;
-            if (_targets.Values.FirstOrDefault(r => r.MachineId == machineId && r.Connection?.Fingerprint == conn.Fingerprint) is { } mine)
+            var sameKey = _targets.Values.Where(r => r.MachineId == machineId && r.Connection?.Fingerprint == conn.Fingerprint).ToList();
+            bool SameStart(TargetRecord r) => r.Connection!.Info.GetValueOrDefault("started") == conn.Info.GetValueOrDefault("started");
+            static bool Live(TargetRecord r) => r.Connection is { Alive: true } c && DateTime.UtcNow - c.LastFrameUtc < TimeSpan.FromSeconds(15);
+            if (sameKey.Count > 0)
             {
+                // Its own record: that of this very process, else of one that is away (with clones, the one from the same address).
+                var mine = sameKey.FirstOrDefault(SameStart) ?? sameKey.Where(r => !Live(r)).OrderByDescending(r => r.Address == conn.Address.ToString()).ThenByDescending(r => r.LastSeenUtc).FirstOrDefault();
+
                 // The same key twice at the same time, from two sessions: a clone that took the key along.
-                key = mine.Connection is { Alive: true } twin && DateTime.UtcNow - twin.LastFrameUtc < TimeSpan.FromSeconds(15)
-                      && twin.Info.GetValueOrDefault("started") != conn.Info.GetValueOrDefault("started")
-                    ? own + ":" + conn.Info.GetValueOrDefault("started") : mine.Key;
+                key = mine?.Key ?? own + ":" + conn.Info.GetValueOrDefault("started");
             }
             else if (_knownKeys.TryGetValue(machineId, out var known) && known != conn.Fingerprint)
             {
@@ -1930,17 +1934,18 @@ internal sealed partial class Daemon
             }
         }));
 
-        var worst = 0;
         foreach (var g in results.GroupBy(r => (r.code, r.text)).OrderByDescending(g => g.Count()))
         {
             var names = g.Select(r => r.DisplayName).OrderBy(n => n, StringComparer.OrdinalIgnoreCase).ToList();
             var shown = string.Join(", ", names.Take(12)) + (names.Count > 12 ? $", +{names.Count - 12} more" : "");
             await output($"== {names.Count} target{(names.Count == 1 ? "" : "s")} (exit {g.Key.code}): {shown}\n{g.Key.text}");
-            if (g.Key.code != 0) worst = g.Key.code;
         }
 
-        return worst;
+        return Worst(results.Select(r => r.code));
     }
+
+    /// <summary>One exit code for several PCs, whatever their order: 0 when all of them are 0, else the highest (a crash code, which is negative, is higher than any other).</summary>
+    private static int Worst(IEnumerable<int> codes) => codes.OrderByDescending(c => unchecked((uint)c)).FirstOrDefault();
 
     private async Task<int> WaitForRebootAsync(TargetConnection before, int timeoutSec, int delaySec, Func<string, Task> output, Func<string, Task> err, CancellationToken ct)
     {

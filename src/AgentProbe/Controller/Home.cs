@@ -118,10 +118,10 @@ internal static partial class Home
 
     private sealed record Facts(string Url, string Key, string Addresses, string Targets, string Update, string Other);
 
-    private static async Task<Facts?> FetchAsync()
+    private static async Task<Facts?> FetchAsync(bool start = true)
     {
         var sw = new StringWriter();
-        var code = await Cli.DaemonAsync(new PipeMsg { Op = "home" }, "home", true, sw);
+        var code = await Cli.DaemonAsync(new PipeMsg { Op = "home" }, "home", true, sw, start: start);
         var values = new Dictionary<string, string>();
         foreach (var line in sw.ToString().Split('\n', StringSplitOptions.RemoveEmptyEntries))
         {
@@ -203,7 +203,11 @@ internal static partial class Home
             };
         }
 
-        public string Url { get; }
+        /// <summary>The dashboard's address now: a background process that was started again has another one.</summary>
+        public volatile string Url;
+
+        /// <summary>False once the background process was stopped from somewhere else: this screen does not start it again by itself.</summary>
+        public volatile bool Running = true;
 
         /// <summary>Names of the connected PCs; refreshed while the screen is open.</summary>
         public volatile string Targets;
@@ -236,7 +240,9 @@ internal static partial class Home
 
         public string Tip { get; }
 
-        public string Connected => Lang.T("Connected now: ", "지금 연결된 PC: ") + (Targets.Length == 0 ? Lang.T("none yet", "아직 없음") : Targets);
+        public string Connected => !Running
+            ? Lang.T("agentprobe's background process was stopped, so no PC can connect. The next command starts it again.", "agentprobe의 백그라운드 프로세스가 종료되어 PC가 연결할 수 없습니다. 다음 명령이 다시 시작합니다.")
+            : Lang.T("Connected now: ", "지금 연결된 PC: ") + (Targets.Length == 0 ? Lang.T("none yet", "아직 없음") : Targets);
     }
 
     private static void PrintPlain(Content c, TextWriter o)
@@ -244,7 +250,7 @@ internal static partial class Home
         o.WriteLine(c.Title);
         o.WriteLine();
         o.WriteLine("  " + Lang.T("Dashboard (open in a browser on this PC)", "대시보드 (이 PC의 브라우저에서 열기)"));
-        o.WriteLine("    " + c.Url);
+        o.WriteLine("    " + (c.Running ? c.Url : "agentprobe dashboard  " + Lang.T("(the background process was stopped; this starts it)", "(백그라운드 프로세스가 종료되었습니다. 이 명령이 다시 시작합니다)")));
         o.WriteLine();
         o.WriteLine("  " + c.Give);
         o.WriteLine();
@@ -326,7 +332,9 @@ internal static partial class Home
         private List<string> _lastWords = [];
         private readonly (DateTime time, long size) _exeAtStart = ExeStamp();
         private volatile bool _layout = true;
-        private volatile bool _refreshPaused; // `stop` is running: asking the background process now would start it again
+        private volatile bool _refreshPaused; // `stop` is running: what it answers now is over in a moment
+        private bool _updateStopped;          // Esc ended the command, but the exe may have been on its way already
+        private long _nextLook;
         private Block? _dropped;              // the line that says how many lines of a long output are gone
         private int _droppedLines;
         private string _status = "";
@@ -410,7 +418,8 @@ internal static partial class Home
             blocks.Add(new Block(Lang.T("This PC", "이 PC"), 2));
             Item(Lang.T("Open the dashboard", "대시보드 열기"), () =>
             {
-                if (Environment.TickCount64 - _browserOpened > 1000) OpenBrowser(_c.Url); // a double-click opens one page, not two
+                if (Environment.TickCount64 - _browserOpened > 1000 && !OpenDashboard()) // a double-click opens one page, not two
+                    return Lang.T("could not reach the agentprobe background process", "agentprobe 백그라운드 프로세스에 연결하지 못했습니다");
                 _browserOpened = Environment.TickCount64;
                 return Lang.T("opened in the browser", "브라우저에서 열었습니다");
             });
@@ -449,6 +458,15 @@ internal static partial class Home
                 return "";
             }));
             return blocks;
+        }
+
+        /// <summary>At the address it has now, and with the background process started if it was stopped.</summary>
+        private bool OpenDashboard()
+        {
+            if (FetchAsync().GetAwaiter().GetResult() is not { } facts) return false;
+            (_c.Url, _c.Running) = (facts.Url, true);
+            OpenBrowser(_c.Url);
+            return true;
         }
 
         private void GoHome()
@@ -491,7 +509,7 @@ internal static partial class Home
                     _process = null;
                     if (item.code != 0) Append(new Block(Lang.T($"(exit code {item.code})", $"(종료 코드 {item.code})"), 0, Sgr: "90"));
                     var updating = IsUpdate(_lastWords) && !_lastWords.Contains("--check");
-                    if (updating && item.code == 0 && ExeStamp() != _exeAtStart)
+                    if (updating && (item.code == 0 || _updateStopped) && Replaced())
                     {
                         // This PC's exe was replaced: this screen is the old version, so it makes way for the new one.
                         (_updated, _exit) = (true, true);
@@ -528,6 +546,17 @@ internal static partial class Home
                 {
                     (_status, _statusUntil) = ("", 0);
                     _dirty = true;
+                }
+
+                if (_updateStopped && _process == null && Environment.TickCount64 > _nextLook)
+                {
+                    // The update was stopped here when the new exe was just being put in place: it is there now.
+                    _nextLook = Environment.TickCount64 + 500;
+                    if (Replaced())
+                    {
+                        (_updated, _exit) = (true, true);
+                        continue;
+                    }
                 }
 
                 if (_rebuild)
@@ -931,8 +960,9 @@ internal static partial class Home
             switch (name)
             {
                 case "dashboard" when !words.Any(w => w is "--help" or "-h" or "/?"):
-                    OpenBrowser(_c.Url);
-                    Append(new Block(Lang.T("opened in the browser: ", "브라우저에서 열었습니다: ") + _c.Url));
+                    Append(OpenDashboard()
+                        ? new Block(Lang.T("opened in the browser: ", "브라우저에서 열었습니다: ") + _c.Url)
+                        : new Block(Lang.T("could not reach the agentprobe background process", "agentprobe 백그라운드 프로세스에 연결하지 못했습니다"), 0, Sgr: "33"));
                     OfferBack();
                     return;
                 case "share" when !words.Any(w => w is "--dry-run" or "--help" or "-h" or "/?"):
@@ -1021,7 +1051,10 @@ internal static partial class Home
             try
             {
                 if (!process.HasExited) process.Kill(true);
-                Append(new Block(Lang.T("(stopped)", "(중단함)"), 0, Sgr: "90"));
+                _updateStopped |= IsUpdate(_lastWords) && !_lastWords.Contains("--check");
+                Append(new Block(IsUpdate(_lastWords)
+                    ? Lang.T("(stopped; a new exe that was already being put in place is not taken back)", "(중단함. 이미 교체하기 시작한 exe는 되돌리지 않습니다)")
+                    : Lang.T("(stopped)", "(중단함)"), 0, Sgr: "90"));
             }
             catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception or AggregateException)
             {
@@ -1043,8 +1076,16 @@ internal static partial class Home
                     await Task.Delay(3000, _refreshStop.Token);
                     if (_closing) return;
                     if (_refreshPaused) continue;
-                    var facts = await FetchAsync();
-                    if (facts == null || _refreshStop.IsCancellationRequested) continue;
+                    var facts = await FetchAsync(start: false); // `agentprobe stop` in another terminal is not undone from here
+                    if (_refreshPaused || _refreshStop.IsCancellationRequested) continue;
+                    if (facts == null)
+                    {
+                        if (_c.Running && await Cli.BackgroundProcessGoneAsync(TimeSpan.Zero)) (_c.Running, _layout) = (false, true);
+                        continue;
+                    }
+
+                    _c.Url = facts.Url;
+                    if (!_c.Running) (_c.Running, _layout) = (true, true);
                     if (facts.Update != _c.Update || facts.Other != _c.Other)
                     {
                         (_c.Update, _c.Other) = (facts.Update, facts.Other);
@@ -1067,6 +1108,9 @@ internal static partial class Home
         }
 
         /// <summary>Tells one file at the exe's path from another: an update puts a new file there.</summary>
+        private bool Replaced() => ExeStamp() is var now && now != default && now != _exeAtStart;
+
+        /// <summary>The time and the size of the file at the exe's path; nothing while there is none.</summary>
         private static (DateTime time, long size) ExeStamp()
         {
             try

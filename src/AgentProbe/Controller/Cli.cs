@@ -1193,9 +1193,11 @@ internal static partial class Cli
     public static bool StdinTaken { get; set; }
 
     /// <exception cref="OperationCanceledException"><see cref="CallCancelled"/>: the connection is closed, which makes the background process cancel the command on the target.</exception>
-    public static async Task<int> DaemonAsync(PipeMsg req, string tool, bool full, TextWriter? capture = null, bool quietOk = false)
+    /// <param name="start">Start the background process when there is none; otherwise 75 is returned then, without a word.</param>
+    public static async Task<int> DaemonAsync(PipeMsg req, string tool, bool full, TextWriter? capture = null, bool quietOk = false, bool start = true)
     {
-        var pipe = await ConnectOrStartAsync();
+        var pipe = start ? await ConnectOrStartAsync() : await TryConnectAsync();
+        if (pipe == null && !start) return 75;
         if (pipe == null)
         {
             return Fail(_otherRights

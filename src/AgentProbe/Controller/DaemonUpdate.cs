@@ -145,12 +145,14 @@ internal sealed partial class Daemon
             return 0;
         }
 
-        var (online, busy) = Load();
-        if (busy > 0 && !force)
+        async Task<int> HoldBackAsync()
         {
             await error(BusyNotice(ko) + L("\nTo update now anyway: agentprobe update --force", "\n그래도 지금 업데이트하려면: agentprobe update --force"));
             return HeldBack;
         }
+
+        var (online, busy) = Load();
+        if (busy > 0 && !force) return await HoldBackAsync();
 
         if (Interlocked.Exchange(ref _updating, 1) != 0)
         {
@@ -162,7 +164,9 @@ internal sealed partial class Daemon
         try
         {
             await output(L($"downloading agentprobe {latest.Version}...\n", $"agentprobe {latest.Version} 내려받는 중...\n"));
-            await Updater.InstallAsync(latest, AppInfo.ExePath, ct);
+
+            // The download can take minutes: a command that was started meanwhile counts like one that ran before.
+            if (!await Updater.InstallAsync(latest, AppInfo.ExePath, ct, () => force || Load().busy == 0)) return await HoldBackAsync();
             Log($"updated {AppInfo.ExePath} from {AppInfo.Version} to {latest.Version}; restarting");
 
             // The successor is started before anything is promised; it waits until this process has left.
@@ -337,14 +341,11 @@ internal sealed partial class Daemon
             }
         }));
 
-        var worst = 0;
-        foreach (var (code, text) in results)
-        {
-            await (code == 0 ? output(text + "\n") : error(text));
-            if (code != 0) worst = code;
-        }
+        foreach (var (code, text) in results) await (code == 0 ? output(text + "\n") : error(text));
 
-        return worst;
+        // A failure counts before a PC that was only held back, whichever was last.
+        var failed = Worst(results.Select(r => r.code).Where(c => c != HeldBack));
+        return failed != 0 ? failed : Worst(results.Select(r => r.code));
     }
 
     /// <summary>Brings one connected PC to this PC's version. The session there resumes by itself, approval included.</summary>
@@ -397,6 +398,7 @@ internal sealed partial class Daemon
         if (code != 0) return (code, L($"{name}: could not send the new exe: ", $"{name}: 새 exe를 보내지 못했습니다: ") + said.ToString().Trim());
 
         said.Clear();
+        var before = _targets.Values.Select(x => x.Connection).OfType<TargetConnection>().ToList(); // with this key there can be another PC, too (a clone)
         code = await RunOneAsync(t, new PipeMsg { Op = "run", Tool = "selfupdate", Args = force ? [pushed, "--force"] : [pushed] }, sink, ct);
         if (code == 127)
         {
@@ -411,7 +413,7 @@ internal sealed partial class Daemon
         var sw = Stopwatch.StartNew();
         while (sw.Elapsed < TimeSpan.FromSeconds(60))
         {
-            if (_targets.Values.FirstOrDefault(x => x.Online && x.Connection != t && x.Connection!.Fingerprint == t.Fingerprint && !SameProcess(t, x.Connection)) is { } r)
+            if (_targets.Values.FirstOrDefault(x => x.Online && x.Connection!.Fingerprint == t.Fingerprint && !before.Any(b => b == x.Connection || SameProcess(b, x.Connection))) is { } r)
             {
                 // What the target itself reported about things it stopped or could no longer follow goes along.
                 var told = said.ToString();
