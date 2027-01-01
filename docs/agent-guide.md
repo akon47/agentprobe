@@ -165,7 +165,7 @@ none named; `4` held back because something is running, or `update` would put an
 refused, by the person at the target (ask the user); `6` refused: the PC is shared read-only; `7` `http` got no answer; `75` connection
 lost (the command may still be running: see `history`; `exec --reattach 5m` waits for it instead); `124` timeout; `130` cancelled. Crash codes are decoded,
 e.g. `0xC0000005 access violation`, `0xC0000135 DLL not found`, `0xE0434352 .NET exception`; `0x80008081` to
-`0x800080A7` come from the .NET host (`deps <exe>` says why).
+`0x800080A7` come from the .NET host (`deps <exe>` says why). Several PCs (`-t a,b`): the highest of their codes, so `0` means all of them.
 
 Full option lists: `agentprobe help <command>`.
 
@@ -714,7 +714,8 @@ version than this PC (`agentprobe -t <name> update`: sends this PC's exe; the ta
 session, approval and workspace carry over; settings this session changed are put back and captures stop, as with
 `elevate`). When the target has the newer version, or is shared read-only, the line says what to do instead. Tell the user instead of updating on your own: an update restarts
 agentprobe's background process, and a command you are waiting for ends with exit 75 (fetch it with `result <#>`).
-Both commands hold back with exit 4 and an explanation while commands are running; `--force` is the user's call.
+Both commands hold back with exit 4 and an explanation while commands are running, also for one that was started during the
+download; `--force` is the user's call. With several PCs a failed update counts before one that was held back.
 `update --check` (with or without `-t`) only reports. If your shell is a pseudo-terminal on a Korean Windows and
 agentprobe's own messages come out in Korean, set `AGENTPROBE_LANG=en`.
 

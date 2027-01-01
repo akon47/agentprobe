@@ -75,6 +75,7 @@ input[type=checkbox]:checked::after{content:"";width:8px;height:4px;border:solid
 .busy .dot,.dot.busy{background:var(--busy);box-shadow:0 0 0 3px color-mix(in srgb,var(--busy) 22%,transparent)}
 .offline .dot,.dot.offline{background:var(--off)}
 .tag{display:inline-flex;align-items:center;height:18px;padding:0 6px;border-radius:5px;font-size:11px;font-weight:500;color:var(--muted);background:var(--subtle);border:1px solid var(--border);white-space:nowrap}
+.tag:empty{display:none}
 .tag.admin{color:#b45309;background:color-mix(in srgb,var(--busy) 12%,var(--surface));border-color:color-mix(in srgb,var(--busy) 35%,var(--border))}
 :root[data-theme=dark] .tag.admin{color:var(--busy)}
 kbd{font:500 11px var(--ui);color:var(--muted);border:1px solid var(--border);border-radius:4px;padding:0 5px;background:var(--subtle)}
@@ -126,7 +127,7 @@ kbd{font:500 11px var(--ui);color:var(--muted);border:1px solid var(--border);bo
 .tile.offline .shot img{filter:grayscale(1) brightness(.55)}
 /* only while there is no picture: its icon would show through the middle of one */
 .shot img~.ph{display:none}
-.ph{display:flex;flex-direction:column;align-items:center;gap:8px}.ph svg{width:26px;height:26px;opacity:.6}
+.ph{display:flex;flex-direction:column;align-items:center;gap:8px;padding:0 20px;text-align:center}.ph svg{width:26px;height:26px;opacity:.6}
 .badge{position:absolute;left:10px;top:10px;display:flex;align-items:center;gap:6px;height:22px;padding:0 9px;border-radius:11px;font-size:11.5px;font-weight:500;color:var(--fg2);background:color-mix(in srgb,var(--surface) 86%,transparent);backdrop-filter:blur(8px);border:1px solid var(--border);font-variant-numeric:tabular-nums}
 .age{position:absolute;right:10px;bottom:10px;height:20px;padding:0 8px;border-radius:10px;font-size:11px;line-height:20px;background:rgba(9,9,11,.6);color:#fff;font-variant-numeric:tabular-nums}
 .meta{padding:12px 14px 13px}
@@ -235,8 +236,9 @@ a.btn{text-decoration:none}
 .copy{display:flex;gap:8px;align-items:flex-start;margin-top:8px}
 .copy code{flex:1;font:12.5px/1.55 var(--mono);background:var(--subtle);border:1px solid var(--border);border-radius:var(--r);padding:8px 11px;white-space:pre-wrap;overflow-wrap:anywhere}
 .guide{margin-top:8px;max-height:280px;overflow:auto;border:1px solid var(--border);border-radius:10px;background:var(--subtle);padding:12px 14px}
-.toast{position:fixed;left:50%;bottom:24px;transform:translate(-50%,6px);background:var(--fg);color:var(--bg);height:34px;padding:0 14px;border-radius:17px;font-size:12.5px;font-weight:500;display:flex;align-items:center;opacity:0;pointer-events:none;transition:opacity .18s,transform .18s;z-index:9;box-shadow:var(--shadow-md)}
+.toast{position:fixed;left:50%;bottom:24px;transform:translate(-50%,6px);background:var(--fg);color:var(--bg);height:34px;padding:0 14px;border-radius:17px;font-size:12.5px;font-weight:500;display:flex;align-items:center;max-width:min(640px,92vw);opacity:0;pointer-events:none;transition:opacity .18s,transform .18s;z-index:9;box-shadow:var(--shadow-md)}
 .toast.show{opacity:1;transform:translate(-50%,0)}
+.toast.long{height:auto;min-height:34px;width:max-content;padding:9px 16px;white-space:pre-wrap}
 @media(max-width:1000px){.drawer.open{position:fixed;inset:0;width:100%;z-index:5}.filters{display:none}}
 /* a window beside another one, or a phone: the controls go under each other instead of off the right edge */
 @media(max-width:700px){
@@ -357,16 +359,18 @@ const I18N = {
     empty_t: 'No PC has connected yet', empty_d: 'Share a PC and it appears here by itself.',
     empty_1: 'Copy <code>agentprobe.exe</code> to the PC you want to test.', empty_2: 'Run it there and approve this PC.', empty_3: 'Use <code>agentprobe list</code> or this page.',
     none_t: 'Nothing matches', none_d: 'Clear the search or pick another filter.',
-    waiting: 'waiting for screen…', spaused: 'screens paused', admin: 'Admin', user: 'User', ago: '{0} ago',
+    waiting: 'waiting for screen…', spaused: 'screens paused', admin: 'Admin', user: 'User', readonly: 'read-only', ago: '{0} ago',
     h_name: 'Name', h_state: 'State', h_machine: 'Machine', h_user: 'User', h_address: 'Address', h_os: 'OS', h_last: 'Last command', h_ver: 'Ver',
     rename: 'Rename', t_overview: 'Overview', t_screen: 'Screen', t_processes: 'Processes', t_activity: 'Activity', t_console: 'Console',
-    refresh: 'Refresh', noout: '(no output)', is_offline: '{0} is offline', last_seen: 'Last seen {0}.', last_cmd: 'Last command',
+    refresh: 'Refresh', noout: '(no output)', is_offline: '{0} is offline', last_seen: 'Last seen {0}.', last_cmd: 'Last command', gone: '{0} is not connected any more',
     connection: 'Connection', rights: 'Rights', r_admin: 'administrator (elevated)', r_user: 'standard user', key: 'Key',
     health: 'Health', system: 'System', every3: 'every 3 s',
     screen_hint: 'Viewing only. To drive the PC use the Console tab (click, type, key) or let the agent do it.',
+    screen_hint_ro: 'Viewing only. This PC is shared read-only: commands that change something there are refused.',
     p_cpu: 'Using CPU now', p_mem: 'Largest by memory', p_win: 'Windows', a_cmds: 'Commands run on this PC', a_jobs: 'Background jobs',
     a_hint: 'What changed something on that PC is on record there in agentprobe-activity.log, next to the exe.',
-    c_intro1: 'Any agentprobe command works here, exactly as in a terminal. For example:', c_intro2: 'It runs on {0}. The person there sees it, and what changes something is recorded in the activity log of that PC.',
+    queued: 'waiting until one of the commands above has ended',
+    c_intro1: 'Commands that run on a shared PC work here as they do in a terminal. Those for this PC itself (list, update, push, guide, report ...) need the terminal. For example:', c_intro2: 'It runs on {0}. The person there sees it, and what changes something is recorded in the activity log of that PC.',
     c_ph: 'command, e.g.  exec Get-Date', run: 'Run', rename_q: 'Name for this PC (no spaces; empty = use the machine name)', renamed: 'Renamed',
     u_s: 's', u_m: 'm', u_h: 'h', u_d: 'd',
     ag_btn: 'Connect an agent', ag_title: 'Connect an AI agent', copy: 'Copy', copied: 'Copied',
@@ -392,16 +396,18 @@ const I18N = {
     empty_t: '아직 연결된 PC가 없습니다', empty_d: 'PC를 공유하면 여기에 저절로 나타납니다.',
     empty_1: '테스트할 PC에 <code>agentprobe.exe</code>를 복사합니다.', empty_2: '그 PC에서 실행하고 이 PC를 승인합니다.', empty_3: '<code>agentprobe list</code>나 이 페이지에서 확인합니다.',
     none_t: '일치하는 PC가 없습니다', none_d: '검색어를 지우거나 다른 필터를 고르세요.',
-    waiting: '화면을 기다리는 중…', spaused: '화면 갱신 일시 멈춤', admin: '관리자', user: '일반', ago: '{0} 전',
+    waiting: '화면을 기다리는 중…', spaused: '화면 갱신 일시 멈춤', admin: '관리자', user: '일반', readonly: '읽기 전용', ago: '{0} 전',
     h_name: '이름', h_state: '상태', h_machine: '컴퓨터', h_user: '사용자', h_address: '주소', h_os: 'OS', h_last: '마지막 명령', h_ver: '버전',
     rename: '이름 바꾸기', t_overview: '개요', t_screen: '화면', t_processes: '프로세스', t_activity: '활동', t_console: '콘솔',
-    refresh: '새로 고침', noout: '(출력 없음)', is_offline: '{0}: 오프라인', last_seen: '마지막 연결: {0}.', last_cmd: '마지막 명령',
+    refresh: '새로 고침', noout: '(출력 없음)', is_offline: '{0}: 오프라인', last_seen: '마지막 연결: {0}.', last_cmd: '마지막 명령', gone: '{0}: 더는 연결되어 있지 않습니다',
     connection: '연결', rights: '권한', r_admin: '관리자 (권한 상승)', r_user: '일반 사용자', key: '키',
     health: '상태 요약', system: '시스템', every3: '3초마다',
     screen_hint: '보기 전용입니다. PC를 조작하려면 콘솔 탭(click, type, key)을 쓰거나 에이전트에게 맡기세요.',
+    screen_hint_ro: '보기 전용입니다. 읽기 전용으로 공유된 PC라서, 그 PC에서 무언가를 바꾸는 명령은 거절됩니다.',
     p_cpu: '지금 CPU를 쓰는 프로세스', p_mem: '메모리를 많이 쓰는 프로세스', p_win: '창', a_cmds: '이 PC에서 실행된 명령', a_jobs: '백그라운드 작업',
     a_hint: '그 PC에서 무언가를 바꾼 명령의 기록은 그 PC의 exe 옆 agentprobe-activity.log 파일에 있습니다.',
-    c_intro1: '터미널에서 쓰는 agentprobe 명령을 그대로 쓸 수 있습니다. 예를 들면:', c_intro2: '{0}에서 실행됩니다. 그 PC의 사람에게 보이고, 무언가를 바꾸는 명령은 그 PC의 활동 로그에 남습니다.',
+    queued: '위의 명령 중 하나가 끝나기를 기다리는 중',
+    c_intro1: '공유된 PC에서 실행되는 명령은 터미널에서처럼 쓸 수 있습니다. 이 PC에서 하는 명령(list, update, push, guide, report 등)은 터미널에서 쓰세요. 예를 들면:', c_intro2: '{0}에서 실행됩니다. 그 PC의 사람에게 보이고, 무언가를 바꾸는 명령은 그 PC의 활동 로그에 남습니다.',
     c_ph: '명령 (예: exec Get-Date)', run: '실행', rename_q: '이 PC의 이름 (공백 없이, 비우면 컴퓨터 이름 사용)', renamed: '이름을 바꿨습니다',
     u_s: '초', u_m: '분', u_h: '시간', u_d: '일',
     ag_btn: '에이전트 연결', ag_title: 'AI 에이전트 연결', copy: '복사', copied: '복사했습니다',
@@ -418,7 +424,7 @@ const I18N = {
     ag_3: '에이전트가 읽는 내용', ag_3d: '`agentprobe guide`의 출력입니다. exe에 들어 있으므로 항상 이 버전과 일치합니다.',
   },
 };
-let lang = P.get('lang') || store('lang') || ((navigator.language || 'en').toLowerCase().startsWith('ko') ? 'ko' : 'en');
+let lang = P.get('lang') || store('lang') || (/^ko(?![a-z])/i.test(navigator.language || '') ? 'ko' : 'en');   // ko, ko-KR; not kok
 if (!I18N[lang]) lang = 'en';
 const T = (k, ...a) => (I18N[lang][k] ?? I18N.en[k] ?? k).replace(/\{(\d)\}/g, (_, i) => a[i] ?? '');
 function dur(s) {
@@ -459,9 +465,20 @@ const thumbs = new Map();          // id -> {url, at: when this picture came, tr
 const visible = new Set();         // ids of tiles currently on screen
 const io = new IntersectionObserver(es => es.forEach(e => e.isIntersecting ? visible.add(e.target.dataset.id) : visible.delete(e.target.dataset.id)), {root: $('#content'), rootMargin: '120px'});
 
-function toast(t) { const el = $('#toast'); el.textContent = t; el.classList.add('show'); clearTimeout(toast.h); toast.h = setTimeout(() => el.classList.remove('show'), 2200); }
+function toast(t, long) { const el = $('#toast'); el.textContent = t; el.classList.toggle('long', !!long); el.classList.add('show'); clearTimeout(toast.h); toast.h = setTimeout(() => el.classList.remove('show'), long ? 9000 : 2200); }
 const api = (path, opt) => fetch(path + (path.includes('?') ? '&' : '?') + 'k=' + K, opt);
 const within = s => ({signal: AbortSignal.timeout(s * 1000)});   // a request that is given up after s seconds
+// A browser opens about six connections to one address, and a command can keep its one for minutes. So only some of them
+// go out at once and the rest wait here: the list of PCs always gets through.
+function lane(most) {
+  let n = 0; const queue = [];
+  return async (ask, began) => {
+    if (n < most) n++; else await new Promise(go => queue.push(go));
+    began?.();
+    try { return await ask(); } finally { const next = queue.shift(); if (next) next(); else n--; }
+  };
+}
+const slow = lane(5), typed = lane(3), pictures = lane(2);   // all that can take long; of those: console commands, and tiles
 
 function rows() {
   const q = $('#q').value.trim().toLowerCase();
@@ -478,7 +495,7 @@ const pct = v => v === '' || v == null || isNaN(+v) ? null : Math.max(0, Math.mi
 const meter = (label, v) => { const n = pct(v); return `<div class="meter">${label}<div class="track"><div class="fill ${n >= 90 ? 'crit' : n >= 70 ? 'warn' : ''}" style="width:${n ?? 0}%"></div></div>${n === null ? '–' : n + '%'}</div>`; };
 // The time is how long the command has run, how long nothing has run, or how long ago an offline PC was seen.
 const stateText = t => t.state === 'offline' ? `${T('offline')} · ${dur(+t.since || 0)}` : `${t.paused === '1' ? T('paused') + ' · ' : ''}${T(['idle', 'busy'].includes(t.state) ? t.state : 'idle')} · ${dur(+t.since || 0)}`;
-const rightsText = t => t.admin === '1' ? T('admin') : T('user');
+const rightsText = t => (t.admin === '1' ? T('admin') : T('user')) + (t.readOnly === '1' ? ' · ' + T('readonly') : '');
 
 function render() {
   $('#k-all').textContent = data.length;
@@ -515,7 +532,7 @@ function render() {
       }
       have.delete(t.id);
       el.className = `tile ${t.state}${sel === t.id ? ' sel' : ''}`;
-      el.querySelector('.pht').textContent = t.state === 'offline' ? T('offline') : rate ? T('waiting') : T('spaused');
+      el.querySelector('.pht').textContent = t.state === 'offline' ? T('offline') : !rate ? T('spaused') : thumbs.get(t.id)?.tried ? T('noscreen') : T('waiting');
       el.querySelector('.bs').textContent = stateText(t);
       el.querySelector('.name').textContent = t.name;
       const rt = el.querySelector('.rights'); rt.textContent = rightsText(t); rt.className = 'tag rights' + (t.admin === '1' ? ' admin' : '');
@@ -529,7 +546,7 @@ function render() {
     // CPU and RAM start with the largest at the top: their arrow says what the column shows, not the internal order.
     const th = (k, label) => `<th data-k="${k}" class="${sortKey === k ? 'sorted' : ''}">${label}${sortKey === k ? (asc !== (k === 'cpu' || k === 'mem') ? ' ↑' : ' ↓') : ''}</th>`;
     const html = `<div class="listwrap"><table class="list"><thead><tr>${th('name', T('h_name'))}${th('state', T('h_state'))}<th>${T('h_machine')}</th><th>${T('h_user')}</th><th>${T('h_address')}</th><th>${T('h_os')}</th>${th('cpu', 'CPU')}${th('mem', 'RAM')}${th('recent', T('h_last'))}<th>${T('h_ver')}</th></tr></thead><tbody>` +
-      r.map(t => `<tr data-id="${esc(t.id)}" tabindex="0" class="${t.state}${sel === t.id ? ' sel' : ''}"><td><b title="${esc(t.name)}">${esc(t.name)}</b> ${t.admin === '1' ? `<span class="tag admin">${T('admin')}</span>` : ''}</td>
+      r.map(t => `<tr data-id="${esc(t.id)}" tabindex="0" class="${t.state}${sel === t.id ? ' sel' : ''}"><td><b title="${esc(t.name)}">${esc(t.name)}</b> ${t.admin === '1' || t.readOnly === '1' ? `<span class="tag${t.admin === '1' ? ' admin' : ''}">${t.admin === '1' ? rightsText(t) : T('readonly')}</span>` : ''}</td>
         <td><span class="st"><span class="dot"></span>${stateText(t)}</span></td><td>${esc(t.machine)}</td><td>${esc(t.user)}</td><td>${esc(t.address)}</td><td>${esc(t.os)}</td>
         <td class="num">${pct(t.cpu) === null ? '' : pct(t.cpu) + '%'}</td><td class="num">${pct(t.mem) === null ? '' : pct(t.mem) + '%'}</td>
         <td class="cmdc">${esc(t.last)}${t.last && t.lastAge !== '' ? ` <span class="ago">· ${T('ago', dur(t.lastAge))}</span>` : ''}</td><td>${esc(t.version)}</td></tr>`).join('') + '</tbody></table></div>';
@@ -542,7 +559,7 @@ function render() {
       if (at) c.querySelector(`tr[data-id="${CSS.escape(at)}"]`)?.focus({preventScroll: true});
     }
   }
-  if (sel) header();
+  if (sel) panel();
 }
 
 async function load() {
@@ -570,7 +587,7 @@ async function refreshThumbs() {
     // (locked, paused, not answering) keeps its old one, and its age keeps counting.
     const have = thumbs.get(id); if (have && (have.loading || now - (have.tried || 0) < rate * 1000 - 400)) continue;
     thumbs.set(id, {...(have || {}), loading: true});
-    api(`/api/thumb?id=${encodeURIComponent(id)}&w=${Math.min(960, Math.round(+$('#size').value * devicePixelRatio))}`, within(30)).then(r => r.ok ? r.blob() : null).then(b => {
+    pictures(() => slow(() => api(`/api/thumb?id=${encodeURIComponent(id)}&w=${Math.min(960, Math.round(+$('#size').value * devicePixelRatio))}`, within(30)))).then(r => r.ok ? r.blob() : null).then(b => {
       const prev = thumbs.get(id);
       if (!b) { thumbs.set(id, {...prev, loading: false, tried: Date.now()}); return; }
       if (prev?.url) URL.revokeObjectURL(prev.url);
@@ -593,20 +610,38 @@ function tickAges() {
 
 // ---------- drawer
 const current = () => data.find(t => t.id === sel);
+let shown = '', shownName = '';    // what the pane was drawn for: 'on', 'off' (the PC was offline) or 'gone' (not in the list)
+const stateOf = t => !t ? 'gone' : t.state === 'offline' ? 'off' : 'on';
 function header() {
-  const t = current(); if (!t) return;
+  const t = current();
+  if (!t) {   // a session on this PC that has ended, for one: nothing known of it is true any more
+    $('#d-dot').className = 'dot offline'; $('#d-sub').textContent = T('gone', shownName); $('#d-rights').textContent = '';
+    $('#d-update').hidden = $('#d-rename').hidden = true; return;
+  }
+  shownName = t.name;
   $('#d-dot').className = 'dot ' + t.state; $('#d-name').textContent = t.name;
   const r = $('#d-rights'); r.textContent = rightsText(t); r.className = 'tag' + (t.admin === '1' ? ' admin' : '');
   $('#d-sub').textContent = `${t.user}@${t.machine} · ${t.address} · ${t.os} · ${stateText(t)} · agentprobe ${t.version}`;
   const u = $('#d-update'); $('#d-rename').hidden = t.local === '1'; u.hidden = !info || t.local === '1' || t.state === 'offline' || t.canUpdate !== '1'; if (!u.hidden) u.textContent = T('upd_t_btn', info.version);
 }
+// After every reading of the list: the panel says what is so now. What was read with a command stays (it has its time
+// beside it), and so does the output of the console.
+function panel() {
+  header();
+  const t = current(), now = stateOf(t);
+  if (shown === 'on' && now === 'gone' && tab === 'console') return;
+  if (shown !== now && !(shown === 'on' && now === 'off')) showTab(tab, true);
+  else if (shown === 'off' && tab !== 'overview') offlinePane(t);
+  else if (tab === 'overview' && t) facts(t);
+}
 function open(id) { sel = id; $('#drawer').classList.add('open'); header(); showTab(tab); render(); }
-function close() { sel = null; $('#drawer').classList.remove('open'); render(); }
-async function run(command, background) {
-  try {
-    const r = await api(`/api/run?id=${encodeURIComponent(sel)}${background ? '&bg=1' : ''}`, {method: 'POST', body: command});
-    return {ok: r.ok, text: await r.text()};
-  } catch { return {ok: false, text: T('noanswer')}; }   // without this the spinner would turn for good
+function close() { sel = null; leave.abort(); $('#drawer').classList.remove('open'); render(); }
+let leave = new AbortController();   // ends the requests of a pane that is not shown any more
+async function run(command, background, began) {
+  const id = sel, opt = {method: 'POST', body: command}; if (background) opt.signal = leave.signal;
+  const ask = async () => { const r = await api(`/api/run?id=${encodeURIComponent(id)}${background ? '&bg=1' : ''}`, opt); return {ok: r.ok, text: await r.text()}; };
+  try { return await (background ? slow(ask) : typed(() => slow(ask, began))); }
+  catch { return {ok: false, text: T('noanswer')}; }   // without this the spinner would turn for good
 }
 function section(title, command, wrap) {
   const id = 's' + Math.random().toString(36).slice(2);
@@ -626,25 +661,37 @@ function shotShow(img, blob) {
   img.dataset.u = img.src = URL.createObjectURL(blob); img.dataset.at = clock(); img.hidden = false;
   msg.hidden = true; $('#shot-at').textContent = img.dataset.at;
 }
-function showTab(name) {
+function offlinePane(t) {
+  const html = `<div class="empty"><h2>${esc(T('is_offline', t.name))}</h2>${T('last_seen', T('ago', dur(t.since)))}${t.last ? `<br>${T('last_cmd')}: <code>${esc(t.last)}</code>` : ''}</div>`;
+  if (offlinePane.html !== html) $('#pane').innerHTML = offlinePane.html = html;
+}
+// The card at the top of the overview. Only what changed is written, so that a text selected in it stays selected.
+function facts(t) {
+  const now = {state: stateText(t), address: t.address, rights: (t.admin === '1' ? T('r_admin') : T('r_user')) + (t.readOnly === '1' ? ', ' + T('readonly') : ''), last: t.last || '–', key: t.key || '–'};
+  for (const [k, v] of Object.entries(now)) { const el = document.getElementById('now-' + k); if (el && el.textContent !== v) el.textContent = v; }
+}
+function showTab(name, byItself) {
   tab = name; store('tab', name);
+  leave.abort(); leave = new AbortController();
   const old = $('#bigshot'); if (old?.dataset.u) URL.revokeObjectURL(old.dataset.u);
   document.querySelectorAll('#tabs button').forEach(b => b.classList.toggle('on', b.dataset.tab === name));
-  const t = current(), p = $('#pane'); if (!t) return;
-  if (t.state === 'offline' && name !== 'overview') { p.innerHTML = `<div class="empty"><h2>${esc(T('is_offline', t.name))}</h2>${T('last_seen', T('ago', dur(t.since)))}${t.last ? `<br>${T('last_cmd')}: <code>${esc(t.last)}</code>` : ''}</div>`; return; }
+  const t = current(), p = $('#pane'); shown = stateOf(t);
+  if (!t) { p.innerHTML = `<div class="empty"><h2>${esc(T('gone', shownName))}</h2></div>`; return; }
+  if (t.state === 'offline' && name !== 'overview') { offlinePane.html = ''; offlinePane(t); return; }
   if (name === 'overview') {
-    p.innerHTML = `<div class="card"><h3>${T('connection')}</h3><dl class="facts"><dt>${T('h_state')}</dt><dd>${esc(stateText(t))}</dd><dt>${T('h_address')}</dt><dd>${esc(t.address)}</dd><dt>${T('rights')}</dt><dd>${t.admin === '1' ? T('r_admin') : T('r_user')}</dd>
-      <dt>${T('last_cmd')}</dt><dd>${t.last ? '<code style="font-family:var(--mono)">' + esc(t.last) + '</code>' : '–'}</dd><dt>${T('key')}</dt><dd style="font-family:var(--mono)">${esc(t.key)}</dd></dl></div>` +
+    p.innerHTML = `<div class="card"><h3>${T('connection')}</h3><dl class="facts"><dt>${T('h_state')}</dt><dd id="now-state"></dd><dt>${T('h_address')}</dt><dd id="now-address"></dd><dt>${T('rights')}</dt><dd id="now-rights"></dd>
+      <dt>${T('last_cmd')}</dt><dd id="now-last" style="font-family:var(--mono)"></dd><dt>${T('key')}</dt><dd id="now-key" style="font-family:var(--mono)"></dd></dl></div>` +
       (t.state === 'offline' ? '' : section(T('health'), 'triage', true) + section(T('system'), 'sys', true));
+    facts(t);
   } else if (name === 'screen') {
-    p.innerHTML = `<div class="quick"><button class="btn" id="shot-go">${T('refresh')}</button><label class="opt"><input type="checkbox" id="shot-auto"> ${T('every3')}</label><span class="asof" id="shot-at"></span></div><p class="hint" id="shot-msg" hidden></p><img class="bigshot" id="bigshot" alt="" hidden><p class="hint">${T('screen_hint')}</p>`;
+    p.innerHTML = `<div class="quick"><button class="btn" id="shot-go">${T('refresh')}</button><label class="opt"><input type="checkbox" id="shot-auto"> ${T('every3')}</label><span class="asof" id="shot-at"></span></div><p class="hint" id="shot-msg" hidden></p><img class="bigshot" id="bigshot" alt="" hidden><p class="hint">${T(t.readOnly === '1' ? 'screen_hint_ro' : 'screen_hint')}</p>`;
     // One request at a time, and its answer only into the picture it was asked for: by the time it comes, another
     // PC may be shown here.
     let asking = false;
     const go = async () => {
       const id = sel, img = $('#bigshot'); if (asking || !img) return; asking = true;
       let blob = null;
-      try { const r = await api(`/api/thumb?id=${encodeURIComponent(id)}&w=1600&fresh=1`, within(30)); if (r.ok) blob = await r.blob(); } catch {}
+      try { const r = await slow(() => api(`/api/thumb?id=${encodeURIComponent(id)}&w=1600&fresh=1`, within(30))); if (r.ok) blob = await r.blob(); } catch {}
       asking = false;
       if (sel === id && img.isConnected) shotShow(img, blob);
     };
@@ -658,17 +705,17 @@ function showTab(name) {
     p.innerHTML = `<div class="console"><div class="quick">${['triage', 'ps --top 15', 'top', 'windows', 'events', 'crashes', 'mem', 'net --listen', 'jobs', 'history'].map(c => `<button class="btn" data-cmd="${c}">${c}</button>`).join('')}</div>
       <div class="out" id="out"><div class="intro">${esc(T('c_intro1'))}<code>exec Get-Service Spooler</code><code>proc explorer</code><code>read C:\\logs\\app.log --tail 40</code>${esc(T('c_intro2', t.name))}</div></div>
       <form class="prompt" id="prompt"><input id="cmd" placeholder="${esc(T('c_ph'))}" autocomplete="off" spellcheck="false"><button class="btn primary">${T('run')}</button></form></div>`;
-    $('#cmd').focus();
+    if (!byItself) $('#cmd').focus();
   }
 }
 const hist = []; let hi = 0;
 async function consoleRun(command) {
   const out = $('#out'); if (!out || !command.trim()) return;
   hist.push(command); hi = hist.length;
-  out.insertAdjacentHTML('beforeend', `<pre class="q">› ${esc(command)}</pre><pre><span class="spin"></span></pre>`);
+  out.insertAdjacentHTML('beforeend', `<pre class="q">› ${esc(command)}</pre><pre>${esc(T('queued'))}</pre>`);
   // This command's own line: several can be waiting at once, and the panel can show another PC by the time one answers.
   const pend = out.lastElementChild; out.scrollTop = out.scrollHeight;
-  const r = await run(command, false);
+  const r = await run(command, false, () => { pend.innerHTML = '<span class="spin"></span>'; });
   pend.className = r.ok ? '' : 'e'; pend.textContent = r.text.trimEnd() || T('noout');
   if (out.isConnected) out.scrollTop = out.scrollHeight;
 }
@@ -708,6 +755,7 @@ $('#agent').addEventListener('click', e => {
 });
 // ---------- updates: this PC from the newest release, a connected PC from this PC
 let myVersion = null, upd = null;   // upd: what the dialog is about, {id, name, version} for a connected PC or {} for this PC
+const updating = new Map();         // the same, of every PC that is being updated right now: the dialog can be closed meanwhile, or show another one
 async function checkInfo() {
   if (stale) return;
   try { const r = await api('/api/info?lang=' + lang, within(8)); if (!r.ok) return; info = await r.json(); } catch { return; }
@@ -726,24 +774,35 @@ function updShow(text, notice) {
   const go = $('#upd-go'); go.hidden = false; go.disabled = false; go.dataset.force = notice ? '1' : ''; go.textContent = T(notice ? 'upd_force' : 'upd_go');
   const page = $('#upd-page'); page.hidden = !self || !/^https:\/\//.test(info.page || ''); if (!page.hidden) page.href = info.page;
   $('#upd').classList.add('open'); go.focus();
+  if (updating.has(upd.id)) updBusy();
 }
-$('#upd-open').onclick = () => { upd = {}; updShow(); };
-$('#d-update').onclick = () => { const t = current(); if (t) { upd = {id: t.id, name: t.name, version: t.version}; updShow(); } };
+function updBusy() { $('#upd-go').disabled = true; $('#upd-text').textContent = T('upd_working'); $('#upd-notice').hidden = true; }
+$('#upd-open').onclick = () => { upd = updating.get(undefined) || {}; updShow(); };
+$('#d-update').onclick = () => { const t = current(); if (t) { upd = updating.get(t.id) || {id: t.id, name: t.name, version: t.version}; updShow(); } };
 $('#upd-close').onclick = () => $('#upd').classList.remove('open');
 $('#upd').addEventListener('click', e => { if (e.target.id === 'upd') $('#upd').classList.remove('open'); });
 $('#upd-go').onclick = async () => {
-  const go = $('#upd-go'), self = !upd.id; go.disabled = true; $('#upd-text').textContent = T('upd_working'); $('#upd-notice').hidden = true;
-  let r, text;
+  const go = $('#upd-go'), mine = upd, self = !mine.id, force = go.dataset.force ? '&force=1' : '';
+  updating.set(mine.id, mine); updBusy();
+  let r = null, text;
   try {
-    r = await api((self ? '/api/update?' : `/api/update-target?id=${encodeURIComponent(upd.id)}&`) + 'lang=' + lang + (go.dataset.force ? '&force=1' : ''), {method: 'POST'});
-    text = await r.text();
-  } catch { return updShow(T('noanswer')); }
+    [r, text] = await slow(async () => { const a = await api((self ? '/api/update?' : `/api/update-target?id=${encodeURIComponent(mine.id)}&`) + 'lang=' + lang + force, {method: 'POST'}); return [a, await a.text()]; });
+  } catch { text = T('noanswer'); }
+  updating.delete(mine.id);
+  if (upd !== mine || !$('#upd').classList.contains('open')) {
+    // The dialog was closed or is about another PC by now: the answer is not put into that one.
+    const title = self ? T('upd_title', info.latest) : T('upd_t_title', mine.name);
+    toast(title + ': ' + text, true);
+    if (self && r?.status === 202) { if (!mine.poll) mine.poll = setInterval(checkInfo, 1500); } else { checkInfo(); load(); }
+    return;
+  }
+  if (!r) return updShow(text);
   if (r.status === 409) return updShow(null, text);   // commands are running: say what that means and offer 'anyway'
   if (!r.ok) return updShow(text);
   // 202: this PC's exe was replaced and agentprobe is restarting; the page reloads once the new version answers.
   const restarting = self && r.status === 202;
   $('#upd-text').textContent = text + (restarting ? '\n' + T('upd_reload') : ''); go.hidden = true; $('#upd-page').hidden = true;
-  if (restarting) { if (!upd.poll) upd.poll = setInterval(checkInfo, 1500); } else { checkInfo(); load(); }
+  if (restarting) { if (!mine.poll) mine.poll = setInterval(checkInfo, 1500); } else { checkInfo(); load(); }
 };
 $('#d-close').onclick = close;
 $('#d-rename').onclick = () => {

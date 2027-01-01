@@ -44,6 +44,6 @@ internal static class Lang
     private static bool Detect(string? requested)
     {
         var name = requested ?? Environment.GetEnvironmentVariable("AGENTPROBE_LANG") ?? CultureInfo.CurrentUICulture.TwoLetterISOLanguageName;
-        return name.StartsWith("ko", StringComparison.OrdinalIgnoreCase);
+        return name.StartsWith("ko", StringComparison.OrdinalIgnoreCase) && (name.Length == 2 || !char.IsAsciiLetter(name[2])); // ko, ko-KR; not kok (Konkani)
     }
 }
