@@ -332,8 +332,8 @@ agentprobe wait --idle MyApp --below 25                              # "finished
   person's environment, with `--env` on top, and what it writes is not captured. To see what differs between two copies: `modules <pid> --diff <other pid>` lists the
   DLLs only one of them has. `triage <app>` names the DLLs in the app's process that come from outside its own
   folder, Windows and .NET (its `foreign` line): a lead, not a verdict, as a plug-in of the app looks the same.
-- A .NET app that shows no window, writes no log and leaves nothing in `crashes` or `events` failed in its host,
-  before any of its own code ran: `deps <exe>` checks what the host needs (the app's DLL, `.runtimeconfig.json`,
+- A .NET app that shows no window and writes no log may have failed in its host, before any of its own code ran
+  (`crashes` then often says "its .NET host could not start it", but some of these failures leave no event): `deps <exe>` checks what the host needs (the app's DLL, `.runtimeconfig.json`,
   `.deps.json` and the files it lists, the runtime), and `deps <exe> --run` starts it once with the host's
   tracing on and says which mode the host took, what it wrote and the exit code. No administrator rights needed.
 - Swapping the installed app for a build under test: `start --replace MyApp.exe --exe <new build>` closes the
@@ -466,7 +466,8 @@ agentprobe crashdumps --no-autoreboot       # (elevated target) a bugcheck stays
   some boards report the same value every time.
 - `events --around TIME[,TIME...]` takes the times `boots` prints (11-24 06:35:22) and answers which (log, provider,
   id) came up in how many of the windows, the last events of each, and which windows had no event at all. It takes
-  `--grep`, `--long` and `--data` too.
+  `--grep`, `--long` and `--data` too. `--grep` looks in the events' own fields only with `--data`. A time without a
+  date is the last time it was that late.
   `--provider` accepts a classic source name (BugCheck) and says when a name is not registered on the PC.
 - `drivers` lists drivers that run as a service of their own; one loaded only as a dependency of another is not
   listed. MODIFIED is the file's date, INF DATE the driver date Device Manager shows. `devices` without options
@@ -645,7 +646,8 @@ waiting on it would make that question wait too, so it is given up on after half
 `handles --gdi` reads the GDI handle table Windows shares with the process; the table keeps only the low 16 bits of a
 process id and the answer names any process that shares them. `sys` and `triage` ask each DNS server the same way: one query, sent again after a second, and an answer within 3s;
 one later than a second is marked slow. Host names in `net` come from this PC's DNS cache: a
-name looked up recently that resolved to that address, not a reverse lookup. In `mem --pool` the driver files of a tag
+name looked up recently that resolved to that address, not a reverse lookup. A web server on HTTP.sys (IIS, .NET's
+HttpListener) listens as `System(4)`, so `net --name <app>` does not show its port; `net --port N` says so. In `mem --pool` the driver files of a tag
 are the running drivers whose file contains those four bytes: the likely owner, not proof. `freeze` suspends every
 thread; Windows does not mark such a window NOT RESPONDING (`windows` says SUSPENDED). `kill --pid` ends that one process; add
 `--tree` to include what it started (not what a program that has ended since had started: parent ids do not lead there). `boots` and `crashes --system` read the System log, which keeps a limited amount: they say how far back it reaches.

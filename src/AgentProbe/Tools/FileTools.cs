@@ -326,7 +326,7 @@ internal static partial class FileTools
         if (!Directory.Exists(path)) return Task.FromResult(ctx.Fail($"ls: {PathLook.NotThere(path)}"));
         var recursive = a.Flag("r") || a.Flag("recursive");
         var top = a.GetInt("top", 200);
-        var since = a.GetDuration("since") is { } d ? DateTime.UtcNow - d : (DateTime?)null;
+        var since = EventTools.Since(a) is { } d ? DateTime.UtcNow - d : (DateTime?)null;
         var glob = a.Get("glob") ?? "*";
         if (glob.IndexOfAny(['\\', '/']) >= 0)
         {

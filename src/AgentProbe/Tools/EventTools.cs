@@ -79,11 +79,12 @@ internal static partial class EventTools
               BugcheckCode, PowerButtonTimestamp, ...). Other logs work too: --log Microsoft-Windows-Kernel-PnP/Configuration.
               --all-logs searches every log of the PC that holds events. A provider can be given by its classic source
               name (BugCheck); when nothing is found the answer says whether each provider exists on this PC.
+              --grep looks in the message and the provider's name, with --data in the event's own fields too.
             events --around TIME[,TIME...] [--max 12] [--before 2m] [--after 30s] [--all-logs] [--level ..] [--per-window 3]
             events --around unexpected [--since 30d] ...      the unexpected ends `boots` lists
             events --around-file FILE ...                      times in a file on the target, one per line
               "What happened in every log around these moments?" TIME is 2026-11-24 06:35:22, 11-24 06:35:22 or
-              06:35:22 (today), local time. Each window runs from --before ahead of the time to --after past it; for
+              06:35:22 (the last time it was that late), local time. Each window runs from --before ahead of the time to --after past it; for
               `unexpected` from --before ahead of the last-alive stamp to the next start. All levels unless --level says
               otherwise; --provider, --id, --grep, --long and --data work as above. The answer counts which (log, provider, id) came up in how many windows, then the last events of
               each window (newest windows first) and which windows had no event at all.
@@ -92,7 +93,8 @@ internal static partial class EventTools
             """
             crashes [--since 7d] [--max 20] [name]
               From Application Error / .NET Runtime / Application Hang events, plus crash dump files Windows kept
-              (%LOCALAPPDATA%\CrashDumps).
+              (%LOCALAPPDATA%\CrashDumps). A .NET app's exception, its Environment.FailFast and a .NET app that its
+              host could not start are the .NET lines; one crash often has a CRASH line too.
             crashes --why [name]
               Reads the newest of those dump files (of that app) where it lies: the exception, where it happened,
               the crashed thread's stack, and a .NET exception with its message and stack (see `help dump`).
@@ -300,6 +302,28 @@ internal static partial class EventTools
     internal static int AtLeastOne(ArgParser a, string option, int fallback)
         => a.GetInt(option, fallback) is var n && n >= 1 ? n : throw new UsageException($"--{option} wants a number from 1 up; '{a.Get(option)}' is not one. Nothing was done.");
 
+    /// <summary>--since: how far back to look. No log is older than a century, and no date can be reckoned for much more.</summary>
+    internal static TimeSpan? Since(ArgParser a) => a.GetDuration("since") is not { } t ? null
+        : t <= TimeSpan.FromDays(36500) ? t : throw new UsageException($"--since takes at most 36500d; '{a.Get("since")}' is more. Nothing was done.");
+
+    /// <summary>
+    /// Said where nothing was found: which of the logs hold nothing from the beginning of the time that was asked
+    /// about (a log keeps a limited amount). Null when all of them go back that far.
+    /// </summary>
+    internal static string? Reach(DateTime fromUtc, IReadOnlyCollection<string> logs)
+    {
+        var parts = new List<string>();
+        foreach (var log in logs)
+        {
+            var oldest = Query(log, "*", 1, out var error, _ => false, newestFirst: false);
+            if (error != null) continue; // said where the log is read
+            if (oldest.Count == 0) parts.Add($"the {log} log is empty");
+            else if (oldest[0].TimeUtc > fromUtc + TimeSpan.FromMinutes(5)) parts.Add($"the {log} log reaches back only to {Format.Dated(oldest[0].TimeUtc)}");
+        }
+
+        return parts.Count == 0 ? null : (parts.Count > 3 ? $"{parts.Count} of these {logs.Count} logs do not reach back to {Format.Dated(fromUtc)}" : string.Join(", ", parts)) + ": what was before that is not known";
+    }
+
     /// <summary>Refuses options that this form of a command does not have, rather than leaving them out without a word.</summary>
     internal static void Refuse(ArgParser a, string why, params string[] options)
     {
@@ -354,7 +378,8 @@ internal static partial class EventTools
         if (a.Has("around") || a.Has("around-file")) return Task.FromResult(Around(ctx, a, re));
 
         Refuse(a, "that belongs to `events --around TIME`.", "before", "after", "per-window");
-        var since = a.GetDuration("since") ?? TimeSpan.FromHours(1);
+        var since = Since(a) ?? TimeSpan.FromHours(1);
+        var data = a.Flag("data");
         var max = AtLeastOne(a, "max", 30);
         var xpath = XPath(since, a.Get("level"), a.Get("provider"), a.Get("id"));
         string? unreadableLogs = null;
@@ -376,21 +401,22 @@ internal static partial class EventTools
         if (allLogs && failures.Count > 5) ctx.Err.WriteLine($"… and {failures.Count - 5} more logs could not be read");
         if (logs.Count > 0 && failures.Count == logs.Count) return Task.FromResult(1);
 
-        var events = fetched.Where(e => re == null || re.IsMatch(e.Message) || re.IsMatch(e.Provider))
+        var events = fetched.Where(e => re == null || Matches(re, e, data))
             .OrderByDescending(e => e.TimeUtc).ToList();
         var where = allLogs ? $"any of the {logs.Count - failures.Count} logs that hold events"
             : string.Join("/", logs.Where(l => !failures.Any(x => x.StartsWith(l + ":", StringComparison.Ordinal))));
         if (events.Count == 0)
         {
             ctx.Out.WriteLine($"no {(a.Get("level") ?? "error")}-level events{(re != null || a.Has("id") || a.Has("provider") ? " that match" : "")} in {where} during the last {Format.Duration(since)}" +
-                              (hitLimit ? $" among the newest {fetch} per log that were examined (raise --max or narrow --since)" : ""));
+                              (hitLimit ? $" among the newest {fetch} per log that were examined (raise --max or narrow --since)" : "") +
+                              (re != null && !data ? " (--grep looked in the messages; with --data also in the events' own fields)" : "") +
+                              (Reach(DateTime.UtcNow - since, logs.Where(l => !failures.Any(x => x.StartsWith(l + ":", StringComparison.Ordinal))).ToList()) is { } reach ? $". ! {reach}" : ""));
             foreach (var p in Names(a.Get("provider"))) ctx.Out.WriteLine(ProviderNote(p));
             if (unreadableLogs != null) ctx.Out.WriteLine(unreadableLogs);
             return Task.FromResult(failures.Count > 0 ? 1 : 0);
         }
 
         // Identical repeats collapse into one line with a count: identical in everything that is printed of them.
-        var data = a.Flag("data");
         var chars = a.Flag("long") ? int.MaxValue : 260;
         var kinds = events.GroupBy(e => (e.Log, e.Provider, e.Id, e.Level, msg: MessageText(e, chars), data: data ? DataLine(e) : "")).ToList();
         var groups = kinds.Take(max).ToList();
@@ -427,11 +453,15 @@ internal static partial class EventTools
     /// <summary>An event's message as it is printed: whole for int.MaxValue, else its start on one line.</summary>
     private static string MessageText(EventRecord e, int chars) => chars == int.MaxValue ? e.Message.Trim().Replace("\r", "") : Format.Clip(e.Message, chars);
 
+    /// <summary>--grep: the message and the provider's name, and with --data the event's own fields, whole.</summary>
+    private static bool Matches(Regex re, EventRecord e, bool data) => re.IsMatch(e.Message) || re.IsMatch(e.Provider) || (data && re.IsMatch(DataLine(e, whole: true)));
+
     /// <summary>The event's own fields as Name=Value, one line.</summary>
-    public static string DataLine(EventRecord e)
+    public static string DataLine(EventRecord e, bool whole = false)
     {
-        var parts = e.Data.Select((d, i) => $"{(d.name.Length > 0 ? d.name : $"[{i}]")}={Format.Clip(d.value, 100)}").ToList();
-        if (e.Binary.Length > 0) parts.Add($"binary={Convert.ToHexString(e.Binary, 0, Math.Min(e.Binary.Length, 48))}{(e.Binary.Length > 48 ? $"…({e.Binary.Length} bytes)" : "")}");
+        var parts = e.Data.Select((d, i) => $"{(d.name.Length > 0 ? d.name : $"[{i}]")}={(whole ? d.value : Format.Clip(d.value, 100))}").ToList();
+        var bytes = whole ? int.MaxValue : 48;
+        if (e.Binary.Length > 0) parts.Add($"binary={Convert.ToHexString(e.Binary, 0, Math.Min(e.Binary.Length, bytes))}{(e.Binary.Length > bytes ? $"…({e.Binary.Length} bytes)" : "")}");
         return string.Join(" ", parts);
     }
 
@@ -464,9 +494,12 @@ internal static partial class EventTools
         public string Label { get; init; } = "";
 
         public List<EventRecord> Events { get; } = [];
+
+        /// <summary>A log had more events in this window than are read: only its newest were looked at.</summary>
+        public bool Cut { get; set; }
     }
 
-    /// <summary>"2026-11-24 06:35:22", "11-24 06:35:22", "06:35:22" (today), with or without seconds or a T: local time.</summary>
+    /// <summary>"2026-11-24 06:35:22", "11-24 06:35:22", "06:35:22" (today, or yesterday when that is still to come), with or without seconds or a T: local time.</summary>
     public static DateTime? ParseLocalTime(string text)
     {
         text = Clean(text).Trim().Replace('T', ' ');
@@ -482,7 +515,11 @@ internal static partial class EventTools
 
         string[] timeOnly = ["HH:mm:ss", "HH:mm", "H:mm:ss", "H:mm"];
         if (DateTime.TryParseExact(text, timeOnly, CultureInfo.InvariantCulture, DateTimeStyles.AssumeLocal | DateTimeStyles.NoCurrentDateDefault, out t))
-            return (DateTime.Today + t.TimeOfDay).ToUniversalTime();
+        {
+            var day = DateTime.Today + t.TimeOfDay;
+            return (day > DateTime.Now.AddMinutes(1) ? day.AddDays(-1) : day).ToUniversalTime(); // "23:58" asked after midnight
+        }
+
         return null;
     }
 
@@ -500,7 +537,7 @@ internal static partial class EventTools
         if (spec.Equals("unexpected", StringComparison.OrdinalIgnoreCase))
         {
             Refuse(a, "give either `--around unexpected` or times.", "around-file");
-            var since = a.GetDuration("since") ?? TimeSpan.FromDays(30);
+            var since = Since(a) ?? TimeSpan.FromDays(30);
             var history = BootHistory.Load(since, out var error);
             if (error != null && history.Sessions.Count == 0) return ctx.Fail("events --around unexpected: could not read the System log: " + error);
             foreach (var s in history.Sessions.Where(s => s.End == EndKind.Unexpected && s.LastAliveUtc != null && s.NextStartUtc != null))
@@ -512,10 +549,14 @@ internal static partial class EventTools
             var noStamp = history.Sessions.Count(s => s.End == EndKind.Unexpected && (s.LastAliveUtc == null || s.NextStartUtc == null));
             what = $"{windows.Count} unexpected ends of the last {Format.Duration(since)}, each from {Format.Duration(before)} before its last-alive stamp to " +
                    (after != null ? $"{Format.Duration(after.Value)} after it (or the next start, if sooner)" : "the next start") +
-                   (noStamp > 0 ? $"; {noStamp} more unexpected ends have no last-alive stamp or next start and are left out" : "");
+                   (noStamp > 0 ? $"; {noStamp} more unexpected ends have no last-alive stamp or next start and are left out" : "") +
+                   (error != null ? $"; ! the System log could not be read to the end ({error}): there may be more" : "") +
+                   (history.Truncated ? $"; ! the System log reaches back only to {Format.Dated(history.LogStartsUtc!.Value)}" : "");
             if (windows.Count == 0)
             {
-                ctx.Out.WriteLine($"no unexpected end with a last-alive stamp in the last {Format.Duration(since)}" + (noStamp > 0 ? $" ({noStamp} without one)" : "") + ": nothing to look around");
+                ctx.Out.WriteLine($"no unexpected end with a last-alive stamp in the last {Format.Duration(since)}" + (noStamp > 0 ? $" ({noStamp} without one)" : "") + ": nothing to look around" +
+                                  (error != null ? $". ! The System log could not be read to the end ({error}): there may be some" : "") +
+                                  (history.Truncated ? $". ! The System log reaches back only to {Format.Dated(history.LogStartsUtc!.Value)}: what was before that is not known" : ""));
                 return 0;
             }
         }
@@ -553,20 +594,26 @@ internal static partial class EventTools
         {
             // Several windows in one query (fewer passes over a big log); fewer when the log service finds the query too complex.
             var batch = 16;
+            var alone = false; // the next window by itself
             for (var i = 0; i < windows.Count;)
             {
-                var group = windows.Skip(i).Take(batch).ToList();
+                var group = windows.Skip(i).Take(alone ? 1 : batch).ToList();
                 var times = string.Join(" or ", group.Select(w => $"TimeCreated[@SystemTime>='{Iso(w.FromUtc)}' and @SystemTime<'{Iso(w.ToUtc)}']"));
                 var xpath = $"*[System[({times}){string.Concat(conditions.Select(c => " and " + c))}]]";
                 var shown = new Dictionary<Window, int>();
                 var part = Query(log, xpath, perQuery, out var error, e =>
                 {
-                    // Messages only for the events that can be printed: the newest few of each window (results come newest first).
-                    var w = group.FirstOrDefault(x => e.TimeUtc >= x.FromUtc && e.TimeUtc < x.ToUtc);
-                    if (w == null) return false;
+                    // Messages only for the events that can be printed: the newest few of each window (results come
+                    // newest first). Windows can overlap: the event counts in each that it lies in.
                     if (re != null) return true; // --grep searches the message of every one
-                    shown[w] = shown.GetValueOrDefault(w) + 1;
-                    return shown[w] <= perWindow;
+                    var wanted = false;
+                    foreach (var w in group.Where(x => e.TimeUtc >= x.FromUtc && e.TimeUtc < x.ToUtc))
+                    {
+                        shown[w] = shown.GetValueOrDefault(w) + 1;
+                        wanted |= shown[w] <= perWindow;
+                    }
+
+                    return wanted;
                 });
                 if (error != null && part.Count == 0 && batch > 1 && error.Contains("query", StringComparison.OrdinalIgnoreCase))
                 {
@@ -580,10 +627,31 @@ internal static partial class EventTools
                     break;
                 }
 
-                if (part.Count >= perQuery) capped.Add(log);
+                if (part.Count >= perQuery)
+                {
+                    // The newest windows took all of it. Those that were read whole are done; the others are asked for
+                    // again without them, and one that is too much by itself is counted in part.
+                    var oldest = part.Min(e => e.TimeUtc);
+                    var whole = group.TakeWhile(w => w.FromUtc > oldest).ToList();
+                    if (whole.Count == 0 && group.Count > 1)
+                    {
+                        alone = true;
+                        continue;
+                    }
+
+                    if (whole.Count > 0) group = whole;
+                    else
+                    {
+                        group[0].Cut = true;
+                        if (!capped.Contains(log)) capped.Add(log);
+                    }
+                }
+
+                alone = false;
+
                 foreach (var e in part)
                 {
-                    if (re != null && !re.IsMatch(e.Message) && !re.IsMatch(e.Provider)) continue;
+                    if (re != null && !Matches(re, e, a.Flag("data"))) continue;
                     foreach (var w in group.Where(x => e.TimeUtc >= x.FromUtc && e.TimeUtc < x.ToUtc)) w.Events.Add(e);
                 }
 
@@ -598,13 +666,16 @@ internal static partial class EventTools
         foreach (var f in failures.Take(5)) o.WriteLine("could not read " + f);
         if (failures.Count > 5) o.WriteLine($"… and {failures.Count - 5} more logs could not be read");
         if (unreadableLogs != null) o.WriteLine(unreadableLogs);
-        if (capped.Count > 0) o.WriteLine($"! more than {perQuery} events in these windows in {string.Join(", ", capped.Take(3))}: only the newest {perQuery} of each query were counted, so the numbers below are lower bounds");
+        if (capped.Count > 0) o.WriteLine($"! more than {perQuery} events in these windows in {string.Join(", ", capped.Take(3))}: only the newest {perQuery} of a window were read, so the numbers below are lower bounds");
+        var ahead = windows.Where(w => w.FromUtc > DateTime.UtcNow).ToList();
+        if (ahead.Count > 0) o.WriteLine($"! {string.Join("; ", ahead.Take(3).Select(w => w.Label))}{(ahead.Count > 3 ? $" and {ahead.Count - 3} more" : "")}: still to come, by this PC's clock ({Format.Time(DateTime.UtcNow)})");
+        if (Reach(windows[^1].FromUtc, logs.Where(l => !failures.Any(f => f.StartsWith(l + ":", StringComparison.Ordinal))).ToList()) is { } reach) o.WriteLine("! " + reach);
 
         var kinds = windows.SelectMany(w => w.Events.Select(e => (e.Log, e.Provider, e.Id, w))).GroupBy(x => (x.Log, x.Provider, x.Id))
             .Select(g => (key: g.Key, windows: g.Select(x => x.w).Distinct().Count(), total: g.Count())).OrderByDescending(k => k.windows).ThenByDescending(k => k.total).ToList();
         if (kinds.Count == 0)
         {
-            o.WriteLine($"no event{(re != null || conditions.Count > 0 ? " that matches" : " at all")} in any of the {windows.Count} windows");
+            o.WriteLine($"no event{(re != null || conditions.Count > 0 ? " that matches" : " at all")} in any of the {windows.Count} windows" + (windows.Count <= 3 ? $" ({string.Join("; ", windows.Select(w => w.Label))})" : "") + (windows.Any(w => w.Cut) ? " as far as they were read" : ""));
             return failures.Count > 0 ? 1 : 0;
         }
 
@@ -626,7 +697,7 @@ internal static partial class EventTools
 
         if (withEvents.Count > detail) o.WriteLine($"  … {withEvents.Count - detail} more windows with events not shown (--max {withEvents.Count})");
         var empty = windows.Where(w => w.Events.Count == 0).ToList();
-        if (empty.Count > 0) o.WriteLine($"{empty.Count} of {windows.Count} windows had no event {(re != null || conditions.Count > 0 ? "that matches" : "at all")}: {Format.Clip(string.Join("; ", empty.Select(w => w.Label)), 600)}");
+        if (empty.Count > 0) o.WriteLine($"{empty.Count} of {windows.Count} windows had no event {(re != null || conditions.Count > 0 ? "that matches" : "at all")}: {Format.Clip(string.Join("; ", empty.Select(w => w.Label + (w.Cut ? " (not read to its beginning)" : ""))), 600)}");
         return failures.Count > 0 ? 1 : 0;
     }
 
@@ -669,10 +740,11 @@ internal static partial class EventTools
 
             line = $"HANG  {e.Field("AppName", 0)} {e.Field("AppVersion", 1)} stopped responding and was closed ({string.Join("; ", facts)})";
         }
-        else if (e.Provider == ".NET Runtime" && e.Id == 1026)
+        else if (e.Provider == ".NET Runtime" && e.Id is 1023 or 1025 or 1026)
         {
-            var (app, info, frame) = DotNetFailure(e.Message);
-            line = $".NET  {app}: {Format.Clip(info, 160)}{(frame.Length > 0 ? $" at {Format.Clip(frame, 120)}" : "")}";
+            var (app, info, frame, cause, host) = DotNetFailure(e);
+            line = $".NET  {app}: {(host != null ? "its .NET host could not start it: " : e.Id == 1025 ? "ended itself (Environment.FailFast): " : "")}{Format.Clip(info, 160)}" +
+                   $"{(frame.Length > 0 ? $" at {Format.Clip(frame, 120)}" : "")}{(cause.Length > 0 ? $"; caused by {Format.Clip(cause, 240)}" : "")}";
         }
         else
         {
@@ -683,22 +755,53 @@ internal static partial class EventTools
     }
 
     /// <summary>
-    /// The program, the exception and the first frame of a .NET Runtime 1026 message. .NET Framework writes it in the
-    /// language of the PC ("응용 프로그램: ...", "예외 정보:...", "   위치: ..."), so it is read by its form: "label: program"
-    /// first, then the last line that is not indented before the indented ones, which are the frames.
+    /// The program, the exception and the first frame of a .NET Runtime message (1026 an exception, 1025 FailFast, 1023
+    /// the runtime or the host failed). .NET Framework writes it in the language of the PC ("응용 프로그램: ...",
+    /// "예외 정보:...", "   위치: ..."), so it is read by its form: "label: program" first, then the last line before the
+    /// frames, other than the "Stack:" above them.
     /// </summary>
-    private static (string app, string info, string frame) DotNetFailure(string message)
+    /// <returns>frame: where the exception itself was thrown; cause: the innermost exception inside it and where that was
+    /// thrown, or ""; host: the exe's path when its host could not start it, else null.</returns>
+    private static (string app, string info, string frame, string cause, string? host) DotNetFailure(EventRecord e)
     {
+        var message = e.Message;
         static string AfterLabel(string line) => line.IndexOf(':') is >= 0 and var colon ? line[(colon + 1)..].Trim() : line.Trim();
         var lines = message.Replace("\r", "").Split('\n').Where(l => l.Trim().Length > 0).ToList();
-        if (lines.Count == 0) return ("?", "", "");
-        var first = lines.FindIndex(l => char.IsWhiteSpace(l[0]));
-        var head = first < 0 ? lines : lines[..first];
-        var info = head.FirstOrDefault(l => l.StartsWith("Exception Info:", StringComparison.Ordinal)) ?? (head.Count > 3 ? head[^1] : "");
-        var frame = first < 0 ? "" : lines[first].Trim();
-        frame = frame.StartsWith("at ", StringComparison.Ordinal) ? frame[3..] : Regex.Replace(frame, @"^[^\s:(.]{1,12}: ", "");
-        return (AfterLabel(lines[0]), info.Length > 0 ? AfterLabel(info) : "", frame);
+        if (lines.Count == 0) return ("?", "", "", "", null);
+
+        // A line of the message can be indented too: a frame is known by its form, "at " in English before any other word.
+        var isFrame = lines.Exists(l => EnglishFrame().IsMatch(l)) ? EnglishFrame() : AnyFrame();
+        string Frame(int from) => from >= 0 && lines.FindIndex(from, l => isFrame.IsMatch(l) && !l.Contains(" System.Environment.FailFast(", StringComparison.Ordinal)) is >= 0 and var at ? isFrame.Replace(lines[at], "").Trim() : "";
+        var first = lines.FindIndex(l => isFrame.IsMatch(l) || InnerException().IsMatch(l));
+        var head = (first < 0 ? lines : lines[..first]).ToList();
+        string? Labelled(string label) => head.FirstOrDefault(l => l.StartsWith(label, StringComparison.Ordinal));
+        var host = e.Id == 1023 ? Labelled("Path:") : null;
+        var app = AfterLabel(Labelled("Application:") ?? lines[0]);
+        while (head.Count > 1 && head[^1].TrimEnd().EndsWith(':')) head.RemoveAt(head.Count - 1); // "Stack:"
+        var info = (e.Id == 1026 ? Labelled("Exception Info:") : Labelled("Message:")) ?? (e.Id == 1023 ? Labelled("Description:") : null) ?? (head.Count > 2 ? head[^1] : "");
+
+        // "outer", " ---> inner", the inner one's frames, "   --- End of inner exception stack trace ---", the outer one's.
+        // (With two inside each other: both ---> lines, the innermost one's frames, an end, the next one's, an end, the outer one's.)
+        var body = lines.FindIndex(l => isFrame.IsMatch(l) || EndOfInner().IsMatch(l));
+        var inner = lines.Take(body < 0 ? lines.Count : body).Select((l, i) => (l, i)).Where(x => InnerException().IsMatch(x.l)).Select(x => x.i).ToList();
+        if (inner.Count == 0) return (app, info.Length > 0 ? AfterLabel(info) : "", Frame(0), "", host != null ? AfterLabel(host) : null);
+        var ends = lines.Select((l, i) => (l, i)).Where(x => EndOfInner().IsMatch(x.l)).Select(x => x.i).ToList();
+        var cause = Format.Clip(InnerException().Replace(lines[inner[^1]], "").Trim(), 120);
+        if (body >= 0 && isFrame.IsMatch(lines[body])) cause += " at " + Frame(body);
+        return (app, info.Length > 0 ? AfterLabel(info) : "", ends.Count >= inner.Count ? Frame(ends[inner.Count - 1]) : "", cause, null);
     }
+
+    [GeneratedRegex(@"^\s+at (?=\S*\.\S.*\(|lambda_method)")]
+    private static partial Regex EnglishFrame();
+
+    [GeneratedRegex(@"^\s+\p{L}{1,12}:? (?=\S*\.\S.*\()")]
+    private static partial Regex AnyFrame();
+
+    [GeneratedRegex(@"^\s*---> ")]
+    private static partial Regex InnerException();
+
+    [GeneratedRegex(@"^\s+--- .+ ---\s*$")]
+    private static partial Regex EndOfInner();
 
     private const int CrashScanLimit = 50_000;
 
@@ -710,7 +813,7 @@ internal static partial class EventTools
     /// <param name="problem">Why the log was not read, or not to the end: then an empty list does not mean "none".</param>
     private static List<(EventRecord e, string line)> CrashRecords(TimeSpan since, int max, string? name, out bool more, out string? problem)
     {
-        var xpath = "*[System[((Provider[@Name='Application Error'] and EventID=1000) or (Provider[@Name='Application Hang'] and EventID=1002) or (Provider[@Name='.NET Runtime'] and EventID=1026))" +
+        var xpath = "*[System[((Provider[@Name='Application Error'] and EventID=1000) or (Provider[@Name='Application Hang'] and EventID=1002) or (Provider[@Name='.NET Runtime'] and (EventID=1023 or EventID=1025 or EventID=1026)))" +
                     $" and TimeCreated[timediff(@SystemTime) <= {(long)since.TotalMilliseconds}]]]";
         var found = new List<(EventRecord e, string line)>();
         var read = 0;
@@ -764,11 +867,15 @@ internal static partial class EventTools
         {
             var hang = e.Provider == "Application Hang";
             int? pid = e.Provider != ".NET Runtime" && int.TryParse(Pid(e.Field("ProcessId", hang ? 2 : 8)), NumberStyles.None, CultureInfo.InvariantCulture, out var p) ? p : null;
-            list.Add(new CrashEvent(e, line, hang, pid, e.Field("AppName", 0) ?? bare ?? ""));
+            list.Add(new CrashEvent(e, line, hang, pid, e.Provider == ".NET Runtime" ? DotNetFailure(e).app : e.Field("AppName", 0) ?? bare ?? ""));
         }
 
         return list;
     }
+
+    /// <summary>How many crashes and hangs these events tell of: a .NET program's crash leaves one of .NET and one of Windows.</summary>
+    private static int Failures(List<CrashEvent> events) => events.Count(c => c.Event.Provider != ".NET Runtime" || !events.Any(o => o.Event.Provider == "Application Error"
+        && o.App.Equals(c.App, StringComparison.OrdinalIgnoreCase) && Math.Abs((o.Event.TimeUtc - c.Event.TimeUtc).TotalSeconds) < 10));
 
     /// <summary>
     /// `crashes --why`: whether the dump it reads is the one of the newest crash or hang. A dump is not written for
@@ -791,8 +898,8 @@ internal static partial class EventTools
         {
             var n = newer[0];
             lines.Add($"! this dump is not of the newest {(n.Hang ? "hang" : "crash")}, {Format.Time(n.Event.TimeUtc)} {n.Line}, which left no dump. " +
-                      $"The dump was written {Format.Time(dumpUtc)}{(dumpPid != null ? $" by pid {dumpPid}" : "")}, {Format.Duration(n.Event.TimeUtc - dumpUtc)} earlier: what it says is about that earlier failure" +
-                      (newer.Count > 1 ? $" ({(events.Count >= MostCrashes ? "at least " : "")}{newer.Count} crashes and hangs came after it: `crashes`)" : ""));
+                      $"The dump was written {Format.Dated(dumpUtc)}{(dumpPid != null ? $" by pid {dumpPid}" : "")}, {Format.Duration(n.Event.TimeUtc - dumpUtc)} earlier: what it says is about that earlier failure" +
+                      (Failures(newer) is > 1 and var many ? $" ({(events.Count >= MostCrashes ? "at least " : "")}{many} crashes and hangs came after it: `crashes`)" : ""));
             lines.AddRange(AfterEvent(n));
             lines.Add("the dump:");
         }
@@ -808,6 +915,7 @@ internal static partial class EventTools
     private static List<string> AfterEvent(CrashEvent c)
     {
         var name = c.App.Length > 0 ? c.App : "<app>.exe";
+        if (c.Event.Provider == ".NET Runtime" && DotNetFailure(c.Event).host is { } exe) return [$"  The program never ran, so there is no dump: `deps \"{exe}\"` says what its host is missing."];
         if (!c.Hang) return [$"  Windows kept no dump of that crash: `crashdumps on {name} --full` (elevated target) keeps one of the next."];
         var lines = new List<string>();
         if (HangSignature(c.Event) is var (signature, same))
@@ -879,7 +987,7 @@ internal static partial class EventTools
     private static Task<int> CrashesAsync(ToolContext ctx, string[] args)
     {
         var a = ArgParser.Parse(args, "system", "why");
-        if (a.Flag("system")) return Task.FromResult(BootHistory.SystemReport(ctx, a.GetDuration("since") ?? TimeSpan.FromDays(30)));
+        if (a.Flag("system")) return Task.FromResult(BootHistory.SystemReport(ctx, Since(a) ?? TimeSpan.FromDays(30)));
         if (a.Has("why"))
         {
             // --why MyApp and --why (then a name) both work: the name is whatever follows.
@@ -912,7 +1020,7 @@ internal static partial class EventTools
             return Task.FromResult(DumpAnalysis.Report(ctx, newest.FullName));
         }
 
-        var since = a.GetDuration("since") ?? TimeSpan.FromDays(7);
+        var since = Since(a) ?? TimeSpan.FromDays(7);
         var filter = a.Positionals.Count > 0 ? a.Positionals[0] : null;
         var lines = Crashes(since, AtLeastOne(a, "max", 20), filter, out var more, out var problem);
         var matching = filter != null ? $" matching '{filter}'" : "";
@@ -933,7 +1041,7 @@ internal static partial class EventTools
             {
                 var kept = kernelDumps.GetFiles("*.dmp").OrderByDescending(f => f.LastWriteTimeUtc).ToList();
                 foreach (var d in kept.Take(5))
-                    ctx.Out.WriteLine($"kernel dump  {Format.Time(d.LastWriteTimeUtc)}  {Format.Bytes(d.Length)}  {d.FullName}");
+                    ctx.Out.WriteLine($"kernel dump  {Format.Dated(d.LastWriteTimeUtc)}  {Format.Bytes(d.Length)}  {d.FullName}");
                 if (kept.Count > 5) ctx.Out.WriteLine($"… {kept.Count - 5} older kernel dumps in {kernelDumps.FullName}");
             }
         }
@@ -943,7 +1051,10 @@ internal static partial class EventTools
         }
 
         // Resets and power losses leave no crash event: say that there were some, rather than nothing.
-        var unexpected = BootHistory.Load(since, out var bootError).Sessions.Count(s => s.End == EndKind.Unexpected);
+        var history = BootHistory.Load(since, out var bootError);
+        var unexpected = history.Sessions.Count(s => s.End == EndKind.Unexpected);
+        if (!more && Reach(DateTime.UtcNow - since, ["Application"]) is { } reach) ctx.Out.WriteLine($"! {reach}");
+        if (history.Truncated) ctx.Out.WriteLine($"! the System log reaches back only to {Format.Dated(history.LogStartsUtc!.Value)}: blue screens and resets before that are not known");
         if (bootError != null) ctx.Out.WriteLine($"! the System log was not read to the end ({bootError}): blue screens and unexpected shutdowns may be missing here");
         if (unexpected > 0) ctx.Out.WriteLine($"the PC as a whole: {unexpected} unexpected shutdown{(unexpected == 1 ? "" : "s")} (reset, power loss or blue screen) in the last {Format.Duration(since)}: `crashes --system`, `boots`");
 

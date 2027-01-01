@@ -27,7 +27,7 @@ internal static class BundleTools
         var name = a.Positionals.FirstOrDefault();
         var bare = name != null && name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? name[..^4] : name; // only that: My.App is a whole name
         if (bare != null) bare = Path.GetFileName(bare);
-        var since = a.GetDuration("since") ?? TimeSpan.FromHours(1);
+        var since = EventTools.Since(a) ?? TimeSpan.FromHours(1);
         var from = DateTime.UtcNow - since;
         var most = (long)Math.Clamp(a.GetInt("max", 300), 1, 4000) << 20;
         var logs = new List<string>();
